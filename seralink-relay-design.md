@@ -1,14 +1,14 @@
-# SeraLink — a call-home relay for Sera-vice (DESIGN, not built)
+# SeraLink — a call-home relay for Sera-vice
 
 Status: design proposed by Marcus 2026-11-06, modelled on how the
-official Muse Gadget firmware reached Muse. **Marcus approved the
-plan in principle 2026-11-06 ("I love this plan") — but ALL work
-involving the home AI agents is TABLED until after the OpenCode Go
-monthly renewal on Thu 2026-11-12 (reset 3:52 PM ET), because the
-home crew runs on that plan and its monthly window is at 100%.**
-Nothing here is built yet, and no brief goes to DavWeb1 before then.
-DavWeb1 owns the home-server side once the brief is sent; the
-firmware client and Sera's side of the client are Sera-vice work.
+official Muse Gadget firmware reached Muse, and approved in
+principle the same day. **The relay was built and deployed by
+DavWeb1 on 2026-11-17** (Docker, loopback port 8082 behind the home
+reverse proxy, key-hash store, provision tool) and the first unit's
+keys were registered 2026-11-30. Still to come: the firmware v3
+WebSocket client + provisioning console, and Sera's side of the
+client — both Sera-vice work. The hands-on setup lives in
+`GETTING_STARTED.md`.
 
 ## The pattern we are copying (Muse Gadget, observed live 2026-11-05)
 

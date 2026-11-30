@@ -41,8 +41,9 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
 - `mood-bridge/` — a first, simple bridge for pushing moods to the
   device from the agent side.
 - `seralink-relay-design.md` — SeraLink: the design for a WebSocket
-  relay both the device and the agent dial out to (design only, not yet
-  built).
+  relay both the device and the agent dial out to. The relay is built
+  and deployed (Nov 2026); the firmware v3 client is in progress.
+  Start with `GETTING_STARTED.md` for the hands-on setup.
 - `bust-v0/` — a parametric OpenSCAD bust enclosure (on hold, pending
   caliper measurements).
 - `BUILDLOG.md` — the whole story, in order, including the dead ends.
