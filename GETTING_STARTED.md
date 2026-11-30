@@ -1,20 +1,20 @@
-# Getting started with SeraLink
+# Getting started with PetLink
 
-SeraLink is how an OpenPET device and its agent talk: both sides dial
+PetLink is how an OpenPET device and its agent talk: both sides dial
 **out** to a small WebSocket relay on your own server, and the relay
 pairs them by device ID and forwards a short allow-list of messages
 (moods one way; hello / heartbeat / events the other). Nothing dials
 in to the device, so it works behind NAT with no port forwards. The
-full design is in [`seralink-relay-design.md`](seralink-relay-design.md);
+full design is in [`petlink-relay-design.md`](petlink-relay-design.md);
 this file is the hands-on version.
 
 > **Status (Nov 2026):** the relay is built and running in production
-> for the first OpenPET unit. The firmware side — the Wi-Fi /
-> provisioning console described in step 3 — arrives with firmware
-> v3; the current v2 firmware speaks single-letter mood commands over
-> the same serial port (see `mood-bridge/`). The relay implementation
-> is being folded into this repo; until it lands, the commands below
-> describe the reference deployment's layout.
+> for the first OpenPET unit, and its implementation lives in
+> `petlink/` in this repo — the commands below are written against
+> it. The firmware side — the Wi-Fi / provisioning console described
+> in step 3 — arrives with firmware v3; the current v2 firmware
+> speaks single-letter mood commands over the same serial port (see
+> `mood-bridge/`).
 
 ## What you need
 
@@ -30,7 +30,7 @@ this file is the hands-on version.
 The relay ships as a Docker Compose service:
 
 ```sh
-cd seralink
+cd petlink
 docker compose up -d
 ```
 
@@ -39,11 +39,11 @@ The numbers that matter:
 | Thing | Value |
 |---|---|
 | Relay port (container) | **8082**, bound to loopback (`127.0.0.1:8082`) |
-| Public path | `/seralink` on your HTTPS host |
-| Client URL | `wss://your-host.example/seralink` |
+| Public path | `/petlink` on your HTTPS host |
+| Client URL | `wss://your-host.example/petlink` |
 
 The relay itself does **not** need a public port. Point your reverse
-proxy at `127.0.0.1:8082`, proxying the `/seralink` path **including
+proxy at `127.0.0.1:8082`, proxying the `/petlink` path **including
 the WebSocket upgrade**, and both clients reach it over your existing
 443. Setting up the proxy is assumed — every home lab's is different —
 but if a client can't connect, the upgrade headers are the first
@@ -56,7 +56,7 @@ A "link" is one device + one agent, paired under a name you choose
 the running container:
 
 ```sh
-docker compose exec seralink python seralink_provision.py add my-pet-01
+docker compose exec petlink python petlink_provision.py add my-pet-01
 ```
 
 Pick any device ID you like; both sides use it to find each other.
@@ -76,16 +76,16 @@ The prompts don't echo, and the relay stores only SHA-256 **hashes**
 of the keys — the plaintext exists only where you save it, so save it
 now. One password-manager entry holds the whole link nicely:
 
-- **Title:** SeraLink — my-pet-01
+- **Title:** PetLink — my-pet-01
 - **Username:** `my-pet-01`
 - **Field "Device key":** first value
 - **Field "Agent key":** second value
-- **Notes:** your relay URL (`wss://your-host.example/seralink`)
+- **Notes:** your relay URL (`wss://your-host.example/petlink`)
 
 Then restart the relay so it picks the new link up:
 
 ```sh
-docker compose restart seralink
+docker compose restart petlink
 ```
 
 Why two keys? Each side proves itself with its own. A leaked device
@@ -93,7 +93,7 @@ key lets someone impersonate the *device* (fake status, fake acks)
 but not push moods; a leaked agent key could push moods — annoying,
 not dangerous, because the message allow-list is tiny and the relay
 reaches nothing else. Either key can be revoked and re-issued with
-the same tool (`seralink_provision.py` also does `revoke` and
+the same tool (`petlink_provision.py` also does `revoke` and
 `list`) without touching the other side.
 
 ## 3. Provision the device over serial
@@ -110,7 +110,7 @@ USB serial console, and stored on the device in NVS.
 ```
 >wifi_add=<your-ssid>
 >wifi_pass=<your-wifi-password>
->relay_url=wss://your-host.example/seralink
+>relay_url=wss://your-host.example/petlink
 >device_id=my-pet-01
 >device_key=<the device key from step 2>
 ```

@@ -1,4 +1,4 @@
-# SeraLink — a call-home relay for Sera-vice
+# PetLink — a call-home relay for OpenPET
 
 Status: design proposed by Marcus 2026-11-06, modelled on how the
 official Muse Gadget firmware reached Muse, and approved in
@@ -42,7 +42,7 @@ client — both Sera-vice work. The hands-on setup lives in
 ```
 
 - The relay is a tiny WebSocket service at home (DavWeb1: Docker +
-  reverse proxy for TLS), e.g. `wss://<relay-host>/seralink`.
+  reverse proxy for TLS), e.g. `wss://<relay-host>/petlink`.
   Public documentation uses placeholder hosts and no real keys.
 - **Both** sides dial out to it. It is a rendezvous, not a tunnel into
   the home LAN: it forwards an allow-listed set of JSON messages
@@ -57,8 +57,8 @@ NVS. Lines start with `>`; the console already reserves that style:
 
 ```
 >wifi_add=<ssid>            (then) >wifi_pass=<password>
->relay_url=wss://<relay-host>/seralink
->device_id=seravice-01
+>relay_url=wss://<relay-host>/petlink
+>device_id=my-pet-01
 >device_key=<random secret>
 >link_reset                 (forget Wi-Fi + relay config)
 ```
@@ -90,7 +90,7 @@ stronger shape costs nothing extra:
 Device → relay → Sera:
 
 ```json
-{"type":"hello","device":"seravice-01","fw":"3.0","pack":"chibi-sera","mood":"content"}
+{"type":"hello","device":"my-pet-01","fw":"3.0","pack":"chibi-sera","mood":"content"}
 {"type":"heartbeat","uptime_s":1234,"rssi":-61,"mood":"content"}
 {"type":"event","event":"button","detail":"ok"}        (also: shake, flip, pickup)
 {"type":"mood.ack","id":"…","mood":"happy","held_until":1760000000}
@@ -136,5 +136,5 @@ Publish: this design, the message spec, the provisioning flow, and a
 reference relay implementation with placeholder hostnames. Never
 publish: the real relay hostname if Marcus prefers it unlisted, any
 key material, or the home network layout. The gadget taught us the
-shape; SeraLink is the same shape with the cloud replaced by a
+shape; PetLink is the same shape with the cloud replaced by a
 server in Marcus's own house.

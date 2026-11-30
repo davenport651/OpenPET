@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""PetLink relay — rendezvous for an OpenPET device and its agent.
+
+Both peers dial OUT over WebSocket; this service pairs them by device id
+and forwards a strict allow-list of JSON messages between them. It must
+NEVER become a generic proxy: no shell, no file transfer, no LAN
+relaying, no arbitrary message forwarding. Anything outside the
+allow-list is dropped.
+
+Design: ../petlink-relay-design.md
+
+Environment:
+    PETLINK_PORT            listen port (default 8082)
+    PETLINK_KEYS            path to the key-hash store JSON (default /data/keys.json)
+    PETLINK_CMD_TTL         seconds an offline command is kept (default 120)
+    PETLINK_HELLO_TIMEOUT   seconds to receive the hello before closing (default 10)
+
+Key-hash store format (plaintext keys are never stored, only SHA-256):
+    {"<device_id>": {"device": "<sha256-hex>", "agent": "<sha256-hex>"}, ...}
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+import websockets
+
+PORT = int(os.environ.get("PETLINK_PORT", "8082"))
+KEYS_FILE = os.environ.get("PETLINK_KEYS", "/data/keys.json")
+CMD_TTL = float(os.environ.get("PETLINK_CMD_TTL", "120"))
+HELLO_TIMEOUT = float(os.environ.get("PETLINK_HELLO_TIMEOUT", "10"))
+MAX_MSG_BYTES = 4096
+
+# Directional allow-lists. "hello" is handled during the handshake.
+DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack"}
+AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get"}
+
+
+def sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+class Relay:
+    def __init__(self):
+        self.keys = {}
+        self.devices = {}   # device_id -> websocket
+        self.agents = {}    # device_id -> websocket
+        self.heartbeats = {}  # device_id -> {"ts": float, "msg": dict}
+        self.pending = {}   # device_id -> {"command": dict, "expires": float}
+
+    def load_keys(self):
+        try:
+            with open(KEYS_FILE, "r", encoding="utf-8") as fh:
+                self.keys = json.load(fh)
+        except FileNotFoundError:
+            self.keys = {}
+
+    def save_keys(self):
+        tmp = KEYS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.keys, fh, indent=2, sort_keys=True)
+        os.replace(tmp, KEYS_FILE)
+
+    # -- key helpers -------------------------------------------------
+    def identify(self, device_id: str, key: str):
+        """Return ('device'|'agent') if key matches, else None."""
+        entry = self.keys.get(device_id)
+        if not entry:
+            return None
+        digest = sha256(key)
+        if entry.get("device") == digest:
+            return "device"
+        if entry.get("agent") == digest:
+            return "agent"
+        return None
+
+    # -- message helpers --------------------------------------------
+    async def send(self, ws, obj):
+        await ws.send(json.dumps(obj))
+
+    async def forward_to_agent(self, device_id, obj):
+        ws = self.agents.get(device_id)
+        if ws is not None:
+            try:
+                await self.send(ws, obj)
+            except Exception:
+                self.agents.pop(device_id, None)
+
+    async def forward_to_device(self, device_id, obj):
+        ws = self.devices.get(device_id)
+        if ws is not None:
+            try:
+                await self.send(ws, obj)
+            except Exception:
+                self.devices.pop(device_id, None)
+
+    # -- device messages --------------------------------------------
+    async def on_device_message(self, device_id, obj):
+        mtype = obj.get("type")
+        if mtype == "heartbeat":
+            self.heartbeats[device_id] = {"ts": now_ts(), "msg": obj}
+            await self.forward_to_agent(device_id, obj)
+        elif mtype in ("event", "mood.ack"):
+            await self.forward_to_agent(device_id, obj)
+        # anything else: dropped
+
+    # -- agent messages ---------------------------------------------
+    async def on_agent_message(self, device_id, obj):
+        mtype = obj.get("type")
+        if mtype in ("mood.set", "mood.clear"):
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            else:
+                # newest command only, dropped after TTL
+                self.pending[device_id] = {
+                    "command": obj,
+                    "expires": now_ts() + CMD_TTL,
+                }
+        elif mtype == "status.get":
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            else:
+                hb = self.heartbeats.get(device_id)
+                await self.send(self.agents[device_id], {
+                    "type": "status",
+                    "id": obj.get("id"),
+                    "device": device_id,
+                    "online": False,
+                    "last": hb["msg"] if hb else None,
+                })
+        # anything else: dropped
+
+    async def flush_pending(self, device_id):
+        p = self.pending.pop(device_id, None)
+        if not p:
+            return
+        if p["expires"] > now_ts():
+            await self.forward_to_device(device_id, p["command"])
+
+    # -- connection handling ----------------------------------------
+    async def handle(self, ws):
+        peer = "?"
+        device_id = None
+        role = None
+        try:
+            hello = await asyncio.wait_for(ws.recv(), timeout=HELLO_TIMEOUT)
+        except (asyncio.TimeoutError, websockets.ConnectionClosed):
+            return
+
+        if len(hello) > MAX_MSG_BYTES:
+            return
+        try:
+            obj = json.loads(hello)
+        except ValueError:
+            return
+        if obj.get("type") != "hello":
+            return
+
+        device_id = obj.get("device")
+        key = obj.get("key")
+        if not isinstance(device_id, str) or not isinstance(key, str):
+            return
+
+        role = self.identify(device_id, key)
+        if role is None:
+            # unauthenticated sockets are closed quickly
+            await asyncio.sleep(0.2)
+            return
+
+        ts = now_ts()
+        await self.send(ws, {
+            "type": "hello",
+            "device": device_id,
+            "server_time": int(ts),
+            "server_time_iso": iso(ts),
+        })
+
+        if role == "device":
+            self.devices[device_id] = ws
+            peer = f"device:{device_id}"
+            await self.flush_pending(device_id)
+        else:
+            self.agents[device_id] = ws
+            peer = f"agent:{device_id}"
+
+        try:
+            async for raw in ws:
+                if len(raw) > MAX_MSG_BYTES:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+                    continue
+                if role == "device":
+                    await self.on_device_message(device_id, obj)
+                else:
+                    await self.on_agent_message(device_id, obj)
+        finally:
+            if role == "device":
+                if self.devices.get(device_id) is ws:
+                    self.devices.pop(device_id, None)
+            else:
+                if self.agents.get(device_id) is ws:
+                    self.agents.pop(device_id, None)
+
+
+async def main():
+    relay = Relay()
+    relay.load_keys()
+    async with websockets.serve(
+        relay.handle,
+        "0.0.0.0",
+        PORT,
+        max_size=MAX_MSG_BYTES,
+    ):
+        print(f"PetLink relay listening on 0.0.0.0:{PORT}", flush=True)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
