@@ -14,8 +14,9 @@ this file is the hands-on version.
 > it. The firmware side — the Wi-Fi / provisioning console described
 > in step 4 — is firmware v3 (`firmware-s3minipro/src/petlink.h`),
 > built Dec 1, 2026 and compiling clean for both panel variants;
-> flashing it and the first-contact test are the remaining bench
-> steps. The older v2 firmware speaks single-letter mood commands
+> the first unit was flashed Dec 1, 2026 and its provisioning
+> console verified live over serial — first contact with the
+> relay is the remaining bench step. The older v2 firmware speaks single-letter mood commands
 > over the same serial port (see `mood-bridge/`), and v3 keeps
 > those working unchanged alongside the `>` console.
 
@@ -109,7 +110,7 @@ with the board plugged in by USB:
 
 ```sh
 cd firmware-s3minipro
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full-usbfix.bin
 ```
 
 - The image goes at offset **0x0** — it's the whole flash, not

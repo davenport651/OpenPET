@@ -7,7 +7,11 @@ being greeted, shaken, flipped, and ignored. Mood design is the chart in
 
 **Status — v1: FLASHED AND VERIFIED WORKING on Marcus's board (Nov 5,
 2026).** His board is the **ST7789** panel variant.
-**v2 (theme packs): BUILT Nov 5, host-verified only — not yet flashed.**
+**v2 (theme packs): BUILT Nov 5, host-verified only — not yet flashed**
+(superseded by the Nov 6 hardware confirmation in `../BUILDLOG.md`).
+**v3 (PetLink): BUILT Dec 1, 2026 — compiles clean for BOTH panels;
+merged ST7789 DIO/40 image in this folder. NOT yet flashed: first
+flash + provisioning + first contact are Marcus's bench session.**
 Per Marcus's rule, this folder keeps only working outputs: the v1 image
 `sera-vice-st7789-dio40-full.bin` and the v2 image
 `sera-vice-v2-st7789-dio40-full.bin` — see "Flashing" below for why the
@@ -108,7 +112,63 @@ Alternative, with esptool — write the pack straight to its partition:
 esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x200000 chibi-sera.pack.bin
 ```
 
-## What v1 does (all still true in v2)
+## What's new in v3 — PetLink
+
+Everything from v2 carries over unchanged (mood engine, theme packs,
+IMU, buttons, LED, serial letters). v3 adds the network link designed
+in [`../petlink-relay-design.md`](../petlink-relay-design.md), in one
+new file, `src/petlink.h`:
+
+- **Wi-Fi station**, up to 4 saved networks (roams in order), all
+  stored in the `petlink` NVS namespace via Preferences. Nothing is
+  compiled in; `WiFi.persistent(false)` keeps the core from storing a
+  second copy.
+- **Provisioning console** on the same 115200 serial port. Lines
+  starting with `>` are intercepted by the serial reader *before* the
+  theme-pack watcher and buffered to end-of-line, so provisioning
+  bytes never reach the mood letters or the SRPK matcher (a password
+  containing `SRPK` is harmless) — and while a pack is streaming,
+  every byte goes to the pack receiver raw, `>` included. Commands:
+  `>wifi_add=<ssid>` then `>wifi_pass=<password>` (repeat per
+  network), `>relay_url=wss://…`, `>device_id=<id>`,
+  `>device_key=<key>`, `>link_status`, `>link_reset` (wipes only the
+  petlink NVS namespace — firmware and theme pack untouched).
+  Passwords and keys are **never printed back**; status shows only
+  set/not-set. (Your terminal's *local* echo is your terminal's
+  business — turn it off before typing secrets.)
+- **WebSocket client matching `../petlink/petlink_relay.py` exactly**:
+  first message is the `hello` carrying `device` + `key` inside TLS
+  (never in the URL); the relay's hello reply sets her clock;
+  heartbeats every 30 s (`uptime_s`, `rssi`, `mood`, `fw`, `pack`);
+  physical interactions go out as `event`s (button / shake / flip /
+  pickup); `mood.set` applies through `enterMood()` with
+  `hold_s` as the hold and is answered with `mood.ack` (with a
+  server-epoch `held_until`); `mood.clear` returns her to her rest
+  mood; `status.get` is answered with a fresh heartbeat (the relay's
+  device allow-list has no status type — the heartbeat *is* the
+  status, and the relay caches it). Reconnect backoff 2 s → 60 s.
+  **Local interaction always wins**: any local mood change replaces
+  a pushed mood immediately; a push never counts as activity for
+  her sleep timer.
+- **Offline = v2.** Unprovisioned or out of range, the link state
+  machine idles and the mood engine runs exactly as before.
+- **Known v3 trade-off:** the TLS handshake does not yet pin the
+  relay's CA (there is no CA provisioning path), so it encrypts
+  without verifying the chain. Pinning the proxy's Let's Encrypt
+  root, or a `>relay_ca=` step, is the follow-up.
+
+v3 image: `sera-vice-v3-st7789-dio40-full-usbfix.bin` (1,424,448 bytes;
+app 1,358,912 of the 1,984K slot — Wi-Fi + WebSocket + JSON account
+for the growth from v2). Ends at 0x15BC40, still clear of the
+themepack partition. **One flashing nuance that is new in v3:**
+provisioning lives in NVS (0x9000), which sits *inside* the merged
+image's span as padding — flashing the full image resets any saved
+provisioning. So: **flash first, provision second.** For later
+firmware-only updates, write the app image alone
+(`pio run` output `firmware.bin`) at 0x10000 and both provisioning
+and the installed pack survive.
+
+## What v1 does (all still true in v2 and v3)
 
 - **Boot splash** — "SERA / sera-vice v1", which panel build it is,
   IMU status, and an R-G-B LED sweep (same trick as the factory demo).
@@ -143,8 +203,10 @@ esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x200000 chibi-
 - **IR / digifights**: stub comment only. The board has an IR
   *transmitter* (GPIO9) but no receiver; battles wait for the VS1838B
   on the reserved GPIO14 plus the battle-protocol phase.
-- **Muse pairing**: not in v1 — the gadget token is still pending.
-- **Wi-Fi**: deliberately unused.
+- **Muse pairing**: the official Muse Gadget path was dropped
+  (see `../BUILDLOG.md`); v3's PetLink (above) is the pairing story.
+- **Wi-Fi**: v3 uses it for PetLink only — no other network features,
+  nothing listens on any port.
 
 ## Flashing
 
@@ -154,9 +216,16 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 - `sera-vice-st7789-dio40-full.bin` — **v1**, the hardware-verified one.
 - `sera-vice-v2-st7789-dio40-full.bin` — **v2** (544,256 bytes; theme
   packs, above). Built + host-verified Nov 5; **not yet flashed**.
+- `sera-vice-v3-st7789-dio40-full-usbfix.bin` — **v3** (1,424,448 bytes;
+  PetLink, above). Built Dec 1, 2026; **flashed and serial-verified
+  the same day** — the `-usbfix` rebuild pins
+  `ARDUINO_USB_CDC_ON_BOOT=1` (see platformio.ini; without it the
+  core compiles Serial to UART0 and the USB port stays silent). And
+  remember: flash first, *then* provision (the full image resets
+  NVS; see the v3 section).
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v2-st7789-dio40-full.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full-usbfix.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at
@@ -196,6 +265,9 @@ pip-venv esptool.
   (in v2 these are the built-in **fallback** faces)
 - `src/themepack.h` — v2: the SRPK pack format spec, partition
   validation + rendering, and the cat-first serial pack receiver
+- `src/petlink.h` — v3: NVS config + provisioning console, Wi-Fi
+  state machine, and the PetLink WebSocket client (hello / heartbeat
+  / events / mood.ack out; mood.set / mood.clear / status.get in)
 - `src/jingles.h` — chart RTTTL data + the (currently silent) player
 - `src/board_pins.h` — every pin, with its source
 - `partitions.csv` — v2 flash layout (see the partition map above)
