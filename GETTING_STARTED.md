@@ -8,13 +8,16 @@ in to the device, so it works behind NAT with no port forwards. The
 full design is in [`petlink-relay-design.md`](petlink-relay-design.md);
 this file is the hands-on version.
 
-> **Status (Nov 2026):** the relay is built and running in production
+> **Status (Dec 2026):** the relay is built and running in production
 > for the first OpenPET unit, and its implementation lives in
 > `petlink/` in this repo — the commands below are written against
 > it. The firmware side — the Wi-Fi / provisioning console described
-> in step 3 — arrives with firmware v3; the current v2 firmware
-> speaks single-letter mood commands over the same serial port (see
-> `mood-bridge/`).
+> in step 4 — is firmware v3 (`firmware-s3minipro/src/petlink.h`),
+> built Dec 1, 2026 and compiling clean for both panel variants;
+> flashing it and the first-contact test are the remaining bench
+> steps. The older v2 firmware speaks single-letter mood commands
+> over the same serial port (see `mood-bridge/`), and v3 keeps
+> those working unchanged alongside the `>` console.
 
 ## What you need
 
@@ -24,6 +27,8 @@ this file is the hands-on version.
 - `openssl` for key generation, and a serial terminal
   (PlatformIO's monitor, `screen`, PuTTY, the Arduino IDE — anything
   that does **115200 baud**)
+- `esptool` for flashing the firmware (step 3) — your distro's
+  package is fine
 
 ## 1. Spin up the relay
 
@@ -96,7 +101,34 @@ reaches nothing else. Either key can be revoked and re-issued with
 the same tool (`petlink_provision.py` also does `revoke` and
 `list`) without touching the other side.
 
-## 3. Provision the device over serial
+## 3. Flash the firmware
+
+The firmware ships as a merged full-flash image (bootloader +
+partitions + app) in `firmware-s3minipro/`. From a Linux terminal,
+with the board plugged in by USB:
+
+```sh
+cd firmware-s3minipro
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full.bin
+```
+
+- The image goes at offset **0x0** — it's the whole flash, not
+  just the app.
+- `--no-stub` is for distro esptool packages (Debian's 4.7, for
+  example) that are missing their stub-flasher files; a
+  pip-installed esptool doesn't need it, and esptool v5 spells the
+  command `write-flash`.
+- Port: `/dev/ttyACM0` on Linux, `/dev/tty.usbmodem*` on macOS,
+  `COMx` on Windows. If the port doesn't exist, the board isn't
+  attached — check the cable (or the VM's USB passthrough) first.
+- If the upload won't start, hold the board's BOOT (GPIO0) button
+  while plugging in USB to force download mode.
+- **Flash first, provision second** (step 4): a full-image flash
+  wipes the device's stored Wi-Fi and relay settings, so anything
+  provisioned before flashing is lost. Later app-only updates can
+  leave provisioning in place.
+
+## 4. Provision the device over serial
 
 Secrets never live in firmware or in git. Like the provisioning
 above, they're typed once, from your own machine, over the board's
