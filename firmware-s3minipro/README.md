@@ -223,9 +223,29 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   core compiles Serial to UART0 and the USB port stays silent). And
   remember: flash first, *then* provision (the full image resets
   NVS; see the v3 section).
+- `sera-vice-v3.1-st7789-dio40-full.bin` — **v3.1** (1,434,720 bytes).
+  Built Dec 3, 2026: link-status icon (grey/red/orange/pale-green
+  badge, top-right), debounced provisioning restarts (a burst of
+  `>` commands restarts the link once, ~2.5 s after the last one —
+  the fix for the "cannot set config" race), one-line `>config={...}`
+  JSON provisioning for a PC configurator, and `>reboot`. **Prefer
+  the app-only update** (`firmware.bin` at 0x10000) on an already
+  provisioned unit — it keeps the saved Wi-Fi/relay config and the
+  installed pack; the full image resets NVS.
+- `sera-vice-v3.2-st7789-dio40-full.bin` — **v3.2** (1,436,192 bytes).
+  Built Dec 4, 2026: **mood layering** (an agent-pushed mood lives in
+  its own layer; local reactions outrank it only while they last,
+  then the display returns to the push — spec in
+  `../petlink-relay-design.md`), IMU tuned to daily levels (10-minute
+  sleep, calmer motion/shake gates), and the art-free **walking**
+  mood (footprint marks under the face, cadence-gated steps).
+- `sera-vice-v3.2.1-st7789-dio40-full.bin` — **v3.2.1** (1,436,272
+  bytes). Built Dec 4, 2026: calmer still — waking from sleep needs
+  ~500 ms of sustained motion, shake needs a 1.0 g jerk. **This is
+  the current build**, running on the reference unit.
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full-usbfix.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.2.1-st7789-dio40-full.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

@@ -1,21 +1,36 @@
 // =====================================================================
-//  Sera-vice firmware v2 - LOLIN S3 Mini Pro
+//  Sera-vice firmware v3.2 - LOLIN S3 Mini Pro
 // ---------------------------------------------------------------------
 //  A tiny desk-pet Sera: a face on the 128x128 TFT, a mood-colored
 //  RGB LED, and an IMU so she reacts to being picked up, shaken and
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
 //
-//  v2 adds theme packs (themepack.h): if a valid SRPK pack sits in
+//  v2 added theme packs (themepack.h): if a valid SRPK pack sits in
 //  the "themepack" flash partition, its portraits replace the drawn
 //  faces mood for mood; if not, the v1 primitive faces below are the
 //  built-in fallback, unchanged. Packs upload over this same serial
 //  port with a plain `cat pack.bin > /dev/ttyACM0` (see themepack.h).
 //
-//  Still local-only, as in v1: no Wi-Fi, no IR battles (the board
-//  has an IR *transmitter* but no receiver - that waits for a
-//  VS1838B on GPIO14, see board_pins.h), no Muse pairing, and no
-//  sound (the board has no buzzer - jingles are data + a stub
+//  v3 adds PetLink (petlink.h): Wi-Fi + a WebSocket client for the
+//  home relay (../petlink-relay-design.md), so Sera can push a mood
+//  from afar and hear about button presses, shakes, flips and
+//  pickups. Wi-Fi credentials, the relay URL and the device key are
+//  provisioned over this serial port at runtime ('>' lines, stored
+//  in NVS) - never compiled in. Unprovisioned, she is exactly v2:
+//  the mood engine is fully autonomous offline.
+//
+//  v3.2 layers the moods (Marcus's Dec 3 ruling): a pushed mood
+//  lives in its own layer under the local one - a local interaction
+//  outranks it only while the local mood lasts, then the display
+//  returns to the push until its hold lapses. v3.2 also retunes the
+//  IMU to daily levels (the v1 test cycle cried wolf at desk nudges)
+//  and adds Walking: rhythmic steps at a human cadence, shown as
+//  step marks under her face. Local-only, never pushable.
+//
+//  Still no IR battles (the board has an IR *transmitter* but no
+//  receiver - that waits for a VS1838B on GPIO14, see board_pins.h)
+//  and no sound (the board has no buzzer - jingles are data + a stub
 //  player, see jingles.h).
 //
 //  Controls:
@@ -24,8 +39,10 @@
 //    Right button (GPIO48)  same cycle, backwards
 //    Shake her              -> Excited
 //    Flip her face-down     -> Grumpy
-//    Leave her alone ~3 min -> Sleepy; pick her up -> Happy
+//    Carry her around       -> Walking (step marks under her face)
+//    Leave her alone ~10 min -> Sleepy; pick her up -> Happy
 //    Serial (115200)        c/h/t/e/s/w/g/z pick a mood, ? = help
+//                           '>' lines = PetLink provisioning (below)
 // =====================================================================
 
 #include <Arduino.h>
@@ -36,12 +53,13 @@
 #include "board_pins.h"
 #include "faces.h"
 #include "jingles.h"
+#include "petlink.h"
 #include "themepack.h"
 
 // ---------------------------------------------------------------------
 //  Tunables - the knobs Marcus will actually want to turn
 // ---------------------------------------------------------------------
-#define SLEEP_AFTER_MS 180000UL  // still this long -> Sleepy (3 minutes)
+#define SLEEP_AFTER_MS 600000UL  // still this long -> Sleepy (10 min; v3.2 daily levels - the 3 min of v1-v3.1 was the test cycle)
 #define FLIP_HOLD_MS 600UL       // face-down this long -> Grumpy
 #define GRUMP_COOLDOWN_MS 8000UL
 #define EXCITED_COOLDOWN_MS 4000UL
@@ -64,6 +82,25 @@ Mood mood = MOOD_CONTENT;
 bool moodSticky = true;            // sticky moods don't time out
 unsigned long moodExpiresAt = 0;   // for transient moods
 int animTick = 0;
+
+// v3.2 mood layering (Marcus's ruling, Dec 3): a pushed (agent) mood
+// lives in its OWN layer with its own expiry, underneath the local
+// layer. A local interaction outranks the push only while the local
+// mood lasts; when it lapses the display returns to the pushed mood
+// until its hold expires, a new push replaces it, or a clear lands.
+// (v3.1 cancelled the push on any local interaction.)
+Mood agentMood = MOOD_CONTENT;
+bool agentActive = false;          // a pushed mood is on file
+bool agentSticky = false;          // pushed with hold 0 = until cleared
+unsigned long agentExpiresAt = 0;
+bool localInForce = false;         // the displayed mood is a local one
+
+// Walking state (v3.2, local-only): step cadence tracking lives in
+// pollImu(); the overlay step phase is shared with drawWalkingOverlay.
+bool walking = false;
+int stepStreak = 0;
+unsigned long lastStepAt = 0;
+bool stepPhase = false;
 
 unsigned long lastMotionAt = 0;    // last IMU/button/serial activity
 unsigned long lastGrumpAt = 0;
@@ -96,6 +133,32 @@ const char* jingleFor(Mood m) {
   }
 }
 
+// ---------------------------------------------------------------------
+//  Link status icon - a small Wi-Fi glyph on a dark badge in the
+//  top-right corner, drawn over every face (see drawCurrentFace) and
+//  repainted by loop() whenever the link state changes. Marcus's
+//  color spec:
+//    grey       link off (no Wi-Fi saved - local-only pet)
+//    red        Wi-Fi on but not joined
+//    orange     Wi-Fi joined, relay socket not authenticated
+//    pale green fully linked - deliberately quiet; she lives like this
+// ---------------------------------------------------------------------
+void drawLinkIcon() {
+  uint16_t col;
+  switch (PetLink::linkStatus()) {
+    case PetLink::LINK_ONLINE:    col = tft.color565(120, 230, 140); break;
+    case PetLink::LINK_WIFI_ONLY: col = tft.color565(255, 150, 0);   break;
+    case PetLink::LINK_WIFI_DOWN: col = tft.color565(255, 60, 50);   break;
+    default:                      col = tft.color565(110, 110, 110); break;
+  }
+  const int bx = 128 - 20, by = 2;      // badge top-left corner
+  tft.fillRoundRect(bx, by, 18, 15, 3, tft.color565(25, 25, 25));
+  const int cx = bx + 9, cy = by + 11;  // the glyph's dot sits here
+  Faces::arc(tft, cx, cy, 7, 228, 312, col, 1);
+  Faces::arc(tft, cx, cy, 4, 228, 312, col, 1);
+  tft.fillCircle(cx, cy, 1, col);
+}
+
 // A valid theme pack wins over the drawn faces for normal display.
 // Blinks and animation ticks are fallback-face business: a portrait
 // is a finished picture, so while a pack is active we only redraw on
@@ -103,29 +166,123 @@ const char* jingleFor(Mood m) {
 void drawCurrentFace(bool blink = false) {
   if (ThemePack::active()) {
     if (blink) return;  // portraits are finished pictures; they don't blink
-    if (ThemePack::drawFrame(tft, (uint8_t)mood)) return;
+    if (ThemePack::drawFrame(tft, (uint8_t)mood)) {
+      drawLinkIcon();  // the badge lives on top of the portrait too
+      return;
+    }
     // active but unreadable: fall through to the built-in face
   }
   drawFace(tft, mood, blink, animTick);
+  drawLinkIcon();
 }
 
-// Enter a mood. holdMs = 0 means "sticky" (stays until something else
-// happens); otherwise she returns to her rest state when it lapses.
-void enterMood(Mood m, unsigned long holdMs) {
+Mood restMood();  // defined just below; enterMood's auto path needs it
+
+// Step marks for Walking, drawn OVER whatever face is up (portrait
+// packs included, like the link badge): two footprints at the bottom
+// of the screen, alternating which one is raised, one swap per step.
+// The full face redraw when walking stops wipes them.
+void drawWalkingOverlay() {
+  tft.fillRect(0, 110, 128, 18, TFT_BLACK);
+  int leftY = stepPhase ? 114 : 120;
+  int rightY = stepPhase ? 120 : 114;
+  tft.fillEllipse(44, leftY, 7, 4, TFT_WHITE);
+  tft.fillEllipse(84, rightY, 7, 4, TFT_WHITE);
+}
+
+// Put a mood on the display itself (jingle + redraw + log line).
+void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   mood = m;
-  moodSticky = (holdMs == 0);
-  moodExpiresAt = millis() + holdMs;
+  moodSticky = sticky;
+  moodExpiresAt = expiresAt;
   animTick = 0;
   const char* j = jingleFor(m);
   if (j) playJingle(j);  // silent stub on this hardware - see jingles.h
   drawCurrentFace();
+  if (walking) drawWalkingOverlay();
   Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
+}
+
+// Enter a mood. holdMs = 0 means "sticky" (stays until something else
+// happens). Local entries (buttons, IMU, serial - the default) take
+// the display now and hold it until they lapse. Agent entries
+// (SRC_AGENT, from petlinkMoodSet) file into the agent layer and
+// reach the display only when no local mood is in force.
+enum MoodSource { SRC_LOCAL, SRC_AGENT };
+void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
+  unsigned long now = millis();
+  if (src == SRC_AGENT) {
+    agentMood = m;
+    agentActive = true;
+    agentSticky = (holdMs == 0);
+    agentExpiresAt = now + holdMs;
+    if (!localInForce) {
+      showMood(m, agentSticky, agentExpiresAt);
+    } else {
+      Serial.printf("[mood] push %s filed under local %s\n",
+                    moodName(m), moodName(mood));
+    }
+    return;
+  }
+  if (m == MOOD_CONTENT && holdMs == 0) {
+    // "Back to auto" (ring wrap / serial 'c'): release the local
+    // layer - a still-held agent mood resurfaces, else she rests.
+    localInForce = false;
+    if (agentActive) { showMood(agentMood, agentSticky, agentExpiresAt); return; }
+    showMood(restMood(), true, 0);
+    return;
+  }
+  localInForce = true;
+  showMood(m, holdMs == 0, now + holdMs);
+}
+
+// The displayed local mood has lapsed: hand the display back to the
+// agent layer if a push is still held, else settle at rest.
+void releaseLocal() {
+  localInForce = false;
+  unsigned long now = millis();
+  if (agentActive && (agentSticky || now < agentExpiresAt)) {
+    showMood(agentMood, agentSticky, agentExpiresAt);
+  } else {
+    agentActive = false;
+    showMood(restMood(), true, 0);
+  }
 }
 
 // Where she settles when a transient mood lapses: asleep if she's been
 // ignored long enough, Content otherwise.
 Mood restMood() {
   return (millis() - lastMotionAt > SLEEP_AFTER_MS) ? MOOD_SLEEPY : MOOD_CONTENT;
+}
+
+// ---------------------------------------------------------------------
+//  PetLink glue (v3) - the relay's hands on the mood engine.
+//  v3.2: a pushed mood files into the agent layer (enterMood with
+//  SRC_AGENT) instead of seizing the display - it shows now if no
+//  local mood is in force, and resurfaces when the local mood
+//  lapses. mood.clear empties the agent layer; the display only
+//  changes if the push was what was showing. The ack and the
+//  heartbeat report the mood actually on her face. Physical
+//  interactions are also reported to the agent as events
+//  (petlink.h sendEvent).
+// ---------------------------------------------------------------------
+extern int ringIndex;  // defined with the button ring below
+
+Mood petlinkCurrentMood() { return mood; }
+
+Mood petlinkMoodSet(Mood m, unsigned long holdMs, const char* id) {
+  (void)id;
+  ringIndex = -1;  // a push takes her out of the manual ring, like a greet
+  enterMood(m, holdMs, SRC_AGENT);
+  return mood;
+}
+
+Mood petlinkMoodClear(const char* id) {
+  (void)id;
+  ringIndex = -1;
+  agentActive = false;
+  if (!localInForce) showMood(restMood(), true, 0);
+  return mood;
 }
 
 // ---------------------------------------------------------------------
@@ -156,6 +313,7 @@ const Mood RING[] = {MOOD_THINKING, MOOD_SMUG, MOOD_WORRIED};
 const int RING_LEN = 3;
 
 void ringStep(int dir) {
+  PetLink::sendEvent("button", dir > 0 ? "ok" : "right");
   ringIndex += dir;
   if (ringIndex >= RING_LEN) ringIndex = -1;
   if (ringIndex < -1) ringIndex = RING_LEN - 1;
@@ -167,6 +325,7 @@ void noteActivity() { lastMotionAt = millis(); }
 
 // Any deliberate interaction: also her wake-up path out of Sleepy.
 void onButtonGreet() {
+  PetLink::sendEvent("button", "left");
   noteActivity();
   ringIndex = -1;
   enterMood(MOOD_HAPPY, 3500);
@@ -176,10 +335,18 @@ void onButtonGreet() {
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.println("Sera-vice v2 commands: c=Content h=Happy t=Thinking "
+  Serial.println("Sera-vice v3.2.1 commands: c=Content h=Happy t=Thinking "
                  "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
+  Serial.println("PetLink provisioning (one per line, values stored in NVS, "
+                 "passwords/keys never echoed back):");
+  Serial.println("  >wifi_add=<ssid>  then  >wifi_pass=<password>   (repeat to save more networks)");
+  Serial.println("  >relay_url=wss://<host>/petlink   >device_id=<id>   >device_key=<key>");
+  Serial.println("  >config={\"ssid\":..,\"pass\":..,\"relay_url\":..,\"device_id\":..,\"device_key\":..}");
+  Serial.println("      one-line setup for a PC configurator (any subset of fields)");
+  Serial.println("  >reboot   restart her (config kept)      >link_status   show link config/state");
+  Serial.println("  >link_reset   forget Wi-Fi + relay config");
 }
 
 void onSerialCommand(char c) {
@@ -213,6 +380,66 @@ void serialCommandByte(uint8_t b) {
 }
 
 // ---------------------------------------------------------------------
+//  Serial reader (v3): three consumers share one byte stream.
+//   1. '>' provisioning lines (petlink.h) - intercepted HERE, at the
+//      start of a line, and buffered to end-of-line. Their bytes are
+//      never fed to the other two consumers, so a Wi-Fi password
+//      containing mood letters (or even "SRPK") can neither change
+//      her mood nor trigger a pack upload.
+//   2. SRPK theme-pack uploads (themepack.h) - while a pack is
+//      streaming (ThemePack::receiving()) every byte goes straight
+//      to the watcher, '>' and newlines included: pack payloads are
+//      binary and are never mistaken for provisioning.
+//   3. Everything else goes through the theme-pack watcher exactly
+//      as in v2, landing in serialCommandByte() above.
+//  A pack upload begins with the SRPK magic at a line start; its
+//  first byte is 'S', never '>', so the two never collide.
+// ---------------------------------------------------------------------
+void pollSerial() {
+  static bool provMode = false;
+  static char provBuf[513];  // room for a full >config={...} JSON line
+  static size_t provLen = 0;
+  static bool atLineStart = true;
+
+  while (Serial.available()) {
+    int rb = Serial.read();
+    if (rb < 0) break;
+    uint8_t b = (uint8_t)rb;
+
+    if (ThemePack::receiving()) {  // mid-pack: raw bytes, no exceptions
+      ThemePack::feedSerial(b, serialCommandByte);
+      atLineStart = false;
+      continue;
+    }
+
+    if (provMode) {
+      if (b == '\n' || b == '\r') {
+        provBuf[provLen] = '\0';
+        if (provLen > 0) PetLink::handleProvisionLine(provBuf);
+        provMode = false;
+        provLen = 0;
+        atLineStart = true;
+      } else if (b == 0x08 || b == 0x7F) {  // backspace / DEL
+        if (provLen > 0) provLen--;
+      } else if (provLen < sizeof(provBuf) - 1) {
+        provBuf[provLen++] = (char)b;
+      }  // else: over-long line, extra bytes dropped
+      continue;
+    }
+
+    if (atLineStart && b == '>') {
+      provMode = true;
+      provLen = 0;
+      atLineStart = false;
+      continue;
+    }
+
+    ThemePack::feedSerial(b, serialCommandByte);
+    atLineStart = (b == '\n' || b == '\r');
+  }
+}
+
+// ---------------------------------------------------------------------
 //  IMU triggers: shake -> Excited, face-down -> Grumpy,
 //  stillness -> Sleepy, motion after sleep -> Happy.
 //  Axis note (from LOLIN's factory IMU demo on this board): face-up on
@@ -221,6 +448,8 @@ void serialCommandByte(uint8_t b) {
 float prevAx = 0, prevAy = 0, prevAz = -1;
 int shakeHits = 0;
 unsigned long lastShakeAt = 0;
+unsigned long firstShakeHitAt = 0;
+unsigned long motionSince = 0;  // v3.2.1: start of the current sustained-motion run
 unsigned long flipStartAt = 0;
 
 void pollImu() {
@@ -239,22 +468,73 @@ void pollImu() {
                      (az - prevAz) * (az - prevAz));
   prevAx = ax; prevAy = ay; prevAz = az;
 
-  // --- motion = activity (and her alarm clock while Sleepy) ---
-  if (fabsf(mag - 1.0f) > 0.15f || gyroMag > 30.0f) {
+  // --- walking: steps are rhythmic jerk pulses at a human cadence,
+  // counted on their own track so a carried pet doesn't read as a
+  // shake, and desk bumps (no cadence) never accumulate. Enter after
+  // ~5 in-cadence steps, leave after 2.5 s without one. ---
+  if (jerk > 0.35f && now - lastStepAt > 260) {
+    unsigned long interval = (lastStepAt == 0) ? 0 : now - lastStepAt;
+    if (interval >= 280 && interval <= 950) stepStreak++;
+    else stepStreak = 1;
+    lastStepAt = now;
+    stepPhase = !stepPhase;
     noteActivity();
-    if (mood == MOOD_SLEEPY) {  // picked up! (chart: motion after sleep = Happy)
+    if (walking) drawWalkingOverlay();
+    if (mood == MOOD_SLEEPY && stepStreak >= 2) {  // carried off mid-nap
+      PetLink::sendEvent("pickup", "motion");
       ringIndex = -1;
       enterMood(MOOD_HAPPY, 3000);
       return;
     }
   }
+  if (!walking && stepStreak >= 5) {
+    walking = true;
+    Serial.println("[imu] walking");
+    drawWalkingOverlay();
+  }
+  if (walking && now - lastStepAt > 2500) {
+    walking = false;
+    stepStreak = 0;
+    Serial.println("[imu] walking stopped");
+    drawCurrentFace();  // wipe the step marks
+  }
 
-  // --- shake: several sharp jerks inside a short window ---
-  if (jerk > 0.5f) { shakeHits++; lastShakeAt = now; }
-  if (now - lastShakeAt > 1200) shakeHits = 0;
-  if (shakeHits >= 4 && now - lastExcitedAt > EXCITED_COOLDOWN_MS) {
+  // --- motion = activity (and her alarm clock while Sleepy) ---
+  // v3.2 daily levels were 0.25 g / 50 dps; v3.2.1 raises the gate
+  // to 0.35 g / 70 dps and, more importantly, WAKING her takes the
+  // motion sustained ~0.5 s: one lively sample is a desk bump, half
+  // a second of it is a hand picking her up. Any motion still counts
+  // as activity for the sleep timer either way.
+  bool motionNow = (fabsf(mag - 1.0f) > 0.35f || gyroMag > 70.0f);
+  if (motionNow) {
+    noteActivity();
+    if (motionSince == 0) motionSince = now;
+    if (mood == MOOD_SLEEPY && now - motionSince >= 500) {
+      PetLink::sendEvent("pickup", "motion");
+      ringIndex = -1;
+      motionSince = 0;
+      enterMood(MOOD_HAPPY, 3000);
+      return;
+    }
+  } else {
+    motionSince = 0;
+  }
+
+  // --- shake: sharp jerks that must also SPAN a minimum window, so
+  // one jolt's ringing can't fake it. v3.2.1: 1.0 g, 6 hits spanning
+  // >= 350 ms inside a 2 s window (v3.2 was 0.8 g; handling her in
+  // one hand still tripped it). ---
+  if (!walking && jerk > 1.0f) {
+    if (shakeHits == 0) firstShakeHitAt = now;
+    shakeHits++;
+    lastShakeAt = now;
+  }
+  if (now - lastShakeAt > 2000) shakeHits = 0;
+  if (shakeHits >= 6 && now - firstShakeHitAt >= 350 &&
+      now - lastExcitedAt > EXCITED_COOLDOWN_MS) {
     shakeHits = 0;
     lastExcitedAt = now;
+    PetLink::sendEvent("shake", "imu");
     enterMood(MOOD_EXCITED, 3000);
     return;
   }
@@ -265,6 +545,7 @@ void pollImu() {
     if (now - flipStartAt > FLIP_HOLD_MS && now - lastGrumpAt > GRUMP_COOLDOWN_MS &&
         mood != MOOD_GRUMPY) {
       lastGrumpAt = now;
+      PetLink::sendEvent("flip", "face-down");
       enterMood(MOOD_GRUMPY, 4000);
     }
   } else if (az < 0.3f) {
@@ -297,7 +578,7 @@ void splash() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawString("SERA", 64, 44, 4);
   tft.setTextColor(tft.color565(140, 200, 255), TFT_BLACK);
-  tft.drawString("sera-vice v2", 64, 70, 2);
+  tft.drawString("sera-vice v3.2", 64, 70, 2);
 #ifdef SERA_PANEL_GC9A01
   tft.drawString("panel: GC9A01", 64, 88, 2);
 #elif defined(SERA_PANEL_ST7789)
@@ -349,7 +630,17 @@ void setup() {
   lastMotionAt = millis();
   enterMood(MOOD_CONTENT, 0);
 
-  Serial.println("Sera-vice v2 booted.");
+  // PetLink (v3): register the mood-engine glue, then load the saved
+  // config and arm the link state machine. loop() drives it from
+  // here; with nothing provisioned it never touches Wi-Fi and she
+  // behaves exactly as v2.
+  PetLink::setMoodProvider(petlinkCurrentMood);
+  PetLink::onMoodSet(petlinkMoodSet);
+  PetLink::onMoodClear(petlinkMoodClear);
+  PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
+  PetLink::init();
+
+  Serial.println("Sera-vice v3.2.1 booted.");
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)
@@ -367,30 +658,57 @@ void loop() {
   if (btnLeft.poll()) onButtonGreet();
   if (btnOk.poll()) { noteActivity(); ringStep(+1); }
   if (btnRight.poll()) { noteActivity(); ringStep(-1); }
-  // Serial goes through the theme-pack watcher: bytes that turn out
-  // to be an SRPK upload are staged + verified by themepack.h, all
-  // others land in serialCommandByte() as ordinary commands.
-  while (Serial.available()) {
-    int b = Serial.read();
-    if (b < 0) break;
-    ThemePack::feedSerial((uint8_t)b, serialCommandByte);
-  }
+  // Serial: '>' provisioning lines, SRPK pack uploads and single-
+  // letter commands share the port - see pollSerial() for the rules.
+  pollSerial();
   ThemePack::pollTimeouts();
-  if (ThemePack::takeInstalledEvent()) drawCurrentFace();  // new pack: show her face
+  if (ThemePack::takeInstalledEvent()) {
+    PetLink::setPackName(ThemePack::name());  // keep hello/heartbeat honest
+    drawCurrentFace();  // new pack: show her face
+  }
+
+  // PetLink link state machine (Wi-Fi + relay socket + heartbeats).
+  // Incoming mood.set / mood.clear land in the petlink* handlers
+  // above via callbacks fired from inside the WebSocket loop.
+  PetLink::loop();
+
+  // Link icon: repaint just the badge when the link state changes
+  // (face draws repaint it too - see drawCurrentFace).
+  static PetLink::LinkStatus lastLinkStatus = PetLink::LINK_OFF;
+  PetLink::LinkStatus ls = PetLink::linkStatus();
+  if (ls != lastLinkStatus) {
+    lastLinkStatus = ls;
+    drawLinkIcon();
+  }
 
   // --- IMU at ~16 Hz (paused while a pack streams in: draining the
   // serial buffer promptly matters more than motion for a few seconds)
   static unsigned long lastImuAt = 0;
   if (now - lastImuAt > 60 && !ThemePack::receiving()) { lastImuAt = now; pollImu(); }
 
-  // --- transient mood expiry ---
+  // --- mood expiry, layered (v3.2): a lapsed local mood hands the
+  // display back to a still-held push; a lapsed push on the display
+  // settles at rest; a push expiring UNDER a local mood just drops
+  // off the file. ---
   if (!moodSticky && now >= moodExpiresAt) {
     if (mood == MOOD_THINKING) playJingle(Jingles::DONE);  // chart: Done chirp on completion
-    enterMood(restMood(), 0);
+    if (localInForce) {
+      releaseLocal();
+    } else {
+      agentActive = false;
+      showMood(restMood(), true, 0);
+    }
+  }
+  if (agentActive && !agentSticky && localInForce && now >= agentExpiresAt) {
+    agentActive = false;
+    Serial.println("[mood] push lapsed under local mood");
   }
 
-  // --- long stillness -> Sleepy (checked last; motion resets it) ---
-  if (mood != MOOD_SLEEPY && moodSticky && now - lastMotionAt > SLEEP_AFTER_MS) {
+  // --- long stillness -> Sleepy (checked last; motion resets it).
+  // Applies whenever she isn't mid-local-transient: a held push and
+  // a sticky local mood both give way to sleep. ---
+  if (mood != MOOD_SLEEPY && !(localInForce && !moodSticky) &&
+      now - lastMotionAt > SLEEP_AFTER_MS) {
     enterMood(MOOD_SLEEPY, 0);
   }
 

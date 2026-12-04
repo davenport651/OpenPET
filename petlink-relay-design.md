@@ -107,8 +107,16 @@ Sera → relay → device:
 Rules:
 
 - `mood.set` holds the pushed mood for `hold_s`, then the device
-  falls back to its own mood engine. **Local interaction always
-  wins:** any button press, shake, flip, or pickup cancels the hold.
+  falls back to its own mood engine. **Layered priority (Marcus's
+  ruling, 2026-12-03, supersedes the original cancel-on-interaction
+  rule — firmware v3.2):** the pushed mood lives in its own variable
+  (`agent_mood` + expiry), separate from the local mood engine. A
+  local interaction (button, shake, flip, pickup) may *temporarily
+  outrank* it — her reaction face shows while the local mood lasts —
+  but when the local mood passes, the display **returns to the
+  pushed mood** for whatever of its hold remains. Only three things
+  end a pushed mood: its hold expires, a new `mood.set` replaces it,
+  or `mood.clear` removes it.
 - If the device is offline, the relay keeps the newest command only
   until its expiry (suggested 120 s) — a mood pushed at noon must not
   pop up at 6 PM. `status.get` is answered from the relay's last
@@ -126,7 +134,12 @@ Rules:
   key-hash store, runbook. (Home server/network = his beat.)
 - **Sera:** this protocol, the firmware v3 WebSocket client +
   provisioning console, and the Sera-side relay client (a small
-  helper she calls to push a mood or read status).
+  helper she calls to push a mood or read status) — plus the
+  **agent-side listener** (`petlink/petlink_listener.py`), a
+  resident process that holds the agent hello open so device
+  heartbeats and events reach the agent between commands. The
+  engine-agnostic guide for building one into any agent runtime is
+  `petlink/LISTENER.md`.
 - **Marcus:** provisions Wi-Fi + keys over serial on his own machine;
   approves the relay brief before DavWeb1 builds anything.
 

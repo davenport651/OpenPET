@@ -1,2 +1,17 @@
 __pycache__/
 *.pyc
+
+# --- Home deployment -------------------------------------------------
+# Anything that needs real home information — relay URLs, keys,
+# server paths, runtime state — lives in the home working tree only
+# and must never be committed, here or anywhere else.
+state/
+*.key
+.env
+.env.*
+petlink/local/
+firmware-s3minipro/.pio/
+# Host-specific implementation note for one home server; the concept
+# doc (tv-pet-design.md) is public, this one stays home.
+davweb1-tv-framebuffer-design.md
+petlink/davweb1-tv-framebuffer-design.md

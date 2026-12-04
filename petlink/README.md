@@ -13,6 +13,20 @@ no LAN relaying).
 - `Dockerfile`, `docker-compose.yml` — container (UID 10001, read-only rootfs,
   no-new-privileges, all caps dropped, loopback-only port).
 
+## Agent side
+
+- `petlink_agent.py` — the one-shot client: hello, status, push a
+  mood, clear a mood. Connects, acts, hangs up.
+- `petlink_listener.py` — the resident listener: holds the agent
+  hello open and records heartbeats, events, and mood changes to a
+  state file + event log, so the agent can *notice* its pet between
+  commands. **Read `LISTENER.md`** — it explains the pattern for any
+  agent engine (Muse, OpenCode, Codex, a local-model harness, …),
+  including supervision and how to wire the state/log files into an
+  agent's own runtime.
+- `petlink-listener.service` — a systemd unit for the listener
+  (adapt paths; see LISTENER.md on supervision).
+
 ## Topology
 
 ```

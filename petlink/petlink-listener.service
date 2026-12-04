@@ -1,0 +1,18 @@
+[Unit]
+Description=PetLink agent listener (standing ear on the paired OpenPET)
+After=network-online.target
+Wants=network-online.target
+
+# Template unit — adapt every path to your deployment before use:
+# the clone of this repo, the virtualenv, the key file, and the
+# state directory are all deployment-specific and are NOT in git.
+
+[Service]
+Type=simple
+ExecStart=/opt/openpet/petlink/.venv/bin/python3 /opt/openpet/petlink/petlink_listener.py --key-file /etc/petlink/agent.key --state-file /var/lib/petlink/listener-state.json --log-file /var/lib/petlink/listener-events.jsonl
+Restart=always
+RestartSec=5
+WorkingDirectory=/opt/openpet
+
+[Install]
+WantedBy=default.target

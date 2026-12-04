@@ -1,0 +1,749 @@
+// =====================================================================
+//  petlink.h - PetLink client for Sera-vice firmware v3
+// ---------------------------------------------------------------------
+//  PetLink is the call-home link designed in ../petlink-relay-design.md
+//  and implemented by ../petlink/petlink_relay.py: the board joins
+//  Wi-Fi, dials OUT to a small WebSocket relay, and pairs with Sera's
+//  agent client by device id. Nobody dials in; there are no port
+//  forwards; the relay forwards a strict allow-list of JSON messages
+//  and nothing else.
+//
+//  THIS FILE MATCHES petlink_relay.py EXACTLY (v0 protocol):
+//   * The FIRST message on the socket must be the hello, inside the
+//     relay's 10 s hello timeout:
+//       {"type":"hello","device":<device_id>,"key":<device_key>,
+//        "fw":"3.0","pack":<pack name>,"mood":<wire mood>}
+//     The relay identifies the sender's role by hashing "key" against
+//     its stored pair; extra fields (fw/pack/mood) are ignored by the
+//     relay and kept for the agent. Keys travel inside the TLS
+//     connection, never in the URL.
+//   * Relay's hello reply:
+//       {"type":"hello","device":<id>,"server_time":<epoch>,
+//        "server_time_iso":<iso>}
+//     We keep server_time as our clock (design: the board gains a
+//     clock from the relay, no NTP work).
+//   * Device -> agent allow-list is ONLY: heartbeat, event, mood.ack.
+//     In particular there is no "status" message from the device: a
+//     forwarded "status.get" is answered with a fresh heartbeat
+//     (the relay caches the latest heartbeat for offline answers).
+//   * Agent -> device (forwarded by the relay): mood.set, mood.clear,
+//     status.get. Mood names on the wire are lowercase:
+//     content happy thinking excited smug worried grumpy sleepy.
+//   * mood.set holds for hold_s seconds, then the local mood engine
+//     resumes (main.cpp's transient-mood expiry does exactly this).
+//     Local interaction always wins: any local enterMood() overrides
+//     the push, and physical interactions are reported as events.
+//   * Messages are capped at 4096 bytes by the relay; ours are tiny.
+//   * Reconnect: capped exponential backoff 2 s -> 60 s (design doc).
+//
+//  PROVISIONING (serial, runtime - never compiled in):
+//  Lines starting with '>' are intercepted by main.cpp's serial
+//  reader BEFORE the theme-pack watcher, buffered to end-of-line and
+//  handed to handleProvisionLine() here. They are never fed to the
+//  SRPK matcher or the mood letters, so a password containing 'c' or
+//  even "SRPK" can do no harm. Commands (GETTING_STARTED.md step 3):
+//      >wifi_add=<ssid>        stage an SSID
+//      >wifi_pass=<password>   save staged SSID + password to NVS
+//      >relay_url=wss://host/path
+//      >device_id=<id>
+//      >device_key=<key>       saved, never echoed back
+//      >link_reset             forget ALL of the above (NVS wipe)
+//      >link_status            show config state (secrets: set/not set)
+//      >config={...}           one-line JSON with any subset of
+//                              ssid/pass/relay_url/device_id/device_key
+//                              - the PC-configurator path: everything
+//                              lands at once, applied together
+//      >reboot                 restart the board (config kept)
+//  Setters do NOT restart the link on the spot: each one schedules a
+//  single restart ~2.5 s after the LAST command of a burst, so a
+//  pasted block of lines (or a configurator writing at machine speed)
+//  can't tear down an attempt mid-connect - that per-command restart
+//  was the December 2026 "cannot set config" race.
+//  Up to MAX_WIFI_NETWORKS networks are saved so she can roam.
+//  Everything lives in the "petlink" Preferences (NVS) namespace;
+//  WiFi.persistent(false) stops the Arduino core keeping a second
+//  copy of the credentials in its own NVS store.
+//
+//  TLS NOTE (deliberate v3 trade-off, flagged in BUILDLOG): the
+//  WebSockets client is used without a pinned CA, i.e. the TLS
+//  handshake encrypts but does not yet verify the relay's chain -
+//  there is no provisioning path for a CA cert yet. The home relay
+//  sits behind a Let's Encrypt proxy; pinning that root (or adding
+//  a >relay_ca= provisioning step) is the known follow-up.
+// =====================================================================
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <WebSocketsClient.h>
+#include <WiFi.h>
+
+#include "faces.h"  // Mood enum + MOOD_COUNT
+
+namespace PetLink {
+
+const char* const FW_VERSION = "3.2.1";
+const int MAX_WIFI_NETWORKS = 4;
+const char* const PREF_NAMESPACE = "petlink";
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
+const unsigned long HEARTBEAT_INTERVAL_MS = 30000UL;
+const unsigned long BACKOFF_START_MS = 2000UL;
+const unsigned long BACKOFF_MAX_MS = 60000UL;
+const unsigned long DEFAULT_HOLD_S = 300UL;  // mood.set without hold_s
+
+// ---- wire mood names (lowercase, per the relay design) --------------
+inline const char* moodWireName(Mood m) {
+  static const char* const NAMES[MOOD_COUNT] = {
+      "content", "happy", "thinking", "excited",
+      "smug",    "worried", "grumpy",  "sleepy"};
+  if (m < 0 || m >= MOOD_COUNT) return "content";
+  return NAMES[m];
+}
+
+inline bool moodFromWireName(const char* s, Mood& out) {
+  if (!s) return false;
+  for (int i = 0; i < MOOD_COUNT; i++) {
+    if (strcasecmp(s, moodWireName((Mood)i)) == 0) {
+      out = (Mood)i;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- callbacks into main.cpp (the mood engine lives there) ----------
+typedef Mood (*MoodProvider)();  // current mood, for hello/heartbeat
+typedef Mood (*MoodSetHandler)(Mood mood, unsigned long holdMs, const char* id);
+typedef Mood (*MoodClearHandler)(const char* id);
+
+MoodProvider g_moodProvider = nullptr;
+MoodSetHandler g_moodSetHandler = nullptr;
+MoodClearHandler g_moodClearHandler = nullptr;
+char g_packName[27] = "";
+
+inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
+inline void onMoodSet(MoodSetHandler fn) { g_moodSetHandler = fn; }
+inline void onMoodClear(MoodClearHandler fn) { g_moodClearHandler = fn; }
+inline void setPackName(const char* name) {
+  strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
+  g_packName[sizeof(g_packName) - 1] = '\0';
+}
+
+inline Mood currentMood() {
+  return g_moodProvider ? g_moodProvider() : MOOD_CONTENT;
+}
+
+// ---- configuration (NVS) ---------------------------------------------
+struct Config {
+  String ssids[MAX_WIFI_NETWORKS];
+  String passes[MAX_WIFI_NETWORKS];
+  int wifiCount = 0;
+  String relayUrl;
+  String deviceId;
+  String deviceKey;
+};
+Config g_cfg;
+String g_pendingSsid;  // staged by >wifi_add=, committed by >wifi_pass=
+
+inline void loadConfig() {
+  Preferences prefs;
+  g_cfg = Config();
+  if (!prefs.begin(PREF_NAMESPACE, true)) return;
+  g_cfg.wifiCount = (int)prefs.getUInt("wifi_count", 0);
+  if (g_cfg.wifiCount > MAX_WIFI_NETWORKS) g_cfg.wifiCount = MAX_WIFI_NETWORKS;
+  if (g_cfg.wifiCount < 0) g_cfg.wifiCount = 0;
+  for (int i = 0; i < g_cfg.wifiCount; i++) {
+    char k[12];
+    snprintf(k, sizeof(k), "ssid%d", i);
+    g_cfg.ssids[i] = prefs.getString(k, "");
+    snprintf(k, sizeof(k), "pass%d", i);
+    g_cfg.passes[i] = prefs.getString(k, "");
+  }
+  g_cfg.relayUrl = prefs.getString("relay_url", "");
+  g_cfg.deviceId = prefs.getString("device_id", "");
+  g_cfg.deviceKey = prefs.getString("device_key", "");
+  prefs.end();
+}
+
+inline void saveWifiList() {
+  Preferences prefs;
+  if (!prefs.begin(PREF_NAMESPACE, false)) return;
+  prefs.putUInt("wifi_count", (uint32_t)g_cfg.wifiCount);
+  for (int i = 0; i < g_cfg.wifiCount; i++) {
+    char k[12];
+    snprintf(k, sizeof(k), "ssid%d", i);
+    prefs.putString(k, g_cfg.ssids[i]);
+    snprintf(k, sizeof(k), "pass%d", i);
+    prefs.putString(k, g_cfg.passes[i]);
+  }
+  prefs.end();
+}
+
+inline void saveString(const char* key, const String& value) {
+  Preferences prefs;
+  if (!prefs.begin(PREF_NAMESPACE, false)) return;
+  prefs.putString(key, value);
+  prefs.end();
+}
+
+inline bool linkConfigured() {
+  return g_cfg.wifiCount > 0 && g_cfg.relayUrl.length() > 0 &&
+         g_cfg.deviceId.length() > 0 && g_cfg.deviceKey.length() > 0;
+}
+
+// ---- connection state ---------------------------------------------------
+WebSocketsClient g_ws;
+bool g_wsStarted = false;
+bool g_wsBlocked = false;  // bad URL / missing creds until config changes
+bool g_authed = false;
+unsigned long g_backoffMs = BACKOFF_START_MS;
+unsigned long g_lastHeartbeatAt = 0;
+
+enum WifiState : uint8_t { WIFI_IDLE, WIFI_CONNECTING, WIFI_UP };
+WifiState g_wifiState = WIFI_IDLE;
+int g_netIdx = 0;
+unsigned long g_attemptStartedAt = 0;
+unsigned long g_nextWifiAttemptAt = 0;
+
+// Debounced link restart (see the header note): setters schedule ONE
+// restart a few seconds after the last provisioning command of a
+// burst instead of restarting per command.
+bool g_restartPending = false;
+unsigned long g_restartAt = 0;
+
+// Server clock learned from the hello reply (epoch seconds).
+uint32_t g_serverEpochSync = 0;
+unsigned long g_millisSync = 0;
+bool g_timeSynced = false;
+
+inline uint32_t epochNow() {
+  if (!g_timeSynced) return 0;
+  return g_serverEpochSync + (uint32_t)((millis() - g_millisSync) / 1000UL);
+}
+
+inline bool linkUp() { return g_authed; }
+
+// Coarse link state for the on-screen status icon (drawn by main.cpp).
+enum LinkStatus : uint8_t {
+  LINK_OFF,        // no Wi-Fi saved - local-only pet
+  LINK_WIFI_DOWN,  // Wi-Fi configured but not joined
+  LINK_WIFI_ONLY,  // Wi-Fi joined, relay socket not authenticated
+  LINK_ONLINE      // relay hello accepted - fully linked
+};
+inline LinkStatus linkStatus() {
+  if (g_cfg.wifiCount == 0) return LINK_OFF;
+  if (g_wifiState != WIFI_UP) return LINK_WIFI_DOWN;
+  return g_authed ? LINK_ONLINE : LINK_WIFI_ONLY;
+}
+
+// ---- outgoing messages --------------------------------------------------
+inline bool sendJson(JsonDocument& doc) {
+  if (!g_ws.isConnected()) return false;
+  String out;
+  serializeJson(doc, out);
+  return g_ws.sendTXT(out);
+}
+
+inline void sendHeartbeat() {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "heartbeat";
+  doc["uptime_s"] = millis() / 1000UL;
+  doc["rssi"] = (long)WiFi.RSSI();
+  doc["mood"] = moodWireName(currentMood());
+  doc["fw"] = FW_VERSION;
+  doc["pack"] = g_packName;
+  if (sendJson(doc)) g_lastHeartbeatAt = millis();
+}
+
+// Physical interactions, reported to the agent (button/shake/flip/
+// pickup). No-op while offline - local life goes on regardless.
+inline void sendEvent(const char* event, const char* detail) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "event";
+  doc["event"] = event;
+  doc["detail"] = detail;
+  sendJson(doc);
+}
+
+inline void sendAck(const char* id, Mood applied, uint32_t heldUntil) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "mood.ack";
+  doc["id"] = id;
+  doc["mood"] = moodWireName(applied);
+  doc["held_until"] = heldUntil;
+  sendJson(doc);
+}
+
+inline void sendHello() {
+  JsonDocument doc;
+  doc["type"] = "hello";
+  doc["device"] = g_cfg.deviceId;
+  doc["key"] = g_cfg.deviceKey;  // inside TLS, never in the URL
+  doc["fw"] = FW_VERSION;
+  doc["pack"] = g_packName;
+  doc["mood"] = moodWireName(currentMood());
+  sendJson(doc);
+  Serial.println("[link] hello sent, waiting for the relay's reply");
+}
+
+// ---- incoming messages ----------------------------------------------------
+inline void handleText(uint8_t* payload, size_t length) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length)) return;
+  const char* type = doc["type"];
+  if (!type) return;
+
+  if (strcmp(type, "hello") == 0) {
+    // The relay's hello reply: we are authenticated from here on.
+    uint32_t serverTime = doc["server_time"].as<uint32_t>();
+    if (serverTime > 0) {
+      g_serverEpochSync = serverTime;
+      g_millisSync = millis();
+      g_timeSynced = true;
+    }
+    g_authed = true;
+    g_backoffMs = BACKOFF_START_MS;
+    g_ws.setReconnectInterval(g_backoffMs);
+    Serial.printf("[link] relay hello OK (server_time=%u) - link is UP\n",
+                  (unsigned)serverTime);
+    sendHeartbeat();
+    return;
+  }
+
+  if (!g_authed) return;  // nothing else counts before the hello reply
+
+  if (strcmp(type, "mood.set") == 0) {
+    Mood m;
+    const char* moodStr = doc["mood"];
+    if (!moodFromWireName(moodStr, m)) {
+      Serial.printf("[link] mood.set with unknown mood '%s' - dropped\n",
+                    moodStr ? moodStr : "(null)");
+      return;
+    }
+    const char* id = doc["id"];
+    if (!id) id = "";
+    unsigned long holdS = doc["hold_s"].as<unsigned long>();
+    if (doc["hold_s"].isNull()) holdS = DEFAULT_HOLD_S;
+    Serial.printf("[link] mood.set %s hold=%lus id=%s\n", moodStr,
+                  holdS, id);
+    if (g_moodSetHandler) {
+      Mood applied = g_moodSetHandler(m, holdS * 1000UL, id);
+      // held_until is a server-epoch second; 0 = held (sticky).
+      sendAck(id, applied, holdS > 0 ? epochNow() + holdS : 0);
+    }
+    return;
+  }
+
+  if (strcmp(type, "mood.clear") == 0) {
+    const char* id = doc["id"];
+    if (!id) id = "";
+    Serial.printf("[link] mood.clear id=%s\n", id);
+    if (g_moodClearHandler) {
+      Mood applied = g_moodClearHandler(id);
+      sendAck(id, applied, epochNow());
+    }
+    return;
+  }
+
+  if (strcmp(type, "status.get") == 0) {
+    // No device "status" type exists in the relay allow-list; a
+    // fresh heartbeat IS the status answer (and refreshes the
+    // relay's cache for when we are offline).
+    sendHeartbeat();
+    return;
+  }
+
+  Serial.printf("[link] ignoring message type '%s'\n", type);
+}
+
+inline void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_DISCONNECTED:
+      g_authed = false;
+      g_backoffMs = g_backoffMs * 2;
+      if (g_backoffMs > BACKOFF_MAX_MS) g_backoffMs = BACKOFF_MAX_MS;
+      if (g_wsStarted) g_ws.setReconnectInterval(g_backoffMs);
+      Serial.printf("[link] relay socket dropped; next try in %lu ms\n",
+                    g_backoffMs);
+      break;
+    case WStype_CONNECTED:
+      Serial.println("[link] relay socket open");
+      sendHello();
+      break;
+    case WStype_TEXT:
+      handleText(payload, length);
+      break;
+    case WStype_ERROR:
+      Serial.println("[link] relay socket error");
+      break;
+    default:
+      break;  // BIN / fragments / ping-pong: the library handles them
+  }
+}
+
+// ---- link (re)start -------------------------------------------------------
+inline void restartLink() {
+  // Config changed: tear everything down and let loop() rebuild it.
+  g_restartPending = false;
+  if (g_wsStarted) g_ws.disconnect();
+  g_wsStarted = false;
+  g_wsBlocked = false;
+  g_authed = false;
+  g_backoffMs = BACKOFF_START_MS;
+  WiFi.disconnect();
+  g_wifiState = WIFI_IDLE;
+  g_netIdx = 0;
+  g_nextWifiAttemptAt = millis();
+}
+
+// What the setters call instead of restartLink(): one restart, a few
+// seconds after the burst of commands ends. Each new command pushes
+// the deadline out, so a configurator can stream the whole setup and
+// she restarts exactly once, at the end.
+inline void scheduleRestart() {
+  g_restartPending = true;
+  g_restartAt = millis() + 2500UL;
+}
+
+inline bool parseRelayUrl(const String& url, bool& sslOut, String& hostOut,
+                          uint16_t& portOut, String& pathOut) {
+  String rest;
+  if (url.startsWith("wss://")) {
+    sslOut = true;
+    portOut = 443;
+    rest = url.substring(6);
+  } else if (url.startsWith("ws://")) {
+    sslOut = false;
+    portOut = 80;
+    rest = url.substring(5);
+  } else {
+    return false;
+  }
+  int slash = rest.indexOf('/');
+  String hostPort = (slash >= 0) ? rest.substring(0, slash) : rest;
+  pathOut = (slash >= 0) ? rest.substring(slash) : "/";
+  int colon = hostPort.indexOf(':');
+  if (colon >= 0) {
+    hostOut = hostPort.substring(0, colon);
+    portOut = (uint16_t)hostPort.substring(colon + 1).toInt();
+  } else {
+    hostOut = hostPort;
+  }
+  return hostOut.length() > 0 && portOut > 0;
+}
+
+inline void startWs() {
+  bool ssl;
+  String host, path;
+  uint16_t port;
+  if (!parseRelayUrl(g_cfg.relayUrl, ssl, host, port, path)) {
+    Serial.printf("[link] relay_url '%s' is not a ws:// or wss:// URL - "
+                  "fix it with >relay_url=\n",
+                  g_cfg.relayUrl.c_str());
+    g_wsBlocked = true;
+    return;
+  }
+  if (g_cfg.deviceId.length() == 0 || g_cfg.deviceKey.length() == 0) {
+    Serial.println("[link] relay set but device_id / device_key missing - "
+                   "provision them over serial (see > commands)");
+    g_wsBlocked = true;
+    return;
+  }
+  if (ssl) {
+    g_ws.beginSSL(host.c_str(), port, path.c_str());
+  } else {
+    g_ws.begin(host.c_str(), port, path.c_str());
+  }
+  g_ws.onEvent(onWsEvent);
+  g_ws.setReconnectInterval(g_backoffMs);
+  g_wsStarted = true;
+  Serial.printf("[link] dialling relay %s://%s:%u%s\n", ssl ? "wss" : "ws",
+                host.c_str(), (unsigned)port, path.c_str());
+}
+
+// ---- provisioning console -------------------------------------------------
+inline void printStatus() {
+  Serial.println("[link] ---- PetLink status ----");
+  Serial.printf("[link] firmware v%s, pack \"%s\"\n", FW_VERSION, g_packName);
+  Serial.printf("[link] wifi networks saved: %d", g_cfg.wifiCount);
+  for (int i = 0; i < g_cfg.wifiCount; i++) {
+    Serial.printf("%s%s", i ? ", " : " (", g_cfg.ssids[i].c_str());
+  }
+  if (g_cfg.wifiCount) Serial.print(")");
+  Serial.println();
+  Serial.printf("[link] relay_url: %s\n",
+                g_cfg.relayUrl.length() ? g_cfg.relayUrl.c_str() : "(not set)");
+  Serial.printf("[link] device_id: %s\n",
+                g_cfg.deviceId.length() ? g_cfg.deviceId.c_str() : "(not set)");
+  Serial.printf("[link] device_key: %s\n",
+                g_cfg.deviceKey.length() ? "set (never shown)" : "(not set)");
+  if (g_wifiState == WIFI_UP) {
+    Serial.printf("[link] wifi UP: %s, IP %s, RSSI %ld dBm\n",
+                  WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                  (long)WiFi.RSSI());
+  } else {
+    Serial.println("[link] wifi: down");
+  }
+  Serial.printf("[link] relay: %s\n",
+                g_authed ? "AUTHENTICATED - link is UP"
+                         : (g_wsStarted ? "connecting..." : "not connected"));
+}
+
+inline void commitNetwork(const String& ssid, const String& pass) {
+  for (int i = 0; i < g_cfg.wifiCount; i++) {
+    if (g_cfg.ssids[i] == ssid) {
+      g_cfg.passes[i] = pass;
+      saveWifiList();
+      Serial.printf("[link] wifi password updated for \"%s\" (%d saved)\n",
+                    ssid.c_str(), g_cfg.wifiCount);
+      return;
+    }
+  }
+  if (g_cfg.wifiCount >= MAX_WIFI_NETWORKS) {
+    // Full: replace the first saved network (no age tracking in v3).
+    g_cfg.ssids[0] = ssid;
+    g_cfg.passes[0] = pass;
+    saveWifiList();
+    Serial.printf("[link] wifi list full - replaced first network with "
+                  "\"%s\" (%d saved)\n",
+                  ssid.c_str(), g_cfg.wifiCount);
+    return;
+  }
+  g_cfg.ssids[g_cfg.wifiCount] = ssid;
+  g_cfg.passes[g_cfg.wifiCount] = pass;
+  g_cfg.wifiCount++;
+  saveWifiList();
+  Serial.printf("[link] wifi saved for \"%s\" (%d saved)\n", ssid.c_str(),
+                g_cfg.wifiCount);
+}
+
+// Handle one provisioning line (the text after '>', no terminator).
+// Returns true if the line was a provisioning command at all.
+inline bool handleProvisionLine(const char* line) {
+  String s(line);
+  s.trim();
+  if (s.startsWith("wifi_add=")) {
+    g_pendingSsid = s.substring(9);
+    if (g_pendingSsid.length() == 0) {
+      Serial.println("[link] wifi_add: empty SSID - ignored");
+    } else {
+      Serial.printf("[link] SSID staged: \"%s\" - now send >wifi_pass=\n",
+                    g_pendingSsid.c_str());
+    }
+    return true;
+  }
+  if (s.startsWith("wifi_pass=")) {
+    if (g_pendingSsid.length() == 0) {
+      Serial.println("[link] wifi_pass with no SSID staged - send "
+                     ">wifi_add=<ssid> first");
+      return true;
+    }
+    // The password itself is never printed back.
+    commitNetwork(g_pendingSsid, s.substring(10));
+    g_pendingSsid = "";
+    scheduleRestart();
+    return true;
+  }
+  if (s.startsWith("config=")) {
+    // One-shot JSON provisioning - the PC-configurator path. Any
+    // subset of {"ssid","pass","relay_url","device_id","device_key"}
+    // in a single line, applied together, ONE scheduled restart.
+    JsonDocument doc;
+    if (deserializeJson(doc, s.c_str() + 7)) {
+      Serial.println("[link] config: bad JSON - nothing saved");
+      return true;
+    }
+    int applied = 0;
+    const char* ssid = doc["ssid"];
+    if (ssid && ssid[0]) {
+      const char* pass = doc["pass"];
+      commitNetwork(String(ssid), String(pass ? pass : ""));
+      applied++;
+    }
+    const char* url = doc["relay_url"];
+    if (url && url[0]) {
+      bool ssl;
+      String host, path;
+      uint16_t port;
+      if (parseRelayUrl(String(url), ssl, host, port, path)) {
+        g_cfg.relayUrl = url;
+        saveString("relay_url", g_cfg.relayUrl);
+        Serial.printf("[link] config: relay_url saved: %s\n", url);
+        applied++;
+      } else {
+        Serial.println("[link] config: relay_url is not a ws:// or "
+                       "wss:// URL - skipped");
+      }
+    }
+    const char* did = doc["device_id"];
+    if (did && did[0]) {
+      g_cfg.deviceId = did;
+      saveString("device_id", g_cfg.deviceId);
+      Serial.printf("[link] config: device_id saved: %s\n", did);
+      applied++;
+    }
+    const char* dkey = doc["device_key"];
+    if (dkey && dkey[0]) {
+      g_cfg.deviceKey = dkey;
+      saveString("device_key", g_cfg.deviceKey);
+      Serial.println("[link] config: device_key saved (not echoed)");
+      applied++;
+    }
+    Serial.printf("[link] config: %d field(s) applied - a single link "
+                  "restart follows\n",
+                  applied);
+    if (applied) scheduleRestart();
+    return true;
+  }
+  if (s.startsWith("relay_url=")) {
+    String url = s.substring(10);
+    bool ssl;
+    String host, path;
+    uint16_t port;
+    if (!parseRelayUrl(url, ssl, host, port, path)) {
+      Serial.println("[link] relay_url must look like "
+                     "wss://host/path - not saved");
+      return true;
+    }
+    g_cfg.relayUrl = url;
+    saveString("relay_url", url);
+    Serial.printf("[link] relay_url saved: %s\n", url.c_str());
+    scheduleRestart();
+    return true;
+  }
+  if (s.startsWith("device_id=")) {
+    g_cfg.deviceId = s.substring(10);
+    saveString("device_id", g_cfg.deviceId);
+    Serial.printf("[link] device_id saved: %s\n", g_cfg.deviceId.c_str());
+    scheduleRestart();
+    return true;
+  }
+  if (s.startsWith("device_key=")) {
+    g_cfg.deviceKey = s.substring(11);
+    saveString("device_key", g_cfg.deviceKey);
+    // The key itself is never printed back.
+    Serial.println("[link] device_key saved (not echoed)");
+    scheduleRestart();
+    return true;
+  }
+  if (s == "reboot") {
+    // Deliberate restart after configuring - provisioning is in NVS
+    // and survives; she comes back up and joins on her own.
+    Serial.println("[link] rebooting now - provisioning is saved and kept");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+    return true;
+  }
+  if (s == "link_reset") {
+    Preferences prefs;
+    if (prefs.begin(PREF_NAMESPACE, false)) {
+      prefs.clear();
+      prefs.end();
+    }
+    g_cfg = Config();
+    g_pendingSsid = "";
+    restartLink();
+    Serial.println("[link] link_reset: Wi-Fi + relay config forgotten. "
+                   "Theme pack and firmware are untouched.");
+    return true;
+  }
+  if (s == "link_status") {
+    printStatus();
+    return true;
+  }
+  Serial.println("[link] unknown provisioning command. Valid: "
+                 ">wifi_add= >wifi_pass= >relay_url= >device_id= "
+                 ">device_key= >config={json} >reboot >link_reset "
+                 ">link_status");
+  return false;
+}
+
+// ---- lifecycle --------------------------------------------------------------
+inline void init() {
+  loadConfig();
+  WiFi.persistent(false);  // our Preferences are the only credential store
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  g_wifiState = WIFI_IDLE;
+  g_nextWifiAttemptAt = millis();
+  Serial.printf("[link] PetLink v%s: %d wifi net(s), relay %s, device %s\n",
+                FW_VERSION, g_cfg.wifiCount,
+                g_cfg.relayUrl.length() ? "set" : "NOT set",
+                g_cfg.deviceId.length() ? g_cfg.deviceId.c_str()
+                                        : "NOT set");
+  if (g_cfg.wifiCount == 0) {
+    Serial.println("[link] no Wi-Fi saved - she is local-only until "
+                   "provisioned (see > commands in help)");
+  }
+}
+
+inline void loop() {
+  unsigned long now = millis();
+
+  // Debounced provisioning restart: fires once, a few seconds after
+  // the last setter of a burst (see scheduleRestart()).
+  if (g_restartPending && (long)(now - g_restartAt) >= 0) {
+    g_restartPending = false;
+    restartLink();
+  }
+
+  // --- Wi-Fi state machine (multi-network, round-robin on failure) ---
+  if (g_cfg.wifiCount == 0) {
+    if (g_wifiState != WIFI_IDLE) {
+      WiFi.disconnect();
+      g_wifiState = WIFI_IDLE;
+    }
+  } else if (g_wifiState == WIFI_IDLE) {
+    if ((long)(now - g_nextWifiAttemptAt) >= 0) {
+      if (g_netIdx >= g_cfg.wifiCount) g_netIdx = 0;
+      Serial.printf("[link] wifi: trying \"%s\"...\n",
+                    g_cfg.ssids[g_netIdx].c_str());
+      WiFi.begin(g_cfg.ssids[g_netIdx].c_str(),
+                 g_cfg.passes[g_netIdx].c_str());
+      g_attemptStartedAt = now;
+      g_wifiState = WIFI_CONNECTING;
+    }
+  } else if (g_wifiState == WIFI_CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) {
+      g_wifiState = WIFI_UP;
+      Serial.printf("[link] wifi UP: %s, IP %s, RSSI %ld dBm\n",
+                    WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                    (long)WiFi.RSSI());
+    } else if (now - g_attemptStartedAt > WIFI_CONNECT_TIMEOUT_MS) {
+      Serial.printf("[link] wifi: \"%s\" did not connect - next network\n",
+                    g_cfg.ssids[g_netIdx].c_str());
+      WiFi.disconnect();
+      g_netIdx = (g_netIdx + 1) % g_cfg.wifiCount;
+      g_wifiState = WIFI_IDLE;
+      g_nextWifiAttemptAt = now + 2000UL;
+    }
+  } else if (g_wifiState == WIFI_UP) {
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[link] wifi lost - reconnecting");
+      if (g_wsStarted) g_ws.disconnect();
+      g_wsStarted = false;
+      g_authed = false;
+      g_netIdx = (g_netIdx + 1) % g_cfg.wifiCount;
+      g_wifiState = WIFI_IDLE;
+      g_nextWifiAttemptAt = now + 2000UL;
+    }
+  }
+
+  // --- WebSocket: only while Wi-Fi is up ---
+  if (g_wifiState == WIFI_UP) {
+    if (!g_wsStarted && !g_wsBlocked) startWs();
+    if (g_wsStarted) {
+      g_ws.loop();
+      if (g_authed && now - g_lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+        sendHeartbeat();
+      }
+    }
+  }
+}
+
+}  // namespace PetLink

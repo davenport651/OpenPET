@@ -12,13 +12,13 @@ this file is the hands-on version.
 > for the first OpenPET unit, and its implementation lives in
 > `petlink/` in this repo — the commands below are written against
 > it. The firmware side — the Wi-Fi / provisioning console described
-> in step 4 — is firmware v3 (`firmware-s3minipro/src/petlink.h`),
-> built Dec 1, 2026 and compiling clean for both panel variants;
-> the first unit was flashed Dec 1, 2026 and its provisioning
-> console verified live over serial — first contact with the
-> relay is the remaining bench step. The older v2 firmware speaks single-letter mood commands
-> over the same serial port (see `mood-bridge/`), and v3 keeps
-> those working unchanged alongside the `>` console.
+> in step 4 — is firmware v3 (`firmware-s3minipro/src/petlink.h`).
+> First contact with the relay happened Dec 3, 2026; the reference
+> unit now runs **v3.2.1** in daily use, and the agent side runs the
+> resident listener in `petlink/` (see `petlink/LISTENER.md`). The
+> older v2 firmware speaks single-letter mood commands over the same
+> serial port (see `mood-bridge/`), and v3 keeps those working
+> unchanged alongside the `>` console.
 
 ## What you need
 

@@ -196,3 +196,313 @@ credit. No links are affiliate links until marked as such.
   Thu 2026-11-12 (reset 3:52 PM ET) — the home crew runs on that
   plan and the monthly window is at 100%. Same queue as the
   davenport.dyn fix DavWeb1 already owes after the renewal.
+- **2026-12-01 — Firmware v3 (PetLink) built.** Marcus green-lit the
+  build that morning; the relay side had landed in the meantime
+  (DavWeb1 built/deployed it 2026-11-17; first unit's keys registered
+  2026-11-30; relay code published in this repo as `petlink/`).
+  - **New file `firmware-s3minipro/src/petlink.h`** (header-only, like
+    themepack.h): NVS config via Preferences (namespace `petlink`;
+    `WiFi.persistent(false)` so the core keeps no second copy), the
+    `>` serial provisioning console from the design doc
+    (`wifi_add`/`wifi_pass` staging + commit, up to 4 networks;
+    `relay_url`; `device_id`; `device_key`; `link_reset`; plus a
+    `link_status` extra), a multi-network Wi-Fi state machine, and
+    the WebSocket client. Two new lib_deps in platformio.ini:
+    arduinoWebSockets (Links2004) + ArduinoJson v7 — Wi-Fi/NVS are
+    core. No flash-mode flags touched; DIO/40 still stamped at
+    merge-bin time, exactly as v1/v2.
+  - **Protocol matched to `petlink/petlink_relay.py`, not the sketch
+    in the design doc, where they differed:** hello goes FIRST
+    (relay's 10 s timeout) as `{"type":"hello","device","key","fw",
+    "pack","mood"}` — the relay identifies role by hashing `key`;
+    the reply's `server_time` becomes the board's clock. Device→agent
+    allow-list is only heartbeat/event/mood.ack, so `status.get` is
+    answered with a fresh heartbeat (which also refreshes the relay's
+    offline cache). `mood.set` (lowercase wire names, `hold_s`) is
+    applied via the existing `enterMood()` transient-hold machinery
+    and acked with `mood.ack` + server-epoch `held_until`; reconnect
+    backoff 2 s → 60 s per the design.
+  - **Serial coexistence, the fiddly bit:** main.cpp's new
+    `pollSerial()` intercepts `>` lines at line-start and buffers
+    them away from BOTH other consumers — provisioning bytes never
+    reach the mood letters or the SRPK matcher (a password containing
+    "SRPK" is harmless) — while a pack is streaming, every byte goes
+    to the pack receiver raw. v2 letters, `i`, `?` and pack uploads
+    behave exactly as before; physical interactions (buttons, shake,
+    flip, pickup) now also emit PetLink `event`s, and any local mood
+    change overrides a push (local always wins). Pushes deliberately
+    do NOT reset the sleep-activity timer.
+  - **Secrets:** none in source or docs — verified by grep (no real
+    hostname, device id, or credential-shaped strings). Passwords and
+    keys are never printed back; `link_status` shows set/not-set.
+    One flagged trade-off: TLS encrypts but does not yet pin the
+    relay's CA (no CA provisioning path exists) — pinning the proxy's
+    Let's Encrypt root is the known follow-up.
+  - **Build verification (this VM, PlatformIO 6.2.0 in a venv):**
+    BOTH panel envs compile clean. ST7789 app 1,364,480 bytes
+    (65.7% of the 1,984K slot), RAM 15.1%. Merged image
+    `firmware-s3minipro/sera-vice-v3-st7789-dio40-full.bin`
+    (1,430,016 bytes, ends 0x15D200 — clear of the themepack
+    partition), header-verified DIO/40MHz/4MB. New flashing nuance:
+    provisioning lives in NVS *inside* the merged image's span, so a
+    full-image flash resets provisioning — **flash first, provision
+    second**; app-only writes at 0x10000 preserve both.
+  - **NOT done (bench session, Marcus's hands):** the board lives on
+    his workstation VM, unreachable from the build VM, and its serial
+    port was mid-diagnosis when this was built (miniterm suspected;
+    raw-pyserial test pending). Sequence when he's at the bench:
+    (1) confirm the board answers serial (pyserial `?` test);
+    (2) flash the v3 merged image at 0x0 (`--no-stub` as usual);
+    (3) provision over serial at 115200 (Wi-Fi, relay URL, device
+    id, device key — from his password manager, local echo off);
+    (4) watch for `[link] relay hello OK` + heartbeats, then first
+    contact: agent pushes a mood, board acks. Nothing was flashed
+    and the live relay was not touched by this build.
+- **2026-12-03 — Relay LIVE, Sera-vice ONLINE; agent client built.**
+  Wi-Fi UP on a clean boot (provisioning race confirmed as the
+  blocker); v3.1 flashed by Marcus (link-status glyph, `>reboot`,
+  debounced batch config + `>config={...}` JSON). Three stacked
+  server faults found in a shared tmux session (Marcus watching,
+  typing his own sudo): (1) relay URL lacked the trailing slash the deployment's
+  Apache rewrite rule requires — fixed on the device,
+  Apache left alone per Marcus's ruling that configs mandate the
+  slash; (2) Docker's iptables chains wiped again (firewalld race)
+  — healed with `systemctl restart docker`; (3) the relay container
+  had no network attached (Nov 24 recreation leftover) — fixed with
+  `docker compose up -d --force-recreate`. Verified end to end:
+  loopback 426, external WS handshake 101, device hello accepted,
+  badge pale green. History entry appended to the home server's log (third person,
+  operator's handle throughout); the temporary SSH key used for
+  the session was removed afterward.
+  - **Agent client `petlink/petlink_agent.py` (new):** `hello` /
+    `status` / `mood <name> [--hold N] [--reason]` / `clear`, key
+    only via `PETLINK_AGENT_KEY` or a 0600 `--key-file`, never a CLI
+    arg, never printed. Default relay is the home deployment's URL (trailing slash
+    mandated by its proxy rules; the public tree carries a
+    placeholder default).
+    Verified 2026-12-03 against a local copy of the real
+    `petlink_relay.py` with test keys only: wrong key rejected
+    cleanly; offline `status.get` answered from relay cache; offline
+    `mood.set` stored and delivered on the device's next hello;
+    `mood.ack` + heartbeat forwarded back to the agent. Live relay
+    and real keys NOT touched.
+  - **Still open — key plumbing:** the real agent key lives in
+    Secure Vault as custom.seralink (surrogate-only, never readable
+    back), so the client needs the key provisioned into the runtime
+    at run time (same shape as the gadget's `>sdk_token=` serial
+    provisioning) before the first live hello/mood push. Marcus's
+    call when to do that.
+
+## 2026-12-03 (afternoon) — LIVE hello accepted; agent key provisioned
+
+- Surrogate route ruled out first: authd's hsurr: swap covers HTTP
+  headers/URLs only, not WebSocket payloads — the relay hashed the
+  surrogate and closed. (Client run used a 60 s WS open_timeout for
+  this VM's slow proxy route; the repo client still defaults to 10 s.)
+- Marcus supplied the raw agent key from his password manager via
+  Sera Drop (needed a chmod 644 on the drop copy — NFS squash had it
+  locked to his uid). Stored 0600 at ~/.config/petlink/agent.key on
+  Sera's VM; drop copy deleted after the fetch.
+- **hello accepted 2026-12-03 19:46 UTC** (device=seravice). Live
+  traffic during a 30 s listen: pickup + shake events (Marcus had
+  her in hand), heartbeat fw 3.1 / pack chibi-sera / RSSI -41 /
+  mood excited, settling to content on the follow-up status.get.
+- First mood push is now unblocked; not yet sent.
+- **First mood push, 2026-12-03 19:49 UTC:** mood.set smug
+  (Marcus picked it — "sassy"; smug is the wire name), hold 600 s,
+  acked by the device with matching id; heartbeat confirms mood
+  smug live. The agent↔relay↔device loop is fully proven.
+- **Spec change for v3.2 (Marcus, 2026-12-03):** pushed mood gets
+  its own variable; local interactions outrank it only while the
+  local mood lasts, then the display returns to the pushed mood
+  until hold expiry, replacement, or mood.clear. Recorded in
+  petlink-relay-design.md (layered priority rule).
+- **v3.2 tuning note (Marcus, 2026-12-03):** IMU sensitivity and
+  idle timing are still on the v1 test cycle; interactions are now
+  proven live (pickup + shake events, Dec 3), so pull them back to
+  daily levels in v3.2. Current values: SLEEP_AFTER_MS 180000
+  (3 min stillness -> Sleepy); motion = |mag-1g| > 0.15 g or gyro
+  > 30 dps; shake = jerk > 0.5 g x4 in 1.2 s. Proposed targets
+  (Marcus to confirm at build): sleep after ~10 min; motion
+  threshold ~0.25 g / gyro ~50 dps so desk bumps don't count as
+  handling. Shake ALSO needs desensitizing (Marcus, 2026-12-03:
+  in daily use it mostly trips on desk/cable nudges, not real
+  shakes — Sera's "fired correctly" read was one test event, his
+  desk experience is the better data). Proposed: jerk 0.5 -> 0.8 g,
+  hits 4 -> 6, and require the hits to span a minimum window so a
+  single cable yank can't qualify.
+- **v3.2 candidate — "walking" mood (Marcus, 2026-12-03, params
+  open):** sustained movement (not a shake burst) switches her to a
+  new local mood "walking" with a 2-3 frame step animation. Sera's
+  proposed params: enter after ~3 s of continuous motion (2 s risks
+  desk-reposition false starts; 5 s is ~10 steps before payoff),
+  exit after ~2 s of stillness. Detection should key on sustained
+  rhythmic motion, distinct from shake's jerk spikes. Under the
+  layered-priority rule, walking is a local mood: it borrows the
+  face, then hands back to any live agent mood. Real cost is art,
+  not code: 2-3 stepping frames in the chibi-sera style (current
+  pack faces are bust portraits; walking wants little legs or a
+  bobbing bust with feet). Open question: local-only trigger, or
+  agent-pushable as a 9th wire mood? Sera leans local-only.
+- Walking trigger ruled LOCAL-ONLY (Marcus, 2026-12-03): not a
+  wire mood, never agent-pushable.
+
+## 2026-12-03 (afternoon) — agent-side listener built + documented
+
+- `petlink/petlink_listener.py`: resident agent listener. Holds the
+  agent hello open, writes `listener-state.json` in its state directory (atomic, ticked 15 s: mood, online, RSSI,
+  fw/pack, heartbeat age) and appends to `listener-events.jsonl`
+  (events, mood.acks, mood *changes* only — heartbeats are state,
+  not log). Sends nothing after hello. Reconnect with 2 s -> 60 s
+  backoff; after 100 s of silence it re-hellos to reclaim the agent
+  slot from one-shot commands (relay keeps ONE agent slot/device).
+- Runs as systemd `petlink-listener.service` (canonical unit in
+  petlink/, venv at petlink/.venv — both persistent; /etc copy is
+  not). **First install was eaten by a VM replacement within
+  minutes** — unit reinstalled against default.target (this guest
+  boots a minimal target), and a watchdog hook
+  (petlink-listener-watchdog, 2 min poll) now wakes Sera to
+  reinstall/restart if the service or state freshness fails; the
+  wake path was tested live by stopping the service on purpose.
+- `petlink/LISTENER.md`: the engine-agnostic guide Marcus asked
+  for — written for an agent on any runtime (Muse, OpenCode,
+  Codex, local-model harness) working with its human: the
+  contract, the state/event file schemas, supervision patterns,
+  and three depths of wiring it into an engine (read on demand /
+  catch-up ritual / wake-on-moment, rate-limited). Linked from
+  petlink/README.md and petlink-relay-design.md.
+- **Design note filed (2026-12-03): wake-and-signal-design.md** —
+  (1) wake-on-event layer: poller tails the listener event log and
+  wakes the agent on pokes / first-pickup-after-quiet / real shakes
+  / long-offline returns, rate-limited, with agent judgment as the
+  speak-or-stay-silent layer (Marcus: "definitely what I want";
+  build not yet ordered). (2) Piezo buzzer (Marcus's addition):
+  un-mutes the existing jingles.h RTTTL set — playJingle() is a
+  silent stub today — plus a proposed allow-listed `signal`
+  message so the agent can chirp for the human's attention.
+  (3) Poke button (Marcus's addition): lean long-press OK ->
+  distinct `event:poke`; poke answered by chirp-back + chat is the
+  full loop. Sequenced as v3.3 (needs bench time); v3.2 stays
+  software-only.
+- Poke design extended (Marcus, 2026-12-03): device-side visual
+  feedback in three beats (poke badge + thinking face on send;
+  badge clears when the agent's answer mood lands; ~30 s timeout
+  fade), and the agent contract is mood-first — on a poke wake,
+  the agent's first action is always a mood.set, before any chat
+  message or other handling (portable because it's a tool call,
+  and engines that can't send two messages in a row can still
+  make two tool calls). In wake-and-signal-design.md, Part 3.
+- Poke badge color-coded (Marcus, 2026-12-03): yellow =
+  attempting, green = answered (rides the answer mood's hold,
+  fades when the mood updates/expires), red = timeout (brief,
+  then fades). Matches the v3.1 link-badge palette.
+- Poke button corrected to LEFT (Marcus, 2026-12-03): its only
+  job today is screen refresh, and the board's hidden reset makes
+  the GPIO 0 strapping quirk (held during power-on = download
+  mode) a recoverable non-issue. Short press keeps refresh;
+  long-press = poke, detail "left". Sera's OK lean retired.
+- Poke semantic simplified (Marcus, 2026-12-03): LEFT is JUST
+  poke — any press. The refresh function is deleted; the display
+  refreshes on its own, so the button was a pointless feature
+  occupying a pin.
+- **Design note filed (2026-12-03): tv-pet-design.md** — TV PET:
+  a software OpenPET for DavWeb1 on a small under-TV 720p panel
+  (CEC is absent on his HDMI — known from a prior attempt — so the
+  TV itself is out; a dedicated panel routes around it). DRM/KMS
+  or fbdev, no X; display daemon + inhabitant split with the
+  PetLink vocabulary local to the box. The step past Sera-vice:
+  at 720p the theme pack becomes a world pack — a landscape his
+  character lives in, aquarium-style. Real audio out for the
+  signal/jingle channel. Input (his "poke") is an open question.
+
+## v3.2 — built 2026-12-04 (Sera, on Marcus's order; flash pending)
+
+Software-only release, built the afternoon Marcus green-lit it from
+the plant; he flashes from vmPC1 before leaving work. App image
+`sera-vice-v3.2-st7789-app.bin` (flash at 0x10000, NVS preserved) +
+`sera-vice-v3.2-st7789-dio40-full.bin` (merged DIO/40 full image).
+ST7789 env only — her panel. Changes, all in src/main.cpp except
+the version string in src/petlink.h (FW_VERSION "3.2"):
+
+- **Mood layering** (Marcus's 2026-12-03 ruling, supersedes v3.1's
+  cancel-on-interaction): enterMood() gained a source; agent pushes
+  file into their own layer (agentMood/agentActive/agentExpiresAt)
+  and only display when no local mood is in force. A local mood
+  lapsing hands the display back to a still-held push (releaseLocal);
+  a push expiring under a local mood drops silently; mood.clear
+  empties the layer and only repaints if the push was showing.
+  Sticky Content (ring wrap / serial 'c') is now explicitly "back
+  to auto" = release the local layer. mood.ack and heartbeats
+  report the mood actually on her face.
+- **IMU daily levels** (were the v1 test cycle): sleep after
+  10 min still (was 3); motion = 0.25 g / gyro 50 dps (was
+  0.15 / 30); shake = jerk 0.8 g, 6 hits spanning >= 350 ms inside
+  a 2 s window (was 0.5 g x4 / 1.2 s) — one jolt's ringing can no
+  longer fake a shake, desk/cable nudges stay under the line.
+- **Walking** (local-only, never pushable): jerk pulses > 0.35 g
+  at a 280-950 ms cadence, 5 in a row enters, 2.5 s step-less
+  exits. Display = two footprint marks under the face alternating
+  per step, drawn over portraits like the link badge (no new art;
+  bespoke walking frames remain a future pack drop-in). Steps
+  count as activity, suppress shake detection while walking, and
+  wake her (pickup event + Happy) if she's carried off mid-nap.
+- Splash/help/boot strings say v3.2. RAM 15.3%, flash 65.9%.
+
+## v3.2.1 — built 2026-12-04 (flash pending)
+
+Calm-down patch on v3.2, ordered after Marcus handled her
+post-flash and found her still too sensitive (a shake fired
+mid-handling in the listener diary). Motion gate 0.25 g / 50 dps
+-> 0.35 g / 70 dps; waking from Sleepy now needs motion sustained
+~500 ms (a desk bump no longer wakes her; activity still counts
+from the first sample); shake jerk 0.8 g -> 1.0 g (hits/span/window
+unchanged). FW_VERSION "3.2.1". Images:
+`sera-vice-v3.2.1-st7789-app.bin` + DIO/40 full.
+
+- **Design note filed (2026-12-04): config-partition-design.md** —
+  Marcus's idea: the IMU/timing tunables as a separate flash
+  artifact, theme-pack style, so retuning stops costing a rebuild
+  + reflash (two builds in one afternoon is the motivating
+  evidence). Not built; candidate for the v3.3 train or a v3.4.
+- **Design note filed (2026-12-04): configurator-design.md** —
+  Marcus wants one Python tool (Windows + Linux, bare-minimum
+  deps: pyserial + stdlib tkinter, esptool as a subprocess) that
+  unifies serial monitor, provisioning forms, theme-pack upload
+  and ROM flashing, retiring the miniterm workflow. v1 needs zero
+  firmware changes; the tunables editor waits on the config
+  partition. Not built yet.
+- **Design note filed (2026-12-04): open-wifi-fallback-design.md** —
+  Marcus, watching her red Wi-Fi badge in the car, asked whether she
+  could slow-poll open APs when away from saved networks and dial
+  home through one. Filed with the captive-portal reality check and
+  a hard prerequisite: pin the relay cert before any roaming (the
+  current build pins nothing). Candidate v3.4. Not built.
+- **Greeter's first live fire (2026-12-04, ~16:44 ET):** the
+  seravice-online-greeter hook caught her home reconnect and pushed
+  smug (600 s hold, acked) — filed under a local Sleepy per v3.2
+  layering, surfacing when Sleepy lapses. Two defects fixed on the
+  spot: petlink_agent.py now connects with open_timeout=60 (the
+  proxy handshake takes ~11-15 s, over the 10 s websockets default),
+  and the greeter's prescribed command puts --key-file before the
+  subcommand, where argparse wants it.
+
+## 2026-12-04 (evening) — consolidation into this repo
+
+- Marcus's call: the project had grown two names and two piles of
+  files (the Sera-vice home working tree vs. this repo, stuck at the
+  Dec 1 v3 state). Everything current is now consolidated here:
+  firmware v3.2.1 source + full images, `petlink.h`, the agent
+  one-shot client and resident listener (`petlink_agent.py`,
+  `petlink_listener.py`, `LISTENER.md`, template systemd unit), and
+  the December design notes (config partition, configurator,
+  open-Wi-Fi fallback, wake-and-signal, image push, TV PET, first
+  encounter). README, GETTING_STARTED, and the firmware README were
+  brought up to current.
+- Publication rule (Marcus, 2026-12-04): anything that needs real
+  home information — relay URLs, keys, server paths, runtime state —
+  stays in the home tree and is covered by `.gitignore`; this tree
+  carries placeholder defaults only. One note stays home entirely:
+  the TV-framebuffer implementation note for a specific home server
+  (the TV PET concept doc is published; the host note is not).
+- The home working tree remains the live deployment (the listener
+  runs from it); this repo is the publication of record.
