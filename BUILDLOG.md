@@ -506,3 +506,8 @@ unchanged). FW_VERSION "3.2.1". Images:
   (the TV PET concept doc is published; the host note is not).
 - The home working tree remains the live deployment (the listener
   runs from it); this repo is the publication of record.
+- Same evening: `bust-v0/` (the parametric bust enclosure of the
+  reference inhabitant's head) moved out of this repo into its own
+  local directory — it's a one-off personal piece, not framework.
+  A generic printable case design remains future work (see the
+  README's "Not yet written").

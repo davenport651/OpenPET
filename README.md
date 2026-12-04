@@ -61,8 +61,6 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
   relay cert must be pinned first), `tv-pet-design.md` (a second,
   stationary PET), and `first-encounter-design.md` (the first
   device-to-device encounter, over the relay).
-- `bust-v0/` — a parametric OpenSCAD bust enclosure (on hold, pending
-  caliper measurements).
 - `BUILDLOG.md` — the whole story, in order, including the dead ends.
 
 ## The reference unit
@@ -79,6 +77,9 @@ first inhabitant, the way a specific dog has a name.
   `first-encounter-design.md`)
 - Parts list with final links
 - A standalone flashing guide (the firmware README covers it for now)
+- A generic printable case/enclosure design (the reference unit's
+  bust enclosure is a one-off personal piece and lives outside this
+  repo)
 
 ## License
 
