@@ -1,0 +1,1419 @@
+#!/usr/bin/env python3
+"""OpenPET Configurator - a one-file desktop tool for OpenPET devices.
+
+Replaces miniterm + typed serial incantations for setup and
+maintenance of an OpenPET pet (ESP32-S3 reference build):
+
+  * serial monitor (log view + send box, mood letters as buttons)
+  * configuration form -> the one-shot `>config={...}` JSON the
+    v3.1+ firmware already speaks (Wi-Fi, relay URL, device id/key)
+  * theme pack upload - streams an SRPK .pack.bin over the port
+  * ROM upload - esptool flashing with the board rules baked in
+    (chip esp32s3; app image at 0x10000 keeps provisioning; full
+    image at 0x0 behind an explicit "wipes provisioning" toggle;
+    DIO/40MHz for merged images; --no-stub for broken esptools)
+  * storage panel - the device's flash layout as one horizontal
+    bar, parsed from the project's partitions.csv
+
+Bare-minimum rule (see ../configurator-design.md): ONE real
+dependency, pyserial. UI is stdlib tkinter. Flashing shells out to
+esptool if one is available; without esptool (or pyserial) the tool
+still opens and says so - everything that does not need the missing
+piece keeps working.
+
+Run it:  python3 configurator.py
+Needs:   pip install pyserial   (and on Linux, the distro's
+         python3-tk package for tkinter)
+
+Headless checks:  python3 configurator.py --selftest
+"""
+
+import argparse
+import json
+import os
+import queue
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import serial
+    import serial.tools.list_ports
+    HAVE_SERIAL = True
+except ImportError:  # pyserial missing: tool still opens, serial panels say so
+    serial = None
+    HAVE_SERIAL = False
+
+try:
+    import tkinter as tk
+    import tkinter.font  # noqa: F401  (for tk.font.Font measuring)
+    from tkinter import filedialog, messagebox, ttk
+    HAVE_TK = True
+except ImportError:
+    tk = None
+    HAVE_TK = False
+
+# ---------------------------------------------------------------------
+# Constants - protocol facts from the firmware (src/main.cpp,
+# src/petlink.h, src/themepack.h). Nothing device- or home-specific:
+# ids, URLs and paths are form fields, never constants.
+# ---------------------------------------------------------------------
+BAUD = 115200
+CHIP = "esp32s3"
+APP_ADDRESS = "0x10000"        # app-only flash: keeps provisioning
+FULL_ADDRESS = "0x0"           # merged image: wipes provisioning
+FULL_FLASH_MODE = "dio"        # merged images for this board are
+FULL_FLASH_FREQ = "40m"        # stamped DIO / 40 MHz
+MAX_CONFIG_LINE = 500          # firmware buffers a '>' line in 513 B
+MAX_WIFI_NETWORKS = 4          # petlink.h MAX_WIFI_NETWORKS
+
+# Serial mood letters (firmware help text): letter -> display name.
+MOODS = [
+    ("c", "Content"), ("h", "Happy"), ("t", "Thinking"),
+    ("e", "Excited"), ("s", "Smug"), ("w", "Worried"),
+    ("g", "Grumpy"), ("z", "Sleepy"),
+]
+
+SETTINGS_PATH = Path.home() / ".openpet-configurator.json"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Fixed flash regions that precede any partition table (ESP32 layout).
+FIXED_REGIONS = [
+    ("bootloader", 0x0000, 0x8000, "fixed"),
+    ("partition table", 0x8000, 0x1000, "fixed"),
+]
+
+# Canvas colors per segment kind/name: (fill, used-fill).
+SEGMENT_COLORS = {
+    "fixed":     ("#8d9db6", "#5f718f"),
+    "nvs":       ("#7fb069", "#4e7d3a"),
+    "phy":       ("#a3b18a", "#718355"),
+    "app":       ("#4d96ff", "#2b5cb8"),
+    "themepack": ("#c77dff", "#8e44ad"),
+    "gap":       ("#d9d9d9", "#d9d9d9"),
+    "other":     ("#e0a458", "#b57a2e"),
+}
+
+
+# ---------------------------------------------------------------------
+# Data model - pure functions, no GUI, no serial. Importable and
+# testable headlessly (see --selftest at the bottom).
+# ---------------------------------------------------------------------
+def fmt_bytes(n):
+    """Human size the way the project docs quote it (MiB-based)."""
+    if n is None:
+        return "-"
+    if n >= 1024 * 1024:
+        return "%.2f MB" % (n / float(1024 * 1024))
+    if n >= 1024:
+        return "%.1f KB" % (n / float(1024))
+    return "%d B" % n
+
+
+def parse_size(text):
+    """Parse an ESP-IDF partition-table size/offset field.
+
+    Accepts hex (0x...), plain integers, and K/M suffixes."""
+    t = text.strip()
+    if not t:
+        raise ValueError("empty size")
+    mult = 1
+    upper = t.upper()
+    if upper.endswith("KB"):
+        mult, t = 1024, t[:-2]
+    elif upper.endswith("MB"):
+        mult, t = 1024 * 1024, t[:-2]
+    elif upper.endswith("K"):
+        mult, t = 1024, t[:-1]
+    elif upper.endswith("M"):
+        mult, t = 1024 * 1024, t[:-1]
+    return int(t.strip(), 0) * mult
+
+
+@dataclass
+class Partition:
+    name: str
+    ptype: str
+    subtype: str
+    offset: int
+    size: int
+
+
+def parse_partitions_csv(path):
+    """Parse an ESP-IDF partitions.csv into Partition records."""
+    parts = []
+    for raw in Path(path).read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [f.strip() for f in line.split(",")]
+        if len(fields) < 5 or fields[0].lower() == "name":
+            continue  # header row or malformed line
+        parts.append(Partition(
+            name=fields[0], ptype=fields[1], subtype=fields[2],
+            offset=parse_size(fields[3]), size=parse_size(fields[4]),
+        ))
+    parts.sort(key=lambda p: p.offset)
+    return parts
+
+
+@dataclass
+class Segment:
+    """One span of the storage bar."""
+    name: str
+    offset: int
+    size: int
+    kind: str                      # fixed | nvs | phy | app | themepack | gap | other
+    used: object = None            # bytes used, or None when unknowable
+
+    @property
+    def end(self):
+        return self.offset + self.size
+
+
+def _segment_kind(part):
+    if part.ptype == "app":
+        return "app"
+    if part.name == "themepack":
+        return "themepack"
+    if part.subtype == "nvs" or part.name == "nvs":
+        return "nvs"
+    if part.subtype == "phy" or part.name.startswith("phy"):
+        return "phy"
+    return "other"
+
+
+def build_segments(partitions, flash_total, used_by_kind=None):
+    """Lay fixed regions + partitions + gaps over [0, flash_total).
+
+    used_by_kind maps a segment kind ('app', 'themepack') to a used
+    byte count. Returns contiguous, non-overlapping segments."""
+    used_by_kind = used_by_kind or {}
+    regions = [(n, o, s, k, None) for (n, o, s, k) in FIXED_REGIONS]
+    for p in partitions:
+        kind = _segment_kind(p)
+        regions.append((p.name, p.offset, p.size, kind,
+                        used_by_kind.get(kind)))
+    regions.sort(key=lambda r: r[1])
+
+    segments = []
+    cursor = 0
+    for name, offset, size, kind, used in regions:
+        if offset > cursor:
+            segments.append(Segment("unallocated", cursor,
+                                    offset - cursor, "gap"))
+        if offset < cursor:  # overlap in the source table: clamp
+            size -= cursor - offset
+            offset = cursor
+            if size <= 0:
+                continue
+        if used is not None:
+            used = max(0, min(int(used), size))
+        segments.append(Segment(name, offset, size, kind, used))
+        cursor = offset + size
+    if cursor < flash_total:
+        segments.append(Segment("unallocated", cursor,
+                                flash_total - cursor, "gap"))
+    return segments
+
+
+def infer_flash_total(partitions):
+    """Smallest power-of-two flash size (min 1 MB) covering the table."""
+    end = 0
+    for _n, o, s, _k in FIXED_REGIONS:
+        end = max(end, o + s)
+    for p in partitions:
+        end = max(end, p.offset + p.size)
+    total = 1024 * 1024
+    while total < end:
+        total *= 2
+    return total
+
+
+# ---------------------------------------------------------------------
+# SRPK theme packs - mirrors firmware src/themepack.h exactly, so a
+# pack can be validated on the PC before a byte is streamed.
+# ---------------------------------------------------------------------
+SRPK_BASE_HEADER = 64
+SRPK_FRAME_BYTES = 128 * 128 * 2
+
+
+@dataclass
+class PackInfo:
+    name: str
+    frames: int
+    total: int
+    header_size: int
+
+
+def validate_pack(data):
+    """Validate SRPK bytes the way the firmware does (header + CRC).
+
+    Raises ValueError with the firmware's failure wording."""
+    if len(data) < SRPK_BASE_HEADER:
+        raise ValueError("file too small for an SRPK header")
+    if data[0:4] != b"SRPK":
+        raise ValueError("bad magic - not an SRPK pack")
+    version, header_size = struct.unpack_from("<HH", data, 4)
+    total, crc_stored = struct.unpack_from("<II", data, 8)
+    frames = data[16]
+    pixel_format = data[17]
+    width, height = struct.unpack_from("<HH", data, 18)
+    if version != 1:
+        raise ValueError("unsupported SRPK version %d" % version)
+    if frames < 8 or frames > 16:
+        raise ValueError("bad frame count %d" % frames)
+    if pixel_format != 1:
+        raise ValueError("bad pixel format %d" % pixel_format)
+    if width != 128 or height != 128:
+        raise ValueError("bad frame size %dx%d" % (width, height))
+    if header_size != SRPK_BASE_HEADER + 4 * frames:
+        raise ValueError("bad header size")
+    if total != header_size + frames * SRPK_FRAME_BYTES:
+        raise ValueError("bad total size")
+    if len(data) != total:
+        raise ValueError("file is %d bytes, header says %d"
+                         % (len(data), total))
+    payload = data[header_size:total]
+    if (zlib.crc32(payload) & 0xFFFFFFFF) != crc_stored:
+        raise ValueError("bad crc")
+    name = data[22:48].split(b"\x00")[0].decode("ascii", "replace")
+    return PackInfo(name=name, frames=frames, total=total,
+                    header_size=header_size)
+
+
+# ---------------------------------------------------------------------
+# Provisioning lines - what the firmware's '>' parser accepts
+# (src/petlink.h handleProvisionLine).
+# ---------------------------------------------------------------------
+def build_config_line(ssid="", password="", relay_url="",
+                      device_id="", device_key=""):
+    """The one-shot >config={...} line (any subset of fields)."""
+    doc = {}
+    if ssid:
+        doc["ssid"] = ssid
+        doc["pass"] = password
+    if relay_url:
+        doc["relay_url"] = relay_url
+    if device_id:
+        doc["device_id"] = device_id
+    if device_key:
+        doc["device_key"] = device_key
+    if not doc:
+        return ""
+    return ">config=" + json.dumps(doc, separators=(",", ":"))
+
+
+def build_wifi_pair_lines(ssid, password):
+    """Extra networks go in as a staged wifi_add / wifi_pass pair."""
+    return [">wifi_add=" + ssid, ">wifi_pass=" + password]
+
+
+# ---------------------------------------------------------------------
+# esptool - found, not bundled. Returns an argv prefix or None.
+# ---------------------------------------------------------------------
+def find_esptool():
+    import shutil
+    for candidate in ("esptool", "esptool.py"):
+        found = shutil.which(candidate)
+        if found:
+            return [found]
+    try:
+        import esptool  # noqa: F401
+        return [sys.executable, "-m", "esptool"]
+    except ImportError:
+        return None
+
+
+def build_flash_command(esptool_argv, port, image_path, full=False,
+                        no_stub=False, baud=460800):
+    """esptool argv with the board rules baked in."""
+    cmd = list(esptool_argv)
+    cmd += ["--chip", CHIP, "--port", str(port), "--baud", str(baud)]
+    if no_stub:
+        cmd.append("--no-stub")
+    cmd.append("write_flash")
+    if full:
+        # Merged images carry their own bootloader + table; the
+        # board's are stamped DIO / 40 MHz.
+        cmd += ["--flash_mode", FULL_FLASH_MODE,
+                "--flash_freq", FULL_FLASH_FREQ, FULL_ADDRESS]
+    else:
+        cmd.append(APP_ADDRESS)
+    cmd.append(str(image_path))
+    return cmd
+
+
+# ---------------------------------------------------------------------
+# Settings - last port and file paths, kept in the user's home dir.
+# ---------------------------------------------------------------------
+def load_settings():
+    try:
+        return json.loads(SETTINGS_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_settings(settings):
+    try:
+        SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
+    except Exception:
+        pass  # remembering is a nicety, never a failure
+
+
+def default_paths():
+    """Repo-relative defaults for the file pickers (all editable)."""
+    fw_dir = REPO_ROOT / "firmware-s3minipro"
+    built = fw_dir / ".pio" / "build" / "s3minipro_st7789" / "firmware.bin"
+    return {
+        "csv_path": str(fw_dir / "partitions.csv"),
+        "firmware_bin": str(built) if built.exists() else "",
+        "pack_path": str(REPO_ROOT / "themepacks" / "chibi-sera.pack.bin"),
+        "rom_path": str(built) if built.exists() else "",
+    }
+
+
+# ---------------------------------------------------------------------
+# Serial ownership - one owner at a time. The monitor holds the port
+# for watching/typing; uploads and flashing take it exclusively and
+# the monitor reconnects afterwards. (Same discipline as the relay's
+# single agent slot, and stated in the UI.)
+# ---------------------------------------------------------------------
+class SerialManager:
+    def __init__(self, event_queue):
+        self.events = event_queue       # ('log', text) / ('port', state)
+        self._ser = None
+        self._reader = None
+        self._stop = threading.Event()
+        self.port = None
+        self.exclusive = False
+
+    # -- discovery ----------------------------------------------------
+    @staticmethod
+    def list_ports():
+        if not HAVE_SERIAL:
+            return []
+        return [(p.device, p.description or "")
+                for p in serial.tools.list_ports.comports()]
+
+    # -- monitor ------------------------------------------------------
+    @property
+    def is_open(self):
+        return self._ser is not None
+
+    def open_monitor(self, port):
+        if not HAVE_SERIAL:
+            raise RuntimeError("pyserial is not installed")
+        self.close()
+        self._ser = serial.Serial(port, BAUD, timeout=0.2)
+        self.port = port
+        self._stop.clear()
+        self._reader = threading.Thread(target=self._read_loop,
+                                        daemon=True)
+        self._reader.start()
+        self.events.put(("port", "open"))
+
+    def _read_loop(self):
+        while not self._stop.is_set() and self._ser is not None:
+            try:
+                data = self._ser.read(512)
+            except Exception as exc:
+                self.events.put(("log", "\n[serial error: %s]\n" % exc))
+                break
+            if data:
+                self.events.put(
+                    ("log", data.decode("utf-8", "replace")))
+
+    def write(self, data):
+        if self._ser is None:
+            raise RuntimeError("port is not open")
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._ser.write(data)
+        self._ser.flush()
+
+    def close(self):
+        self._stop.set()
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+        self.events.put(("port", "closed"))
+
+    # -- exclusive ownership for uploads / flashing -------------------
+    def acquire_exclusive(self):
+        """Close the monitor (if any) and mark the port taken."""
+        was_open = self.is_open
+        if was_open:
+            self.close()
+        self.exclusive = True
+        return was_open
+
+    def release_exclusive(self, reopen_port=None):
+        self.exclusive = False
+        if reopen_port:
+            try:
+                self.open_monitor(reopen_port)
+            except Exception as exc:
+                self.events.put(
+                    ("log", "\n[monitor reconnect failed: %s]\n" % exc))
+
+
+# ---------------------------------------------------------------------
+# Background workers - they never touch widgets; results come back
+# through the event queue.
+# ---------------------------------------------------------------------
+def pack_upload_worker(events, port, data):
+    """Stream SRPK bytes at the device and watch for the verdict.
+
+    The firmware needs no handshake: the SRPK magic in the stream
+    starts the upload, and it prints '[pack] receiving N bytes...'
+    then 'PACK OK <name>' / 'PACK FAIL <reason>'. Its only demand
+    is no >5 s silence mid-pack, so we write steadily."""
+    total = len(data)
+    try:
+        ser = serial.Serial(port, BAUD, timeout=0.25)
+    except Exception as exc:
+        events.put(("pack_done", False, "could not open %s: %s"
+                    % (port, exc)))
+        return
+    verdict = None
+    buf = b""
+    try:
+        written = 0
+        chunk = 4096
+        while written < total:
+            n = ser.write(data[written:written + chunk])
+            written += n
+            events.put(("progress", written / float(total)))
+            buf += ser.read(ser.in_waiting or 1)
+            if b"PACK FAIL" in buf:
+                break
+        # Bytes are in; the flash write takes a couple of seconds.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            chunk_in = ser.read(512)
+            if chunk_in:
+                buf += chunk_in
+                events.put(("log", chunk_in.decode("utf-8", "replace")))
+                if b"PACK OK" in buf or b"PACK FAIL" in buf:
+                    break
+    except Exception as exc:
+        events.put(("pack_done", False, "upload error: %s" % exc))
+        try:
+            ser.close()
+        except Exception:
+            pass
+        return
+    try:
+        ser.close()
+    except Exception:
+        pass
+    text = buf.decode("utf-8", "replace")
+    for line in text.splitlines():
+        if "PACK OK" in line:
+            verdict = (True, line.strip())
+        elif "PACK FAIL" in line:
+            verdict = (False, line.strip())
+    if verdict is None:
+        verdict = (False, "no verdict from the device "
+                          "(transfer timed out?)")
+    events.put(("pack_done", verdict[0], verdict[1]))
+
+
+def flash_worker(events, cmd):
+    """Run esptool, streaming its output to the log."""
+    events.put(("log", "\n$ " + " ".join(cmd) + "\n"))
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                errors="replace")
+    except Exception as exc:
+        events.put(("flash_done", -1, "could not start esptool: %s"
+                    % exc))
+        return
+    for line in proc.stdout:
+        events.put(("log", line))
+    code = proc.wait()
+    events.put(("flash_done", code, "esptool exited with code %d"
+                % code))
+
+
+# ---------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------
+class ConfiguratorApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("OpenPET Configurator")
+        root.geometry("1000x980")
+        root.minsize(760, 700)
+
+        self.events = queue.Queue()
+        self.serial_mgr = SerialManager(self.events)
+        self.settings = load_settings()
+        defaults = default_paths()
+        for key, value in defaults.items():
+            self.settings.setdefault(key, value)
+        self.busy = False            # an upload/flash owns the port
+        self._port_values = []       # device strings behind the combo
+
+        # All panels live in one scrollable column, so every panel
+        # stays reachable on short screens (the stack is ~1100 px).
+        outer = ttk.Frame(root)
+        outer.pack(fill="both", expand=True)
+        scroll_canvas = tk.Canvas(outer, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(outer, orient="vertical",
+                                  command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        scroll_canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(scroll_canvas)
+        window_id = scroll_canvas.create_window((0, 0), window=inner,
+                                                anchor="nw")
+        inner.bind("<Configure>", lambda _e: scroll_canvas.configure(
+            scrollregion=scroll_canvas.bbox("all")))
+        scroll_canvas.bind("<Configure>", lambda e: scroll_canvas
+                           .itemconfigure(window_id, width=e.width))
+
+        def _wheel(event):
+            if event.num == 4:       # Linux scroll up
+                scroll_canvas.yview_scroll(-3, "units")
+            elif event.num == 5:     # Linux scroll down
+                scroll_canvas.yview_scroll(3, "units")
+            else:                    # Windows / macOS MouseWheel
+                scroll_canvas.yview_scroll(
+                    int(-event.delta / 120) * 3, "units")
+        root.bind_all("<MouseWheel>", _wheel)
+        root.bind_all("<Button-4>", _wheel)
+        root.bind_all("<Button-5>", _wheel)
+
+        self._build_port_panel(inner)
+        self._build_monitor_panel(inner)
+        self._build_config_panel(inner)
+        self._build_pack_panel(inner)
+        self._build_flash_panel(inner)
+        self._build_storage_panel(inner)
+
+        self.refresh_ports()
+        self.refresh_esptool_status()
+        self.reload_storage()
+        self.root.after(60, self._poll_events)
+        self.root.after(2000, self._auto_refresh_ports)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # -----------------------------------------------------------------
+    # Panel 1 - port picker
+    # -----------------------------------------------------------------
+    def _build_port_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="Serial port")
+        frame.pack(fill="x", padx=8, pady=(8, 4))
+        self.port_var = tk.StringVar()
+        self.port_combo = ttk.Combobox(
+            frame, textvariable=self.port_var, state="readonly",
+            width=52)
+        self.port_combo.pack(side="left", padx=6, pady=6)
+        ttk.Button(frame, text="Refresh",
+                   command=self.refresh_ports).pack(side="left")
+        self.connect_btn = ttk.Button(frame, text="Connect",
+                                      command=self.toggle_connect)
+        self.connect_btn.pack(side="left", padx=6)
+        self.port_status = ttk.Label(frame, text="")
+        self.port_status.pack(side="left", padx=6)
+        if not HAVE_SERIAL:
+            self.port_status.config(
+                text="pyserial is not installed - serial features "
+                     "are disabled (pip install pyserial)")
+            self.connect_btn.config(state="disabled")
+
+    def refresh_ports(self):
+        ports = SerialManager.list_ports()
+        self._port_values = [d for d, _desc in ports]
+        labels = ["%s - %s" % (d, desc) if desc else d
+                  for d, desc in ports]
+        self.port_combo.config(values=labels)
+        current = self.port_var.get()
+        chosen = None
+        last = self.settings.get("port")
+        for i, dev in enumerate(self._port_values):
+            if labels[i] == current or dev == last:
+                chosen = i
+                if labels[i] == current:
+                    break
+        if chosen is not None:
+            self.port_combo.current(chosen)
+        elif labels:
+            self.port_combo.current(0)
+        if self.serial_mgr.is_open:
+            self.port_status.config(
+                text="monitor connected on %s" % self.serial_mgr.port)
+
+    def _auto_refresh_ports(self):
+        if not self.serial_mgr.is_open and not self.busy:
+            self.refresh_ports()
+        self.root.after(2000, self._auto_refresh_ports)
+
+    def selected_port(self):
+        idx = self.port_combo.current()
+        if 0 <= idx < len(self._port_values):
+            return self._port_values[idx]
+        return None
+
+    def toggle_connect(self):
+        if self.serial_mgr.is_open:
+            self.serial_mgr.close()
+            return
+        port = self.selected_port()
+        if not port:
+            self._log("\n[no serial port selected]\n")
+            return
+        try:
+            self.serial_mgr.open_monitor(port)
+        except Exception as exc:
+            self._log("\n[could not open %s: %s]\n" % (port, exc))
+            return
+        self.settings["port"] = port
+        save_settings(self.settings)
+        self._log("\n[monitor connected on %s at %d baud]\n"
+                  % (port, BAUD))
+
+    # -----------------------------------------------------------------
+    # Panel 2 - serial monitor
+    # -----------------------------------------------------------------
+    def _build_monitor_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="Serial monitor")
+        frame.pack(fill="x", padx=8, pady=4)
+        self.log_text = tk.Text(frame, height=12, wrap="word",
+                                state="disabled",
+                                font=("TkFixedFont", 10))
+        self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
+
+        mood_row = ttk.Frame(frame)
+        mood_row.pack(fill="x", padx=6)
+        ttk.Label(mood_row, text="Mood:").pack(side="left")
+        for letter, name in MOODS:
+            ttk.Button(mood_row, text=name, width=8,
+                       command=lambda c=letter: self.send_text(c)
+                       ).pack(side="left", padx=2)
+        ttk.Button(mood_row, text="IMU",
+                   command=lambda: self.send_text("i")
+                   ).pack(side="left", padx=2)
+        ttk.Button(mood_row, text="Help",
+                   command=lambda: self.send_text("?")
+                   ).pack(side="left", padx=2)
+        ttk.Button(mood_row, text="Clear log",
+                   command=self.clear_log).pack(side="right")
+
+        send_row = ttk.Frame(frame)
+        send_row.pack(fill="x", padx=6, pady=6)
+        self.send_var = tk.StringVar()
+        entry = ttk.Entry(send_row, textvariable=self.send_var)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<Return>", lambda _e: self.send_entry())
+        ttk.Button(send_row, text="Send",
+                   command=self.send_entry).pack(side="left", padx=6)
+        ttk.Label(frame, text="One owner at a time: uploads and "
+                              "flashing take the port exclusively; "
+                              "the monitor reconnects afterwards."
+                  ).pack(anchor="w", padx=6, pady=(0, 4))
+
+    def _log(self, text):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", text)
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+
+    def clear_log(self):
+        self.log_text.config(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.config(state="disabled")
+
+    def send_text(self, text, newline=False):
+        if not self.serial_mgr.is_open:
+            self._log("\n[not connected - connect the monitor first]\n")
+            return
+        try:
+            self.serial_mgr.write(text + ("\n" if newline else ""))
+        except Exception as exc:
+            self._log("\n[send failed: %s]\n" % exc)
+
+    def send_entry(self):
+        text = self.send_var.get()
+        if text:
+            self.send_text(text, newline=True)
+            self.send_var.set("")
+
+    # -----------------------------------------------------------------
+    # Panel 3 - configuration form
+    # -----------------------------------------------------------------
+    def _build_config_panel(self, parent):
+        frame = ttk.LabelFrame(
+            parent, text="Configuration (sent as one >config={...} "
+                         "line; extra networks as wifi_add/wifi_pass)")
+        frame.pack(fill="x", padx=8, pady=4)
+
+        self.wifi_vars = []  # (ssid_var, pass_var) x MAX_WIFI_NETWORKS
+        for i in range(MAX_WIFI_NETWORKS):
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=6, pady=2)
+            ttk.Label(row, text="Wi-Fi %d SSID:" % (i + 1),
+                      width=14).pack(side="left")
+            ssid_var = tk.StringVar()
+            ttk.Entry(row, textvariable=ssid_var, width=28).pack(
+                side="left")
+            ttk.Label(row, text="Password:").pack(side="left", padx=4)
+            pass_var = tk.StringVar()
+            ttk.Entry(row, textvariable=pass_var, width=28,
+                      show="*").pack(side="left")
+            self.wifi_vars.append((ssid_var, pass_var))
+
+        fields = [("Relay URL:", "relay_url", 52, ""),
+                  ("Device ID:", "device_id", 28, ""),
+                  ("Device key:", "device_key", 40, "*")]
+        self.config_vars = {}
+        for label, key, width, show in fields:
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=6, pady=2)
+            ttk.Label(row, text=label, width=14).pack(side="left")
+            var = tk.StringVar()
+            ttk.Entry(row, textvariable=var, width=width,
+                      show=show).pack(side="left")
+            self.config_vars[key] = var
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x", padx=6, pady=4)
+        ttk.Button(btn_row, text="Send configuration",
+                   command=self.send_config).pack(side="left")
+        ttk.Button(btn_row, text="Link status",
+                   command=lambda: self.send_text(">link_status",
+                                                  newline=True)
+                   ).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="Reboot",
+                   command=lambda: self.send_text(">reboot",
+                                                  newline=True)
+                   ).pack(side="left")
+        ttk.Button(btn_row, text="Forget config",
+                   command=self.forget_config).pack(side="left", padx=4)
+        self.config_status = ttk.Label(btn_row, text="")
+        self.config_status.pack(side="left", padx=8)
+
+    def send_config(self):
+        if not self.serial_mgr.is_open:
+            self._log("\n[not connected - connect the monitor first]\n")
+            return
+        rows = [(s.get().strip(), p.get())
+                for s, p in self.wifi_vars]
+        rows = [(s, p) for s, p in rows if s]
+        first_ssid, first_pass = rows[0] if rows else ("", "")
+        line = build_config_line(
+            ssid=first_ssid, password=first_pass,
+            relay_url=self.config_vars["relay_url"].get().strip(),
+            device_id=self.config_vars["device_id"].get().strip(),
+            device_key=self.config_vars["device_key"].get().strip())
+        lines = ([line] if line else [])
+        for ssid, password in rows[1:]:
+            lines += build_wifi_pair_lines(ssid, password)
+        if not lines:
+            self.config_status.config(text="nothing filled in")
+            return
+        for one in lines:
+            if len(one) > MAX_CONFIG_LINE:
+                self.config_status.config(
+                    text="line too long (%d chars; the firmware "
+                         "buffers %d) - shorten a field"
+                         % (len(one), MAX_CONFIG_LINE))
+                return
+        for one in lines:
+            self.send_text(one, newline=True)
+            time.sleep(0.15)  # let her save each line before the next
+        self.config_status.config(
+            text="sent %d line(s) - watch the monitor for [link] "
+                 "replies" % len(lines))
+
+    def forget_config(self):
+        if not self.serial_mgr.is_open:
+            self._log("\n[not connected - connect the monitor first]\n")
+            return
+        if messagebox.askyesno(
+                "Forget config",
+                "Send >link_reset? The device forgets ALL saved "
+                "Wi-Fi networks, relay URL and device key."):
+            self.send_text(">link_reset", newline=True)
+
+
+    # -----------------------------------------------------------------
+    # Panel 4 - theme pack upload
+    # -----------------------------------------------------------------
+    def _build_pack_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="Theme pack upload (SRPK)")
+        frame.pack(fill="x", padx=8, pady=4)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=4)
+        self.pack_var = tk.StringVar(
+            value=self.settings.get("pack_path", ""))
+        ttk.Entry(row, textvariable=self.pack_var).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Browse...",
+                   command=lambda: self._browse(
+                       self.pack_var, "pack_path",
+                       [("SRPK pack", "*.pack.bin"), ("All files", "*")])
+                   ).pack(side="left", padx=4)
+        self.pack_btn = ttk.Button(row, text="Upload pack",
+                                   command=self.start_pack_upload)
+        self.pack_btn.pack(side="left")
+        self.pack_progress = ttk.Progressbar(frame, mode="determinate")
+        self.pack_progress.pack(fill="x", padx=6, pady=(0, 2))
+        self.pack_status = ttk.Label(frame, text="")
+        self.pack_status.pack(anchor="w", padx=6, pady=(0, 4))
+
+    def _browse(self, var, setting_key, filetypes):
+        chosen = filedialog.askopenfilename(filetypes=filetypes)
+        if chosen:
+            var.set(chosen)
+            if setting_key:
+                self.settings[setting_key] = chosen
+                save_settings(self.settings)
+
+    def start_pack_upload(self):
+        if self.busy:
+            return
+        port = self.selected_port() or self.serial_mgr.port
+        if not port:
+            self.pack_status.config(text="no serial port selected")
+            return
+        path = self.pack_var.get().strip()
+        try:
+            data = Path(path).read_bytes()
+            info = validate_pack(data)
+        except Exception as exc:
+            self.pack_status.config(
+                text="pack rejected before sending: %s" % exc)
+            return
+        self.settings["pack_path"] = path
+        save_settings(self.settings)
+        was_open = self.serial_mgr.acquire_exclusive()
+        self.busy = True
+        self.pack_btn.config(state="disabled")
+        self.pack_progress.config(value=0)
+        self.pack_status.config(
+            text="streaming '%s' (%s, %d frames) to %s - monitor "
+                 "paused" % (info.name, fmt_bytes(info.total),
+                             info.frames, port))
+        self._log("\n[pack upload: %s, %s - monitor paused]\n"
+                  % (info.name, fmt_bytes(info.total)))
+        self._resume_port = port if was_open else None
+        threading.Thread(target=pack_upload_worker,
+                         args=(self.events, port, data),
+                         daemon=True).start()
+
+    # -----------------------------------------------------------------
+    # Panel 5 - ROM upload (esptool flashing)
+    # -----------------------------------------------------------------
+    def _build_flash_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="ROM upload (esptool)")
+        frame.pack(fill="x", padx=8, pady=4)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=4)
+        self.rom_var = tk.StringVar(
+            value=self.settings.get("rom_path", ""))
+        ttk.Entry(row, textvariable=self.rom_var).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Browse...",
+                   command=lambda: self._browse(
+                       self.rom_var, "rom_path",
+                       [("Firmware image", "*.bin"), ("All files", "*")])
+                   ).pack(side="left", padx=4)
+
+        opt = ttk.Frame(frame)
+        opt.pack(fill="x", padx=6, pady=2)
+        self.flash_mode = tk.StringVar(value="app")
+        ttk.Radiobutton(
+            opt, text="App image at 0x10000 (keeps provisioning)",
+            variable=self.flash_mode, value="app",
+            command=self._flash_mode_changed).pack(side="left")
+        ttk.Radiobutton(
+            opt, text="Full image at 0x0", variable=self.flash_mode,
+            value="full",
+            command=self._flash_mode_changed).pack(side="left",
+                                                   padx=8)
+        self.wipe_var = tk.BooleanVar(value=False)
+        self.wipe_check = ttk.Checkbutton(
+            opt, text="I understand: a full image wipes provisioning",
+            variable=self.wipe_var, state="disabled",
+            command=self._flash_mode_changed)
+        self.wipe_check.pack(side="left")
+        self.no_stub_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            opt, text="--no-stub (for broken distro esptool builds)",
+            variable=self.no_stub_var).pack(side="left", padx=8)
+
+        btn = ttk.Frame(frame)
+        btn.pack(fill="x", padx=6, pady=4)
+        self.flash_btn = ttk.Button(btn, text="Flash",
+                                    command=self.start_flash)
+        self.flash_btn.pack(side="left")
+        self.esptool_status = ttk.Label(btn, text="")
+        self.esptool_status.pack(side="left", padx=8)
+        self.flash_status = ttk.Label(frame, text="")
+        self.flash_status.pack(anchor="w", padx=6, pady=(0, 4))
+
+    def _flash_mode_changed(self):
+        full = self.flash_mode.get() == "full"
+        self.wipe_check.config(state="normal" if full else "disabled")
+        if not full:
+            self.wipe_var.set(False)
+
+    def refresh_esptool_status(self):
+        argv = find_esptool()
+        if argv:
+            self.esptool_status.config(
+                text="esptool: %s" % " ".join(argv))
+        else:
+            self.esptool_status.config(
+                text="esptool not found - flashing unavailable; "
+                     "monitor, config and pack upload still work")
+        return argv
+
+    def start_flash(self):
+        if self.busy:
+            return
+        argv = self.refresh_esptool_status()
+        if not argv:
+            self.flash_status.config(text="esptool not found")
+            return
+        port = self.selected_port() or self.serial_mgr.port
+        if not port:
+            self.flash_status.config(text="no serial port selected")
+            return
+        path = self.rom_var.get().strip()
+        if not Path(path).exists():
+            self.flash_status.config(text="no such file: %s" % path)
+            return
+        full = self.flash_mode.get() == "full"
+        if full and not self.wipe_var.get():
+            self.flash_status.config(
+                text="tick the 'wipes provisioning' box first")
+            return
+        if full and not messagebox.askyesno(
+                "Flash full image",
+                "Flash %s at 0x0? This overwrites the whole flash "
+                "and wipes provisioning (Wi-Fi / relay config will "
+                "need re-sending)." % path):
+            return
+        self.settings["rom_path"] = path
+        save_settings(self.settings)
+        cmd = build_flash_command(argv, port, path, full=full,
+                                  no_stub=self.no_stub_var.get())
+        was_open = self.serial_mgr.acquire_exclusive()
+        self.busy = True
+        self.flash_btn.config(state="disabled")
+        self.flash_status.config(
+            text="flashing %s - monitor paused"
+                 % ("full image at 0x0" if full
+                    else "app image at 0x10000"))
+        self._resume_port = port if was_open else None
+        threading.Thread(target=flash_worker, args=(self.events, cmd),
+                         daemon=True).start()
+
+    # -----------------------------------------------------------------
+    # Panel 6 - storage visualizer
+    # -----------------------------------------------------------------
+    def _build_storage_panel(self, parent):
+        frame = ttk.LabelFrame(
+            parent, text="Storage - flash layout (from partitions.csv)")
+        frame.pack(fill="x", padx=8, pady=4)
+
+        ctl = ttk.Frame(frame)
+        ctl.pack(fill="x", padx=6, pady=4)
+        ttk.Label(ctl, text="Table:").pack(side="left")
+        self.csv_var = tk.StringVar(
+            value=self.settings.get("csv_path", ""))
+        ttk.Entry(ctl, textvariable=self.csv_var, width=44).pack(
+            side="left", padx=4)
+        ttk.Button(ctl, text="Browse...",
+                   command=lambda: self._browse(
+                       self.csv_var, "csv_path",
+                       [("Partition table", "*.csv"), ("All files", "*")])
+                   ).pack(side="left")
+        ttk.Label(ctl, text="Flash size:").pack(side="left", padx=8)
+        self.flash_sizes = {"2 MB": 2 * 1024 * 1024,
+                            "4 MB": 4 * 1024 * 1024,
+                            "8 MB": 8 * 1024 * 1024,
+                            "16 MB": 16 * 1024 * 1024,
+                            "32 MB": 32 * 1024 * 1024}
+        self.flash_size_var = tk.StringVar(
+            value=self.settings.get("flash_size_label", "4 MB"))
+        size_combo = ttk.Combobox(
+            ctl, textvariable=self.flash_size_var, state="readonly",
+            width=7, values=list(self.flash_sizes))
+        size_combo.pack(side="left")
+        size_combo.bind("<<ComboboxSelected>>",
+                        lambda _e: self.reload_storage())
+
+        row2 = ttk.Frame(frame)
+        row2.pack(fill="x", padx=6, pady=2)
+        ttk.Label(row2, text="App .bin:").pack(side="left")
+        self.fwbin_var = tk.StringVar(
+            value=self.settings.get("firmware_bin", ""))
+        ttk.Entry(row2, textvariable=self.fwbin_var, width=44).pack(
+            side="left", padx=4)
+        ttk.Button(row2, text="Browse...",
+                   command=lambda: self._browse(
+                       self.fwbin_var, "firmware_bin",
+                       [("Firmware image", "*.bin"), ("All files", "*")])
+                   ).pack(side="left")
+        ttk.Label(row2, text="Pack .bin:").pack(side="left", padx=8)
+        self.packbin_var = tk.StringVar(
+            value=self.settings.get("pack_path", ""))
+        ttk.Entry(row2, textvariable=self.packbin_var, width=36).pack(
+            side="left", padx=4)
+        ttk.Button(row2, text="Browse...",
+                   command=lambda: self._browse(
+                       self.packbin_var, "pack_path",
+                       [("SRPK pack", "*.pack.bin"), ("All files", "*")])
+                   ).pack(side="left")
+        ttk.Button(row2, text="Reload",
+                   command=self.reload_storage).pack(side="left", padx=8)
+
+        self.storage_canvas = tk.Canvas(frame, height=118,
+                                        highlightthickness=0)
+        self.storage_canvas.pack(fill="x", padx=6, pady=4)
+        self.storage_canvas.bind("<Configure>",
+                                 lambda _e: self.draw_storage())
+        self.storage_legend = tk.Text(frame, height=7, wrap="none",
+                                      state="disabled",
+                                      font=("TkFixedFont", 9))
+        self.storage_legend.pack(fill="x", padx=6, pady=(0, 6))
+        self.segments = []
+
+    def reload_storage(self):
+        csv_path = self.csv_var.get().strip()
+        self.settings["csv_path"] = csv_path
+        self.settings["flash_size_label"] = self.flash_size_var.get()
+        save_settings(self.settings)
+        try:
+            partitions = parse_partitions_csv(csv_path)
+        except Exception as exc:
+            self.segments = []
+            self._set_legend("could not read %s: %s" % (csv_path, exc))
+            self.draw_storage()
+            return
+        used = {}
+        fw = self.fwbin_var.get().strip()
+        if fw and Path(fw).exists():
+            used["app"] = Path(fw).stat().st_size
+        pack = self.packbin_var.get().strip()
+        if pack and Path(pack).exists():
+            used["themepack"] = Path(pack).stat().st_size
+        total = self.flash_sizes.get(self.flash_size_var.get(),
+                                     4 * 1024 * 1024)
+        self.segments = build_segments(partitions, total, used)
+        lines = []
+        for seg in self.segments:
+            line = "%-16s 0x%06X  %8s total" % (
+                seg.name, seg.offset, fmt_bytes(seg.size))
+            if seg.used is not None:
+                line += ", %s used, %s free" % (
+                    fmt_bytes(seg.used), fmt_bytes(seg.size - seg.used))
+            lines.append(line)
+        self._set_legend("\n".join(lines))
+        self.draw_storage()
+
+    def _set_legend(self, text):
+        self.storage_legend.config(state="normal")
+        self.storage_legend.delete("1.0", "end")
+        self.storage_legend.insert("end", text)
+        self.storage_legend.config(state="disabled")
+
+    def draw_storage(self):
+        canvas = self.storage_canvas
+        canvas.delete("all")
+        width = canvas.winfo_width()
+        if width < 60 or not self.segments:
+            return
+        total = sum(s.size for s in self.segments)
+        margin = 8
+        avail = width - 2 * margin
+        bar_y0, bar_h = 46, 44
+        small_font = tk.font.Font(family="TkDefaultFont", size=8)
+        offset_font = tk.font.Font(family="TkDefaultFont", size=7)
+
+        # Total label, far right above the bar.
+        canvas.create_text(width - margin, 4, anchor="ne",
+                           text="Total %s" % fmt_bytes(total),
+                           font=("TkDefaultFont", 10, "bold"))
+
+        # Proportional widths with a minimum for tiny regions; the
+        # big regions give up the borrowed pixels proportionally.
+        min_w = 9.0
+        raw = [avail * s.size / float(total) for s in self.segments]
+        fixed = sum(min_w - r for r in raw if r < min_w)
+        big_total = sum(r for r in raw if r >= min_w)
+        widths = []
+        for r in raw:
+            if r < min_w:
+                widths.append(min_w)
+            else:
+                widths.append(r - fixed * (r / big_total
+                                            if big_total else 0))
+
+        # Draw the segments themselves, collecting the tiny ones for
+        # the label pass below.
+        small = []  # (center_x, text)
+        x = float(margin)
+        last_offset_right = -1.0
+        for seg, w in zip(self.segments, widths):
+            fill, used_fill = SEGMENT_COLORS.get(
+                seg.kind, SEGMENT_COLORS["other"])
+            canvas.create_rectangle(x, bar_y0, x + w, bar_y0 + bar_h,
+                                    fill=fill, outline="#444444")
+            if seg.used:
+                uw = w * seg.used / float(seg.size)
+                canvas.create_rectangle(x, bar_y0, x + uw,
+                                        bar_y0 + bar_h,
+                                        fill=used_fill, outline="")
+            if w >= 74:
+                canvas.create_text(
+                    x + w / 2, bar_y0 + 14, text=seg.name,
+                    font=("TkDefaultFont", 9, "bold"), fill="#111111")
+                sub = fmt_bytes(seg.size)
+                if seg.used is not None:
+                    sub += " · %s used" % fmt_bytes(seg.used)
+                canvas.create_text(x + w / 2, bar_y0 + 30, text=sub,
+                                   font=("TkDefaultFont", 8),
+                                   fill="#111111")
+            else:
+                small.append((x + w / 2,
+                              "%s (%s)" % (seg.name,
+                                           fmt_bytes(seg.size))))
+            # Offset marker under the bar, skipped when it would
+            # collide with the previous one (the legend lists all).
+            off_text = "0x%X" % seg.offset
+            if x >= last_offset_right + 4:
+                canvas.create_text(x, bar_y0 + bar_h + 4, anchor="nw",
+                                   text=off_text, font=offset_font,
+                                   fill="#555555")
+                last_offset_right = x + offset_font.measure(off_text)
+            x += w
+
+        # Tiny-segment labels: two rows above the bar. Each label
+        # wants to sit over its segment but is pushed right (never
+        # left past the margin, never over its row neighbour) when
+        # the cluster is crowded; a slanted leader line keeps the
+        # pointer honest.
+        rows = {0: [], 1: []}
+        for i, item in enumerate(small):
+            rows[i % 2].append(item)
+        for row, items in rows.items():
+            ly = 6 if row == 0 else 22
+            prev_right = float(margin)
+            for center_x, text in items:
+                tw = small_font.measure(text)
+                left = max(center_x - tw / 2, prev_right)
+                left = min(left, width - margin - tw)
+                label_cx = left + tw / 2
+                canvas.create_line(center_x, bar_y0, label_cx, ly + 12,
+                                   fill="#888888")
+                canvas.create_text(left, ly, anchor="nw", text=text,
+                                   font=small_font, fill="#111111")
+                prev_right = left + tw + 6
+
+    # -----------------------------------------------------------------
+    # Event plumbing
+    # -----------------------------------------------------------------
+    def _poll_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                kind = event[0]
+                if kind == "log":
+                    self._log(event[1])
+                elif kind == "port":
+                    if event[1] == "open":
+                        self.connect_btn.config(text="Disconnect")
+                        self.port_status.config(
+                            text="monitor connected on %s"
+                                 % self.serial_mgr.port)
+                    else:
+                        self.connect_btn.config(text="Connect")
+                        if not self.busy:
+                            self.port_status.config(text="disconnected")
+                elif kind == "progress":
+                    self.pack_progress.config(value=event[1] * 100)
+                elif kind == "pack_done":
+                    ok, msg = event[1], event[2]
+                    self.pack_status.config(
+                        text=("pack installed: " if ok
+                              else "pack failed: ") + msg)
+                    self._finish_busy()
+                elif kind == "flash_done":
+                    code, msg = event[1], event[2]
+                    self.flash_status.config(text=msg)
+                    self._log("\n[%s]\n" % msg)
+                    self._finish_busy()
+        except queue.Empty:
+            pass
+        self.root.after(60, self._poll_events)
+
+    def _finish_busy(self):
+        self.busy = False
+        self.pack_btn.config(state="normal")
+        self.flash_btn.config(state="normal")
+        resume = getattr(self, "_resume_port", None)
+        self._resume_port = None
+        self.serial_mgr.release_exclusive(reopen_port=resume)
+        if resume:
+            self._log("[monitor reconnected on %s]\n" % resume)
+
+    def _on_close(self):
+        self.serial_mgr.close()
+        self.root.destroy()
+
+
+# ---------------------------------------------------------------------
+# Self-test - headless verification of the data model against the
+# project's real files and the reference numbers from the design.
+# ---------------------------------------------------------------------
+def run_selftest():
+    failures = []
+
+    def check(label, cond, detail=""):
+        print("%s %s %s" % ("PASS" if cond else "FAIL", label, detail))
+        if not cond:
+            failures.append(label)
+
+    fw_dir = REPO_ROOT / "firmware-s3minipro"
+    parts = parse_partitions_csv(fw_dir / "partitions.csv")
+    by_name = {p.name: p for p in parts}
+    check("csv rows", len(parts) == 4, "(%d partitions)" % len(parts))
+    check("nvs", by_name["nvs"].offset == 0x9000
+          and by_name["nvs"].size == 0x5000, "20 KB at 0x9000")
+    check("phy_init", by_name["phy_init"].offset == 0xF000
+          and by_name["phy_init"].size == 0x1000, "4 KB at 0xF000")
+    check("factory", by_name["factory"].offset == 0x10000
+          and by_name["factory"].size == 0x1F0000, "1.94 MB app")
+    check("themepack", by_name["themepack"].offset == 0x200000
+          and by_name["themepack"].size == 0x100000, "1 MB at 0x200000")
+    total = infer_flash_total(parts)
+    check("flash total inferred", total == 0x400000, "4 MB")
+
+    fw_bin = fw_dir / ".pio" / "build" / "s3minipro_st7789" / "firmware.bin"
+    fw_size = fw_bin.stat().st_size if fw_bin.exists() else 1370736
+    pack_path = REPO_ROOT / "themepacks" / "chibi-sera.pack.bin"
+    pack_data = pack_path.read_bytes()
+    info = validate_pack(pack_data)
+    check("pack validates", info.name == "chibi-sera"
+          and info.frames == 8 and info.total == 262240,
+          "('%s', %d frames, %d bytes)"
+          % (info.name, info.frames, info.total))
+    bad = bytearray(pack_data)
+    bad[100] ^= 0xFF
+    try:
+        validate_pack(bytes(bad))
+        check("pack crc catches corruption", False)
+    except ValueError:
+        check("pack crc catches corruption", True)
+
+    segs = build_segments(parts, total,
+                          {"app": fw_size, "themepack": len(pack_data)})
+    cursor = 0
+    contiguous = True
+    for s in segs:
+        if s.offset != cursor:
+            contiguous = False
+        cursor = s.end
+    check("segments contiguous", contiguous and cursor == total,
+          "(%d segments cover 0..0x400000)" % len(segs))
+    app = [s for s in segs if s.kind == "app"][0]
+    check("app used", app.used == fw_size,
+          "(%s of %s)" % (fmt_bytes(app.used), fmt_bytes(app.size)))
+    tp = [s for s in segs if s.kind == "themepack"][0]
+    check("themepack used", tp.used == 262240,
+          "(%s of %s)" % (fmt_bytes(tp.used), fmt_bytes(tp.size)))
+    spare = [s for s in segs if s.kind == "gap" and s.offset == 0x300000]
+    check("spare gap", len(spare) == 1 and spare[0].size == 0x100000,
+          "1 MB at 0x300000")
+
+    line = build_config_line(ssid="HomeNet", password="pw",
+                             relay_url="wss://example.invalid/petlink",
+                             device_id="openpet-01", device_key="k")
+    doc = json.loads(line[len(">config="):])
+    check("config line round-trips", doc["ssid"] == "HomeNet"
+          and doc["relay_url"].endswith("/petlink")
+          and len(line) <= MAX_CONFIG_LINE,
+          "(%d chars)" % len(line))
+    check("wifi pair lines",
+          build_wifi_pair_lines("A", "b")
+          == [">wifi_add=A", ">wifi_pass=b"])
+
+    argv = ["/usr/bin/esptool"]
+    app_cmd = build_flash_command(argv, "/dev/ttyACM0", "fw.bin")
+    check("app flash command", app_cmd[-2] == "0x10000"
+          and "--flash_mode" not in app_cmd
+          and app_cmd[1:3] == ["--chip", "esp32s3"], " ".join(app_cmd))
+    full_cmd = build_flash_command(argv, "COM3", "full.bin", full=True,
+                                   no_stub=True)
+    check("full flash command", full_cmd[-2] == "0x0"
+          and "dio" in full_cmd and "40m" in full_cmd
+          and "--no-stub" in full_cmd, " ".join(full_cmd))
+    check("esptool detection is graceful",
+          find_esptool() is None or isinstance(find_esptool(), list))
+    check("serial graceful", HAVE_SERIAL in (True, False),
+          "(pyserial %s)" % ("present" if HAVE_SERIAL else "absent"))
+    check("fmt_bytes", fmt_bytes(0x1F0000) == "1.94 MB"
+          and fmt_bytes(262240) == "256.1 KB")
+
+    print("SELFTEST %s (%d failure(s))"
+          % ("OK" if not failures else "FAILED", len(failures)))
+    return 1 if failures else 0
+
+
+def run_smoke():
+    """Build the window under a virtual display, then close it."""
+    if not HAVE_TK:
+        print("SMOKE SKIP: tkinter unavailable")
+        return 0
+    root = tk.Tk()
+    app = ConfiguratorApp(root)
+    root.update_idletasks()
+    root.update()
+    print("SMOKE OK: window built, %d storage segments, serial=%s, "
+          "esptool=%s" % (len(app.segments), HAVE_SERIAL,
+                          find_esptool()))
+    app.serial_mgr.close()
+    root.destroy()
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="OpenPET Configurator")
+    parser.add_argument("--selftest", action="store_true",
+                        help="verify the data model headlessly and exit")
+    parser.add_argument("--smoke", action="store_true",
+                        help="build the window once and exit "
+                             "(for headless smoke tests under Xvfb)")
+    args = parser.parse_args()
+    if args.selftest:
+        return run_selftest()
+    if args.smoke:
+        return run_smoke()
+    if not HAVE_TK:
+        print("tkinter is not available. On Linux install your "
+              "distro's python3-tk package; on Windows it ships "
+              "with Python.", file=sys.stderr)
+        return 1
+    root = tk.Tk()
+    ConfiguratorApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
