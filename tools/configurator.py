@@ -419,11 +419,19 @@ class SerialManager:
         self.events.put(("port", "open"))
 
     def _read_loop(self):
-        while not self._stop.is_set() and self._ser is not None:
+        ser = self._ser
+        while not self._stop.is_set():
             try:
-                data = self._ser.read(512)
+                data = ser.read(512)
             except Exception as exc:
-                self.events.put(("log", "\n[serial error: %s]\n" % exc))
+                # A read racing close() is a shutdown, not an error:
+                # pyserial drops its fd to None on close, and a blocked
+                # read then dies with "'NoneType' object cannot be
+                # interpreted as an integer" - alarming and meaningless
+                # in the log. Only report errors from a live monitor.
+                if not self._stop.is_set():
+                    self.events.put(
+                        ("log", "\n[serial error: %s]\n" % exc))
                 break
             if data:
                 self.events.put(
@@ -439,6 +447,14 @@ class SerialManager:
 
     def close(self):
         self._stop.set()
+        reader = self._reader
+        if (reader is not None
+                and reader is not threading.current_thread()):
+            # Let the reader exit before the port closes under it
+            # (see _read_loop); its read timeout is 0.2 s, so this
+            # join is short.
+            reader.join(timeout=1.0)
+        self._reader = None
         if self._ser is not None:
             try:
                 self._ser.close()
@@ -475,8 +491,10 @@ def pack_upload_worker(events, port, data):
 
     The firmware needs no handshake: the SRPK magic in the stream
     starts the upload, and it prints '[pack] receiving N bytes...'
-    then 'PACK OK <name>' / 'PACK FAIL <reason>'. Its only demand
-    is no >5 s silence mid-pack, so we write steadily."""
+    then 'PACK OK <name>' / 'PACK FAIL <reason>'. Its demand is no
+    >5 s silence mid-pack - and, in practice, a sender that does not
+    outrun the receiver's small RX ring (see the pacing note in the
+    write loop)."""
     total = len(data)
     try:
         ser = serial.Serial(port, BAUD, timeout=0.25)
@@ -488,14 +506,32 @@ def pack_upload_worker(events, port, data):
     buf = b""
     try:
         written = 0
-        chunk = 4096
+        # Pace the stream. The firmware drains a small serial RX ring
+        # from its main loop, which also draws the display and services
+        # Wi-Fi/PetLink; blasting fills the ring during a busy loop
+        # pass, the dropped bytes never arrive, and the receiver sits
+        # short of the announced total until its 5 s idle timeout -
+        # the device reports PACK FAIL timeout for what is really a
+        # sender-rate problem (reproduced against a simulated receiver
+        # 2026-12-07: full-speed sending lost ~338 KB of the winter
+        # pack; 512-byte chunks still lost ~9 KB). 256-byte chunks
+        # with a 30 ms pause offer ~8.5 KB/s - a bit under the 115200
+        # wire rate, so a big pack takes ~15 s longer than the wire
+        # minimum. That is the price of the receiver's buffer never
+        # facing more than a few hundred bytes per busy window.
+        chunk = 256
         while written < total:
             n = ser.write(data[written:written + chunk])
+            if n <= 0:
+                raise IOError("serial write stalled")
             written += n
             events.put(("progress", written / float(total)))
-            buf += ser.read(ser.in_waiting or 1)
-            if b"PACK FAIL" in buf:
-                break
+            time.sleep(0.030)
+            waiting = ser.in_waiting
+            if waiting:
+                buf += ser.read(waiting)
+                if b"PACK FAIL" in buf:
+                    break
         # Bytes are in; the flash write takes a couple of seconds.
         deadline = time.time() + 30
         while time.time() < deadline:
