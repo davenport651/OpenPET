@@ -23,6 +23,11 @@ including any trailing slash its reverse-proxy rules require. Keys
 are deployment secrets: provision them at runtime (secret store or a
 0600 key file), and never commit a real key anywhere. This file
 contains none.
+
+Deployment values can instead come from the environment
+(PETLINK_RELAY, PETLINK_DEVICE, PETLINK_KEY_FILE) or from
+local/petlink.env beside this script, which is loaded automatically
+when present — see petlink.env.example. Flags win over both.
 """
 
 import argparse
@@ -34,8 +39,37 @@ import uuid
 
 import websockets
 
-DEFAULT_RELAY = "wss://relay.example.com/petlink/"
-DEFAULT_DEVICE = "openpet-01"
+
+def _load_local_env():
+    """Fill os.environ from local/petlink.env beside this script, if any.
+
+    Deployment values — the real relay URL, device id, key file path —
+    are facts about one installation, not code, so they live in
+    local/petlink.env (gitignored) instead of in defaults baked into
+    the source. Real environment variables win; the file only fills
+    gaps. CLI flags win over both. Format: KEY=VALUE per line,
+    # comments. See petlink.env.example.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "local", "petlink.env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(),
+                                      value.strip().strip("\"'"))
+    except FileNotFoundError:
+        pass
+
+
+_load_local_env()
+
+DEFAULT_RELAY = os.environ.get("PETLINK_RELAY",
+                               "wss://relay.example.com/petlink/")
+DEFAULT_DEVICE = os.environ.get("PETLINK_DEVICE", "openpet-01")
 MOODS = ("content", "happy", "thinking", "excited",
          "smug", "worried", "grumpy", "sleepy")
 HELLO_TIMEOUT = 10
@@ -164,7 +198,8 @@ def main():
                         help="relay WebSocket URL (default: %(default)s)")
     parser.add_argument("--device", default=DEFAULT_DEVICE,
                         help="device id (default: %(default)s)")
-    parser.add_argument("--key-file", default=None,
+    parser.add_argument("--key-file",
+                        default=os.environ.get("PETLINK_KEY_FILE"),
                         help="file holding only the agent key (0600)")
     parser.add_argument("--wait", type=float, default=5.0,
                         help="seconds to wait for a reply (default: %(default)s)")

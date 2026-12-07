@@ -26,6 +26,12 @@ push may land in this listener's log instead of the command's output.
 Key handling: --key-file (0600) or PETLINK_AGENT_KEY env. Never a
 plain CLI argument, never printed, never logged.
 
+Deployment values (relay, device, key/state/log paths) can instead
+come from the environment (PETLINK_RELAY, PETLINK_DEVICE,
+PETLINK_KEY_FILE, PETLINK_STATE_FILE, PETLINK_LOG_FILE) or from
+local/petlink.env beside this script, loaded automatically when
+present — see petlink.env.example. Flags win over both.
+
 Usage:
     python3 petlink_listener.py --key-file ~/.config/petlink/agent.key \
         --state-file ~/petlink-state/state.json \
@@ -45,8 +51,37 @@ from datetime import datetime, timezone
 
 import websockets
 
-DEFAULT_RELAY = "wss://relay.example.com/petlink/"
-DEFAULT_DEVICE = "openpet-01"
+
+def _load_local_env():
+    """Fill os.environ from local/petlink.env beside this script, if any.
+
+    Deployment values — the real relay URL, device id, key and state
+    file paths — are facts about one installation, not code, so they
+    live in local/petlink.env (gitignored) instead of in defaults
+    baked into the source. Real environment variables win; the file
+    only fills gaps. CLI flags win over both. Format: KEY=VALUE per
+    line, # comments. See petlink.env.example.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "local", "petlink.env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(),
+                                      value.strip().strip("\"'"))
+    except FileNotFoundError:
+        pass
+
+
+_load_local_env()
+
+DEFAULT_RELAY = os.environ.get("PETLINK_RELAY",
+                               "wss://relay.example.com/petlink/")
+DEFAULT_DEVICE = os.environ.get("PETLINK_DEVICE", "openpet-01")
 HEARTBEAT_EXPECTED_S = 30          # firmware HEARTBEAT_INTERVAL_MS
 SILENCE_RECONNECT_S = 100          # >3 missed heartbeats: re-hello
 DEVICE_ONLINE_WINDOW_S = 90        # heartbeat fresher than this = online
@@ -210,13 +245,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--relay", default=DEFAULT_RELAY)
     parser.add_argument("--device", default=DEFAULT_DEVICE)
-    parser.add_argument("--key-file", default=None)
-    parser.add_argument("--state-file", required=True)
-    parser.add_argument("--log-file", required=True)
+    parser.add_argument("--key-file",
+                        default=os.environ.get("PETLINK_KEY_FILE"))
+    parser.add_argument("--state-file",
+                        default=os.environ.get("PETLINK_STATE_FILE"))
+    parser.add_argument("--log-file",
+                        default=os.environ.get("PETLINK_LOG_FILE"))
     parser.add_argument("--open-timeout", type=float, default=60.0,
                         help="WS handshake timeout; generous for slow "
                              "proxied routes (default 60)")
     args = parser.parse_args()
+    if not args.state_file or not args.log_file:
+        parser.error("--state-file and --log-file are required (or set "
+                     "PETLINK_STATE_FILE / PETLINK_LOG_FILE)")
     listener = Listener(args, load_key(args))
     try:
         asyncio.run(listener.run())
