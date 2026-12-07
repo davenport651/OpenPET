@@ -41,8 +41,9 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
   `build_pack.py` builder and the first pack, *chibi-sera*.
 - `mood-chart.md` — the mood system: 8 moods, their faces, LED
   behavior, and triggers.
-- `mood-bridge/` — a first, simple bridge for pushing moods to the
-  device from the agent side (v2-era; PetLink supersedes it).
+- `petbridge/` — PetBridge: the local bridge for pushing moods to a
+  USB-tethered device from the agent side. Developed in parallel with
+  PetLink; see its README for what each one covers.
 - `petlink-relay-design.md` — PetLink: the design for a WebSocket
   relay both the device and the agent dial out to. Built and deployed
   Nov 2026; the firmware client has been live since Dec 3, 2026.

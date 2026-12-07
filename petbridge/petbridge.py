@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""mood-bridge.py -- Sera-vice mood-push bridge (v1).
+"""petbridge.py -- PetBridge: the local (USB serial) agent bridge (v1).
 
 Reads a mood mailbox (a local mood.json file, or the same JSON over
 http(s)) and types the matching single-letter mood command into the
-Sera-vice's USB serial port. Lets Sera push a mood to the device with
-no firmware change: v2 already speaks these letters over 115200 serial.
+device's USB serial port. Lets an agent push a mood to an OpenPET
+device with no firmware change: the firmware already speaks these
+letters over 115200 serial.
 
 WHY A BRIDGE, NOT A SINGLE LETTER
 ---------------------------------
@@ -57,12 +58,12 @@ example schedule.json next to this script.
 
 RUNNING IT
 ----------
-  python3 mood-bridge.py --port /dev/ttyACM0 --mailbox ./mood.json
-  python3 mood-bridge.py --port /dev/ttyACM0 --mailbox https://.../mood.json
-  python3 mood-bridge.py --port /dev/ttyACM0 --mailbox ./mood.json \
+  python3 petbridge.py --port /dev/ttyACM0 --mailbox ./mood.json
+  python3 petbridge.py --port /dev/ttyACM0 --mailbox https://.../mood.json
+  python3 petbridge.py --port /dev/ttyACM0 --mailbox ./mood.json \
       --schedule ./schedule.json
-  python3 mood-bridge.py --mailbox ./mood.json --dry-run   # no port needed
-  python3 mood-bridge.py --port /dev/ttyACM0 --mailbox ./mood.json --once
+  python3 petbridge.py --mailbox ./mood.json --dry-run   # no port needed
+  python3 petbridge.py --port /dev/ttyACM0 --mailbox ./mood.json --once
       # send the current push once and exit (smoke test)
 
 Stop the bridge before uploading a theme pack: the bridge holds the
@@ -413,7 +414,7 @@ class Bridge:
                         f"(refresh every {refresh_every:.1f}s)")
 
     def run(self, once=False):
-        log("mood-bridge v1 starting "
+        log("petbridge v1 starting "
             f"(mailbox={self.mailbox.source}, port={self.port})")
         while True:
             try:

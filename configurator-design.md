@@ -1,4 +1,4 @@
-# OpenPET Configurator — design note (filed 2026-12-04, Marcus's direction; NOT built)
+# OpenPET Configurator — design note (filed 2026-12-04; BUILD ORDERED by Marcus 2026-12-05 — first in the roadmap, ahead of the local battle system; storage/partition visualizer panel added to scope per his Dec 5 spec)
 
 ## The idea
 
@@ -68,3 +68,36 @@ Independent of v3.3. Could be built any bench evening; the monitor
 v3.2.1 firmware. No build ordered yet — filed Dec 4, 2026 after the
 v3.2/v3.2.1 double-rebuild afternoon made the serial workflow's
 friction undeniable.
+
+## v2 notes (Marcus, 2026-12-05 — noted, NOT to build now)
+
+- **Theme pack viewer (first priority of the two):** open a .pack.bin
+  and show its faces as thumbnails — what moods are in the pack, in
+  order — instead of today's blind filename-and-progress-bar.
+- **Theme pack editor (after the viewer):** let a user pick any
+  image and have the tool do the shrinking itself — resize/crop to
+  128×128, reduce to RGB565 (32 KB raw per face), and slot it into a
+  pack (replace a mood or append, partition space permitting). The
+  conversion already exists as a script (themepacks/build_pack.py);
+  v2 wraps it in the GUI so nobody has to run it by hand.
+- **Glyph stand-ins for image-less moods (Marcus, 2026-12-05):**
+  some moods have no bitmap at all — Walking is firmware-drawn (step
+  marks over whatever face is up), not a pack image. The viewer must
+  still show those moods in the list, rendered as a glyph tile (the
+  mood's symbol/letter on a plain tile, labeled as drawn-in-firmware),
+  never as a blank or a broken thumbnail. The mood list should be
+  complete and honest about which moods are pictures and which are
+  procedural.
+- **Postcard slots (Marcus, 2026-12-05):** reserve ~2 slots,
+  separate from the permanent mood faces, for one-off graphics the
+  agent pushes to the device — the "postcard" slot. This is the
+  display end of the Dec 3 image-push design
+  (petlink/image-push-design.md: chunked 128x128 pushes over the
+  relay, short offline TTL, for moments no stock mood fits). The
+  viewer shows the postcard slots too: the current postcard when one
+  is loaded, an empty/glyph tile when none is. Postcards are
+  volatile by design — a postcard is a note left on the fridge,
+  not a new face in the pack.
+- Marcus's words for the editor's point: he has been suggesting
+  graphics "completely blind" to their size — the viewer/editor pair
+  plus the v1 storage bar close that loop.

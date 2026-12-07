@@ -1,5 +1,16 @@
 # First Encounter — Sera-vice meets a second PET over the relay (design note)
 
+
+> **CORRECTION (Marcus, 2026-12-05):** This note's premise is
+> superseded. The encounter design was always about devices finding
+> each other physically — in the wild or through their humans —
+> which is why it centered on IR, then BLE/local Wi-Fi. An
+> agent-mediated battle over Matrix is two servers chatting, not an
+> encounter, and is NOT the plan. Separately, the TV PET is
+> DavWeb1 using the mood/attention vocabulary to project his
+> presence into the living room — it was never a battle opponent.
+> Kept on file as a record of the sim-math proof idea only.
+
 Filed 2026-12-04 (Sera). Status: **design note only, nothing built,
 nothing decided.** Proposed as the next Sera-vice step after Marcus's
 Dec 4 re-aim: the point of the device was always device-to-device

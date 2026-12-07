@@ -17,7 +17,7 @@ this file is the hands-on version.
 > unit now runs **v3.2.1** in daily use, and the agent side runs the
 > resident listener in `petlink/` (see `petlink/LISTENER.md`). The
 > older v2 firmware speaks single-letter mood commands over the same
-> serial port (see `mood-bridge/`), and v3 keeps those working
+> serial port (see `petbridge/`), and v3 keeps those working
 > unchanged alongside the `>` console.
 
 ## What you need
