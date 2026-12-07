@@ -10,6 +10,7 @@ state/
 .env
 .env.*
 petlink/local/
+.venv/
 firmware-s3minipro/.pio/
 # Host-specific implementation note for one home server; the concept
 # doc (tv-pet-design.md) is public, this one stays home.
