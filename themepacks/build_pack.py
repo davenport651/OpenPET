@@ -19,11 +19,15 @@ this script must match it byte for byte:
       48  u8[16]   reserved, zero
       64  u32[N]   frame offsets from pack start
     payload: N frames, 128*128*2 bytes each, row-major, in mood
-    enum order (see MOODS below - it mirrors faces.h).
+    enum order (see MOODS below - it mirrors faces.h). Extra frames
+    (battle sprites, walk cycle) may follow the 8 moods; the firmware
+    accepts 8..16 frames total and ignores extras it doesn't know.
 
 Usage:
     python3 build_pack.py                 # build chibi-sera.pack.bin
     python3 build_pack.py --name my-pack --src my-pack-dir --out my.pack.bin
+    python3 build_pack.py --name winter --src winter-dir --out winter.pack.bin \
+        --extras battle_ready,battle_attack,walk_1,walk_2
     python3 build_pack.py --verify chibi-sera.pack.bin
 """
 import argparse
@@ -75,14 +79,17 @@ def load_frame(path: Path) -> bytes:
     return bytes(out)
 
 
-def build(name: str, src_dir: Path, out_path: Path) -> None:
+def build(name: str, src_dir: Path, out_path: Path,
+          extras: list[str] | None = None) -> None:
     frames = []
-    for mood in MOODS:
-        img_path = src_dir / f"{mood}.png"
+    for frame_name in MOODS + list(extras or []):
+        img_path = src_dir / f"{frame_name}.png"
         if not img_path.exists():
             sys.exit(f"missing frame image: {img_path}")
         frames.append(load_frame(img_path))
-        print(f"  frame {mood:<9} <- {img_path.name}")
+        print(f"  frame {frame_name:<14} <- {img_path.name}")
+    if not 8 <= len(frames) <= 16:
+        sys.exit(f"frame count {len(frames)} outside firmware range 8..16")
     payload = b"".join(frames)
     crc = binascii.crc32(payload) & 0xFFFFFFFF
     header_size = BASE_HEADER + 4 * len(frames)
@@ -124,7 +131,8 @@ def verify(path: Path) -> int:
           f"{hsize} for {count} frames")
     check("pixel format", fmt == PIXEL_FORMAT_RGB565, str(fmt))
     check("frame geometry", (w, h) == (FRAME_W, FRAME_H), f"{w}x{h}")
-    check("frame count", count == len(MOODS), str(count))
+    # Firmware parseHeader accepts 8..16 frames (moods first, extras after).
+    check("frame count", 8 <= count <= 16, str(count))
     offsets = [struct.unpack_from("<I", data, BASE_HEADER + 4 * i)[0]
                for i in range(count)]
     want = [hsize + i * FRAME_BYTES for i in range(count)]
@@ -153,10 +161,14 @@ def main() -> int:
                     help="output pack file")
     ap.add_argument("--verify", type=Path, metavar="PACK",
                     help="verify an existing pack file and exit")
+    ap.add_argument("--extras", default="",
+                    help="comma-separated extra frame names appended "
+                         "after the 8 mood frames (e.g. battle_ready,walk_1)")
     args = ap.parse_args()
     if args.verify:
         return verify(args.verify)
-    build(args.name, args.src, args.out)
+    extras = [e.strip() for e in args.extras.split(",") if e.strip()]
+    build(args.name, args.src, args.out, extras)
     return verify(args.out)
 
 
