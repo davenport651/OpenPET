@@ -1,0 +1,61 @@
+# PET Battle emulator
+
+A software second pet, for testing the battle encounter with only
+one real device on the bench.
+
+`pet_battle_emu.py` plays the device side of the encounter protocol
+in `../firmware-s3minipro/src/battle.h`: it advertises the OpenPET
+battle service, holds an info block (id + battle stats) in a GATT
+characteristic, scans for another searcher, applies the same
+lower-address-initiates rule as the firmware, exchanges info, and
+then prints the battle sprite timeline with timestamps — including
+what the real pet *should* be showing at each step, so you can watch
+her screen against the terminal.
+
+## Setup (Linux / BlueZ — the bench-PC case)
+
+```bash
+pip install bleak bless
+python3 pet_battle_emu.py            # id emu-01, draft stats
+python3 pet_battle_emu.py --selftest # logic checks, no radio
+```
+
+Needs a powered BLE adapter (`bluetoothctl show` should list one).
+Advertising through D-Bus may need privileges — if `server.start()`
+fails with a permission error, run with `sudo`, or make sure your
+user is in the `bluetooth` group and the bluetooth service is up.
+
+## The test
+
+1. Start the emu. It advertises and scans for up to 90 s
+   (`--timeout` to change).
+2. On the pet, **hold OK ~1 s** to start her battle search. Her
+   search window is 45 s — start hers while the emu is still
+   listening.
+3. They find each other, one side dials (the lower Bluetooth
+   address — the emu prints which), info blocks swap, and the emu
+   narrates the 6.4 s battle: at each phase it prints its own frame
+   and the frame her screen should show.
+4. Afterwards she returns to rest and a `battle` event reaches the
+   agent over PetLink (the listener log shows it).
+
+The outcome follows the firmware's documented stub rule — the
+initiator wins — until the real stat model replaces
+`resolveBattle()` on both sides.
+
+## Knobs
+
+`--id`, `--hp/--atk/--spd/--def/--lvl` set the emu's info block.
+`--address AA:BB:CC:DD:EE:FF` overrides the adapter address the emu
+uses for the role rule, if it can't read one from
+`/sys/class/bluetooth/` (it prints a warning when it can't — without
+the address it can still be *found*, but it won't dial).
+
+## Limits
+
+- The responder path is triggered by the info write arriving; the
+  emu can't see the peer's address on that path with the BlueZ
+  server backend, so it narrates the battle without it. The
+  initiator path (emu dials) is the fully instrumented one — and
+  which side dials is decided by the addresses, not by preference.
+- One encounter per run. Restart it for another round.
