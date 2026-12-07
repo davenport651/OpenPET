@@ -23,7 +23,8 @@
 //    12      4     CRC32 of the payload (zlib crc32: polynomial
 //                  0xEDB88320, init 0xFFFFFFFF, final XOR 0xFFFFFFFF,
 //                  i.e. exactly Python's zlib.crc32 / binascii.crc32)
-//    16      1     frame count (a full mood pack has 8)
+//    16      1     frame count (a full mood pack has 8; extras and
+//                  postcard slots may follow - 32 max)
 //    17      1     pixel format (1 = RGB565, one uint16 per pixel,
 //                  value (R>>3)<<11 | (G>>2)<<5 | B>>3, stored HIGH
 //                  byte first: pushImage() consumes the buffer
@@ -33,7 +34,10 @@
 //    18      2     frame width  (128)
 //    20      2     frame height (128)
 //    22      26    pack name, NUL-padded ASCII ("chibi-sera")
-//    48      16    reserved, zero
+//    48      1     postcard slot count (0 or 2; v3.3+)
+//    49      1     first postcard frame index (slots are the LAST
+//                  frames of the pack)
+//    50      14    reserved, zero
 //    64      4*N   frame offset table: N uint32 offsets from the
 //                  start of the pack to each frame's data
 //    headerSize..  payload: N frames back to back, each
@@ -41,6 +45,19 @@
 //                  row-major, top row first, in Mood enum order
 //                  (Content, Happy, Thinking, Excited, Smug,
 //                  Worried, Grumpy, Sleepy - see faces.h).
+//
+//  Standard extras layout (v3.3), frames after the 8 moods:
+//    8 battle_ready, 9 battle_attack, 10 battle_damage,
+//    11 battle_win, 12 battle_lose, 13 walk_1, 14 walk_2,
+//    then the postcard slots (indices from header bytes 48/49).
+//
+//  POSTCARD SLOTS (v3.3): the last frames of a pack may be reserved
+//  writable slots the agent pushes one-off pictures into over
+//  PetLink. Their contents change after the pack is built, so the
+//  payload CRC32 treats the slot regions as ZERO - the builder
+//  writes zeros there and every CRC check below zeroes them again
+//  before summing, so a pushed postcard never invalidates the pack.
+//  Writing a slot erases + rewrites just that frame's 32 KB span.
 //  Worked example (the "chibi-sera" pack): headerSize = 96,
 //  payload = 8 * 32768 = 262144 bytes, totalSize = 262240 bytes.
 //
@@ -80,6 +97,16 @@ const int FRAME_H = 128;
 const size_t FRAME_BYTES = FRAME_W * FRAME_H * 2;  // 32768
 const size_t BASE_HEADER = 64;                     // bytes before the offset table
 const uint32_t RX_IDLE_TIMEOUT_MS = 5000;
+const int MAX_FRAMES = 32;
+
+// Standard extras layout (v3.3): frame indices after the 8 moods.
+const uint8_t EXTRA_BATTLE_READY = 8;
+const uint8_t EXTRA_BATTLE_ATTACK = 9;
+const uint8_t EXTRA_BATTLE_DAMAGE = 10;
+const uint8_t EXTRA_BATTLE_WIN = 11;
+const uint8_t EXTRA_BATTLE_LOSE = 12;
+const uint8_t EXTRA_WALK_0 = 13;
+const uint8_t EXTRA_WALK_1 = 14;
 
 // ---- CRC32 (zlib semantics; chainable: pass the previous return) ---
 inline uint32_t crc32(const uint8_t* data, size_t len, uint32_t crc = 0) {
@@ -103,28 +130,38 @@ const esp_partition_t* g_part = nullptr;
 bool g_active = false;
 char g_name[27] = "";
 uint8_t g_frameCount = 0;
-uint32_t g_offsets[MOOD_COUNT] = {0};
+uint32_t g_offsets[MAX_FRAMES] = {0};
+uint8_t g_postcardCount = 0;   // reserved writable slots (0 or 2)
+uint8_t g_postcardFirst = 0;   // frame index of slot 0
 uint16_t* g_frameBuf = nullptr;  // one frame, staged in PSRAM
 
 // Validate header fields (pointed to by h, at least BASE_HEADER bytes
 // available in the source). Fills frameCountOut/headerSizeOut/
-// totalSizeOut/nameOut. Does NOT check the payload CRC.
+// totalSizeOut/nameOut/pcCountOut/pcFirstOut. Does NOT check the
+// payload CRC.
 inline bool parseHeader(const uint8_t* h, uint8_t& frameCountOut,
                         uint16_t& headerSizeOut, uint32_t& totalSizeOut,
-                        char* nameOut) {
+                        char* nameOut, uint8_t& pcCountOut,
+                        uint8_t& pcFirstOut) {
   if (memcmp(h, "SRPK", 4) != 0) return false;
   if (rd16(h + 4) != FORMAT_VERSION) return false;
   uint8_t frames = h[16];
-  if (frames < MOOD_COUNT || frames > 16) return false;
+  if (frames < MOOD_COUNT || frames > MAX_FRAMES) return false;
   if (h[17] != PIXEL_FORMAT_RGB565) return false;
   if (rd16(h + 18) != FRAME_W || rd16(h + 20) != FRAME_H) return false;
   uint16_t hsize = rd16(h + 6);
   if (hsize != BASE_HEADER + 4 * frames) return false;
   uint32_t total = rd32(h + 8);
   if (total != hsize + (uint32_t)frames * FRAME_BYTES) return false;
+  uint8_t pcCount = h[48];
+  uint8_t pcFirst = h[49];
+  if (pcCount != 0 && pcCount != 2) return false;
+  if (pcCount > 0 && pcFirst + pcCount != frames) return false;
   frameCountOut = frames;
   headerSizeOut = hsize;
   totalSizeOut = total;
+  pcCountOut = pcCount;
+  pcFirstOut = pcFirst;
   if (nameOut) {
     memcpy(nameOut, h + 22, 26);
     nameOut[26] = '\0';
@@ -132,20 +169,45 @@ inline bool parseHeader(const uint8_t* h, uint8_t& frameCountOut,
   return true;
 }
 
+// CRC32 of a payload image held in memory (the serial receiver's
+// staging buffer), with the postcard slot regions summed as zeros.
+inline uint32_t payloadCrc(const uint8_t* payload, uint8_t frames,
+                           uint8_t pcFirst, uint8_t pcCount) {
+  size_t total = (size_t)frames * FRAME_BYTES;
+  if (pcCount == 0) return crc32(payload, total);
+  size_t slotStart = (size_t)pcFirst * FRAME_BYTES;
+  size_t slotBytes = (size_t)pcCount * FRAME_BYTES;
+  static const uint8_t zeros[4096] = {0};
+  uint32_t crc = crc32(payload, slotStart);
+  for (size_t n = 0; n < slotBytes; n += sizeof(zeros)) {
+    size_t k = slotBytes - n;
+    if (k > sizeof(zeros)) k = sizeof(zeros);
+    crc = crc32(zeros, k, crc);
+  }
+  return crc32(payload + slotStart + slotBytes,
+               total - slotStart - slotBytes, crc);
+}
+
 // Read the pack currently in the partition and validate it fully
 // (header + payload CRC). On success the pack becomes active.
 inline bool loadFromPartition() {
   g_active = false;
   if (!g_part) return false;
-  uint8_t hdr[BASE_HEADER + 4 * 16];
+  uint8_t hdr[BASE_HEADER + 4 * MAX_FRAMES];
   if (esp_partition_read(g_part, 0, hdr, sizeof(hdr)) != ESP_OK) return false;
   uint8_t frames;
   uint16_t hsize;
   uint32_t total;
   char name[27];
-  if (!parseHeader(hdr, frames, hsize, total, name)) return false;
+  uint8_t pcCount, pcFirst;
+  if (!parseHeader(hdr, frames, hsize, total, name, pcCount, pcFirst))
+    return false;
   if (total > g_part->size) return false;
-  // CRC the payload, streaming from flash in 4 KB chunks.
+  // CRC the payload, streaming from flash in 4 KB chunks, with the
+  // postcard slot regions summed as zeros (their contents are
+  // runtime data, not pack data - see the format note).
+  uint32_t slotStart = pcCount ? hsize + (uint32_t)pcFirst * FRAME_BYTES : 0;
+  uint32_t slotEnd = pcCount ? slotStart + (uint32_t)pcCount * FRAME_BYTES : 0;
   uint32_t crc = 0;
   uint8_t chunk[4096];
   uint32_t off = hsize;
@@ -153,12 +215,19 @@ inline bool loadFromPartition() {
     size_t n = total - off;
     if (n > sizeof(chunk)) n = sizeof(chunk);
     if (esp_partition_read(g_part, off, chunk, n) != ESP_OK) return false;
+    if (pcCount && off + n > slotStart && off < slotEnd) {
+      uint32_t z0 = off < slotStart ? slotStart - off : 0;
+      uint32_t z1 = off + (uint32_t)n > slotEnd ? slotEnd - off : (uint32_t)n;
+      memset(chunk + z0, 0, z1 - z0);
+    }
     crc = crc32(chunk, n, crc);
     off += n;
   }
   if (crc != rd32(hdr + 12)) return false;
-  for (int i = 0; i < MOOD_COUNT; i++) g_offsets[i] = rd32(hdr + BASE_HEADER + 4 * i);
+  for (int i = 0; i < frames; i++) g_offsets[i] = rd32(hdr + BASE_HEADER + 4 * i);
   g_frameCount = frames;
+  g_postcardCount = pcCount;
+  g_postcardFirst = pcFirst;
   memcpy(g_name, name, sizeof(g_name));
   g_active = true;
   return true;
@@ -183,18 +252,52 @@ inline bool init() {
 inline bool active() { return g_active; }
 inline const char* name() { return g_name; }
 
-// Draw mood's portrait fullscreen. Returns false if no usable frame,
-// so the caller can fall back to the primitive face.
-inline bool drawFrame(TFT_eSPI& tft, uint8_t moodIndex) {
-  if (!g_active || moodIndex >= MOOD_COUNT) return false;
+// Draw any frame (mood, extra, or postcard slot) fullscreen.
+// Returns false if the frame isn't usable, so the caller can fall
+// back to the primitive face.
+inline bool drawExtraFrame(TFT_eSPI& tft, uint8_t frameIndex) {
+  if (!g_active || frameIndex >= g_frameCount) return false;
   if (!g_frameBuf) {
     g_frameBuf = (uint16_t*)ps_malloc(FRAME_BYTES);
     if (!g_frameBuf) g_frameBuf = (uint16_t*)malloc(FRAME_BYTES);
     if (!g_frameBuf) return false;
   }
-  if (esp_partition_read(g_part, g_offsets[moodIndex], g_frameBuf, FRAME_BYTES) != ESP_OK)
+  if (esp_partition_read(g_part, g_offsets[frameIndex], g_frameBuf, FRAME_BYTES) != ESP_OK)
     return false;
   tft.pushImage(0, 0, FRAME_W, FRAME_H, g_frameBuf);
+  return true;
+}
+
+// Draw mood's portrait fullscreen.
+inline bool drawFrame(TFT_eSPI& tft, uint8_t moodIndex) {
+  if (moodIndex >= MOOD_COUNT) return false;
+  return drawExtraFrame(tft, moodIndex);
+}
+
+inline uint8_t frameCount() { return g_frameCount; }
+
+// True when the pack carries the standard extras layout far enough
+// for the walk cycle / battle sprites (frames are positional).
+inline bool hasWalkFrames() { return g_active && g_frameCount > EXTRA_WALK_1; }
+inline bool hasBattleFrames() { return g_active && g_frameCount > EXTRA_BATTLE_LOSE; }
+
+// ---- postcard slots ---------------------------------------------------
+// Reserved writable frames at the end of the pack. A pushed postcard
+// erases + rewrites one slot's 32 KB span; the pack CRC is unaffected
+// (slots are summed as zeros - see the format note).
+inline int postcardSlots() { return g_active ? g_postcardCount : 0; }
+
+inline uint8_t postcardFrameIndex(int slot) {
+  return (uint8_t)(g_postcardFirst + slot);
+}
+
+inline bool writePostcardFrame(int slot, const uint8_t* data) {
+  if (!g_active || slot < 0 || slot >= g_postcardCount) return false;
+  uint32_t off = g_offsets[g_postcardFirst + slot];
+  if (esp_partition_erase_range(g_part, off, FRAME_BYTES) != ESP_OK)
+    return false;
+  if (esp_partition_write(g_part, off, data, FRAME_BYTES) != ESP_OK)
+    return false;
   return true;
 }
 
@@ -281,11 +384,14 @@ inline void rxStageByte(uint8_t b) {
   uint16_t hsize;
   uint32_t total;
   char nm[27];
-  if (!parseHeader(g_stage, frames, hsize, total, nm) || total != g_stageTotal) {
+  uint8_t pcCount, pcFirst;
+  if (!parseHeader(g_stage, frames, hsize, total, nm, pcCount, pcFirst) ||
+      total != g_stageTotal) {
     rxFail("bad header");
     return;
   }
-  if (crc32(g_stage + hsize, total - hsize) != rd32(g_stage + 12)) {
+  if (payloadCrc(g_stage + hsize, frames, pcFirst, pcCount) !=
+      rd32(g_stage + 12)) {
     rxFail("bad crc");
     return;
   }

@@ -5,9 +5,16 @@ wants to say, but not everything. The agent needs a way to push **one
 or two small generated photos** to the device — a totally unique,
 one-off image that no theme pack could have anticipated.
 
-Status: design only. Nothing built. Touches all three layers
-(agent client, relay allow-list, firmware), so it wants a deliberate
-build pass, not a patch.
+Status: BUILT in firmware v3.3 (Dec 7, 2026), with one variation
+Marcus chose at build time: the slots live **in the theme pack**
+(its last 2 frames, SRPK header bytes 48/49) rather than in separate
+device storage, and a push may carry **two frames shown as an
+animation**, not just a still. The pack CRC sums the slot regions
+as zeros so a pushed postcard never invalidates the pack. Relay
+enforcement landed as designed, plus one rule the design implied
+but didn't state: postcards are live-only — the relay never queues
+them for an offline device (a stale postcard must not pop up hours
+later), and an offline `image.begin` gets an immediate reject ack.
 
 ## Shape of the feature
 

@@ -16,6 +16,8 @@ Usage (key is NEVER a CLI argument — it would land in shell history):
     python3 petlink_agent.py status
     python3 petlink_agent.py mood happy [--hold 600] [--reason "build done"]
     python3 petlink_agent.py clear
+    python3 petlink_agent.py postcard pic.png [--hold 600]        # still
+    python3 petlink_agent.py postcard f1.png f2.png [--hold 600]  # animation
 
 The defaults below are placeholders — pass --relay and --device for
 your deployment, and use the exact relay URL your deployment expects,
@@ -192,6 +194,91 @@ async def cmd_clear(args, key):
         await ws.close()
 
 
+# ---- postcards (v3.3) ---------------------------------------------------
+# A postcard is 1-2 one-off pictures pushed into the theme pack's
+# reserved postcard slots: one image = a still, two = a two-frame
+# animation. The conversion matches themepacks/build_pack.py exactly
+# (center-crop, resize 128x128, RGB565 stored high byte first) so the
+# device reuses its pack draw path. Transfer follows
+# image-push-design.md: begin/chunk/end, base64 chunks of 2304 raw
+# bytes, SHA-256 verified by the device before anything is drawn.
+POSTCARD_CHUNK_RAW = 2304  # -> 3072 base64 chars, under the relay cap
+
+
+def image_to_frame(path):
+    from PIL import Image  # lazy: only the postcard command needs it
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    side = min(w, h)
+    img = img.crop(((w - side) // 2, (h - side) // 2,
+                    (w + side) // 2, (h + side) // 2))
+    img = img.resize((128, 128), Image.LANCZOS)
+    out = bytearray(128 * 128 * 2)
+    px = img.tobytes()
+    for i in range(128 * 128):
+        r, g, b = px[3 * i], px[3 * i + 1], px[3 * i + 2]
+        v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+        out[2 * i] = v >> 8
+        out[2 * i + 1] = v & 0xFF
+    return bytes(out)
+
+
+async def cmd_postcard(args, key):
+    import base64
+    import hashlib
+    if len(args.images) not in (1, 2):
+        print("A postcard is one image (still) or two (animation).")
+        return
+    payload = b"".join(image_to_frame(p) for p in args.images)
+    frames = len(args.images)
+    chunks = (len(payload) + POSTCARD_CHUNK_RAW - 1) // POSTCARD_CHUNK_RAW
+    msg_id = str(uuid.uuid4())
+    ws = await connect(args, key)
+    try:
+        await ws.send(json.dumps({
+            "type": "image.begin", "id": msg_id, "slot": 0,
+            "frames": frames, "bytes": len(payload), "chunks": chunks,
+            "hold_s": args.hold,
+        }))
+        print(f"-> image.begin id={msg_id} frames={frames} "
+              f"bytes={len(payload)} chunks={chunks} hold={args.hold}s")
+        for seq in range(chunks):
+            part = payload[seq * POSTCARD_CHUNK_RAW:
+                           (seq + 1) * POSTCARD_CHUNK_RAW]
+            await ws.send(json.dumps({
+                "type": "image.chunk", "id": msg_id, "seq": seq,
+                "data": base64.b64encode(part).decode("ascii"),
+            }))
+            await asyncio.sleep(0.05)  # let the device keep up
+        digest = hashlib.sha256(payload).hexdigest()[:16]
+        await ws.send(json.dumps({
+            "type": "image.end", "id": msg_id, "sha256": digest,
+        }))
+        print("-> image.end; waiting for the device's image.ack...")
+        wait = max(args.wait, 45.0)  # transfers + device flash writes take a while
+        deadline = asyncio.get_event_loop().time() + wait
+        while True:
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                print("No image.ack before the wait expired (the "
+                      "postcard may still have landed - check her face).")
+                return
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except asyncio.TimeoutError:
+                print("No image.ack before the wait expired.")
+                return
+            print(f"<- {raw}")
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if obj.get("type") == "image.ack" and obj.get("id") == msg_id:
+                return
+    finally:
+        await ws.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--relay", default=DEFAULT_RELAY,
@@ -220,6 +307,16 @@ def main():
     p_mood.set_defaults(func=cmd_mood)
 
     sub.add_parser("clear", help="clear a pushed mood").set_defaults(func=cmd_clear)
+
+    p_card = sub.add_parser("postcard",
+                            help="push a postcard: 1 image = still, "
+                                 "2 = two-frame animation")
+    p_card.add_argument("images", nargs="+", metavar="IMAGE",
+                        help="image file(s): one for a still postcard, "
+                             "two for an animation")
+    p_card.add_argument("--hold", type=int, default=600,
+                        help="seconds the postcard holds (default: %(default)s)")
+    p_card.set_defaults(func=cmd_postcard)
 
     args = parser.parse_args()
     key = load_key(args)

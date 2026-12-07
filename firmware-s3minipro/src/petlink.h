@@ -22,12 +22,17 @@
 //        "server_time_iso":<iso>}
 //     We keep server_time as our clock (design: the board gains a
 //     clock from the relay, no NTP work).
-//   * Device -> agent allow-list is ONLY: heartbeat, event, mood.ack.
-//     In particular there is no "status" message from the device: a
-//     forwarded "status.get" is answered with a fresh heartbeat
-//     (the relay caches the latest heartbeat for offline answers).
+//   * Device -> agent allow-list is ONLY: heartbeat, event, mood.ack,
+//     image.ack (v3.3). In particular there is no "status" message
+//     from the device: a forwarded "status.get" is answered with a
+//     fresh heartbeat (the relay caches the latest heartbeat for
+//     offline answers).
 //   * Agent -> device (forwarded by the relay): mood.set, mood.clear,
-//     status.get. Mood names on the wire are lowercase:
+//     status.get, and (v3.3) image.begin / image.chunk / image.end -
+//     the postcard push: 1-2 raw RGB565 frames (32768 B each, the
+//     theme-pack frame format) arrive base64-chunked, are verified
+//     (byte count + SHA-256) and land in the pack's postcard slots.
+//     Mood names on the wire are lowercase:
 //     content happy thinking excited smug worried grumpy sleepy.
 //   * mood.set holds for hold_s seconds, then the local mood engine
 //     resumes (main.cpp's transient-mood expiry does exactly this).
@@ -78,12 +83,13 @@
 #include <Preferences.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
+#include "mbedtls/sha256.h"
 
 #include "faces.h"  // Mood enum + MOOD_COUNT
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.2.1";
+const char* const FW_VERSION = "3.3.0";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -116,15 +122,22 @@ inline bool moodFromWireName(const char* s, Mood& out) {
 typedef Mood (*MoodProvider)();  // current mood, for hello/heartbeat
 typedef Mood (*MoodSetHandler)(Mood mood, unsigned long holdMs, const char* id);
 typedef Mood (*MoodClearHandler)(const char* id);
+// A verified postcard (1-2 RGB565 frames, frames*32768 bytes) is
+// ready: main.cpp stores it in the pack slots and displays it.
+typedef bool (*ImageHandler)(const char* id, int frames,
+                             const uint8_t* data, size_t len,
+                             unsigned long holdMs);
 
 MoodProvider g_moodProvider = nullptr;
 MoodSetHandler g_moodSetHandler = nullptr;
 MoodClearHandler g_moodClearHandler = nullptr;
+ImageHandler g_imageHandler = nullptr;
 char g_packName[27] = "";
 
 inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
 inline void onMoodSet(MoodSetHandler fn) { g_moodSetHandler = fn; }
 inline void onMoodClear(MoodClearHandler fn) { g_moodClearHandler = fn; }
+inline void onImage(ImageHandler fn) { g_imageHandler = fn; }
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
   g_packName[sizeof(g_packName) - 1] = '\0';
@@ -278,6 +291,176 @@ inline void sendAck(const char* id, Mood applied, uint32_t heldUntil) {
   sendJson(doc);
 }
 
+inline void sendImageAck(const char* id, bool shown, const char* reason) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "image.ack";
+  doc["id"] = id;
+  doc["shown"] = shown;
+  if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+
+// ---- postcard receiver (v3.3) ----------------------------------------
+// image.begin announces 1-2 frames (32768 B each, RGB565 - the pack
+// frame format) and a chunk count; image.chunk messages carry
+// base64 (<= 3072 chars each) in seq order; image.end carries the
+// first 16 hex chars of the payload's SHA-256. Only a complete,
+// hash-verified image reaches the handler - anything else is a
+// silent drop plus a reject ack, never a partial draw.
+const size_t IMAGE_FRAME_BYTES = 32768;
+const size_t IMAGE_MAX_BYTES = 2 * IMAGE_FRAME_BYTES;
+const unsigned long IMAGE_RX_TIMEOUT_MS = 30000UL;
+
+bool g_imgActive = false;
+char g_imgId[48] = "";
+int g_imgFrames = 0;
+size_t g_imgExpected = 0;
+size_t g_imgReceived = 0;
+int g_imgChunks = 0;
+int g_imgNextSeq = 0;
+unsigned long g_imgHoldMs = 0;
+unsigned long g_imgLastAt = 0;
+uint8_t* g_imgBuf = nullptr;
+
+inline void imageReset() {
+  g_imgActive = false;
+  g_imgReceived = 0;
+  g_imgNextSeq = 0;
+  if (g_imgBuf) {
+    free(g_imgBuf);
+    g_imgBuf = nullptr;
+  }
+}
+
+inline int b64Value(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+// Decode one base64 chunk into buf at offset; returns bytes written,
+// or -1 on invalid input / overflow.
+inline long b64DecodeInto(const char* in, uint8_t* buf, size_t cap,
+                          size_t offset) {
+  size_t written = 0;
+  uint32_t acc = 0;
+  int nbits = 0;
+  for (const char* p = in; *p; p++) {
+    if (*p == '=') break;
+    int v = b64Value(*p);
+    if (v < 0) return -1;
+    acc = (acc << 6) | (uint32_t)v;
+    nbits += 6;
+    if (nbits >= 8) {
+      nbits -= 8;
+      if (offset + written >= cap) return -1;
+      buf[offset + written++] = (uint8_t)(acc >> nbits);
+    }
+  }
+  return (long)written;
+}
+
+inline void handleImageBegin(JsonDocument& doc) {
+  const char* id = doc["id"];
+  if (!id) id = "";
+  int frames = doc["frames"].as<int>();
+  size_t bytes = doc["bytes"].as<size_t>();
+  int chunks = doc["chunks"].as<int>();
+  unsigned long holdS = doc["hold_s"].as<unsigned long>();
+  if (doc["hold_s"].isNull()) holdS = DEFAULT_HOLD_S;
+  imageReset();
+  if ((frames != 1 && frames != 2) ||
+      bytes != (size_t)frames * IMAGE_FRAME_BYTES || chunks < 1 ||
+      chunks > 64) {
+    Serial.printf("[link] image.begin rejected (frames=%d bytes=%u chunks=%d)\n",
+                  frames, (unsigned)bytes, chunks);
+    sendImageAck(id, false, "bad begin");
+    return;
+  }
+  g_imgBuf = (uint8_t*)ps_malloc(bytes);
+  if (!g_imgBuf) g_imgBuf = (uint8_t*)malloc(bytes);
+  if (!g_imgBuf) {
+    sendImageAck(id, false, "out of memory");
+    return;
+  }
+  strncpy(g_imgId, id, sizeof(g_imgId) - 1);
+  g_imgId[sizeof(g_imgId) - 1] = '\0';
+  g_imgFrames = frames;
+  g_imgExpected = bytes;
+  g_imgChunks = chunks;
+  g_imgHoldMs = holdS * 1000UL;
+  g_imgActive = true;
+  g_imgLastAt = millis();
+  Serial.printf("[link] image.begin id=%s frames=%d bytes=%u chunks=%d hold=%lus\n",
+                g_imgId, frames, (unsigned)bytes, chunks, holdS);
+}
+
+inline void handleImageChunk(JsonDocument& doc) {
+  if (!g_imgActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_imgId) != 0) return;
+  int seq = doc["seq"].as<int>();
+  const char* data = doc["data"];
+  if (!data || seq != g_imgNextSeq) {
+    Serial.printf("[link] image.chunk dropped (seq=%d want %d)\n", seq,
+                  g_imgNextSeq);
+    imageReset();
+    sendImageAck(g_imgId, false, "chunk sequence");
+    return;
+  }
+  long n = b64DecodeInto(data, g_imgBuf, g_imgExpected, g_imgReceived);
+  if (n < 0) {
+    imageReset();
+    sendImageAck(g_imgId, false, "bad chunk data");
+    return;
+  }
+  g_imgReceived += (size_t)n;
+  g_imgNextSeq++;
+  g_imgLastAt = millis();
+}
+
+inline void handleImageEnd(JsonDocument& doc) {
+  if (!g_imgActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_imgId) != 0) return;
+  const char* sha = doc["sha256"];
+  char idCopy[48];
+  strncpy(idCopy, g_imgId, sizeof(idCopy) - 1);
+  idCopy[sizeof(idCopy) - 1] = '\0';
+  if (g_imgReceived != g_imgExpected || g_imgNextSeq != g_imgChunks ||
+      !sha) {
+    Serial.printf("[link] image.end incomplete (%u/%u bytes, %d/%d chunks)\n",
+                  (unsigned)g_imgReceived, (unsigned)g_imgExpected,
+                  g_imgNextSeq, g_imgChunks);
+    imageReset();
+    sendImageAck(idCopy, false, "incomplete");
+    return;
+  }
+  uint8_t digest[32];
+  mbedtls_sha256(g_imgBuf, g_imgExpected, digest, 0);  // one-shot
+  char hex[17];
+  for (int i = 0; i < 8; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+  if (strncasecmp(sha, hex, 16) != 0) {
+    Serial.println("[link] image.end hash mismatch - dropped");
+    imageReset();
+    sendImageAck(idCopy, false, "hash mismatch");
+    return;
+  }
+  bool shown = false;
+  if (g_imageHandler) {
+    shown = g_imageHandler(idCopy, g_imgFrames, g_imgBuf, g_imgExpected,
+                           g_imgHoldMs);
+  }
+  Serial.printf("[link] image.end id=%s verified, shown=%d\n", idCopy,
+                shown ? 1 : 0);
+  imageReset();
+  sendImageAck(idCopy, shown, shown ? nullptr : "not shown");
+}
+
 inline void sendHello() {
   JsonDocument doc;
   doc["type"] = "hello";
@@ -356,6 +539,10 @@ inline void handleText(uint8_t* payload, size_t length) {
     sendHeartbeat();
     return;
   }
+
+  if (strcmp(type, "image.begin") == 0) { handleImageBegin(doc); return; }
+  if (strcmp(type, "image.chunk") == 0) { handleImageChunk(doc); return; }
+  if (strcmp(type, "image.end") == 0) { handleImageEnd(doc); return; }
 
   Serial.printf("[link] ignoring message type '%s'\n", type);
 }
@@ -690,6 +877,12 @@ inline void loop() {
   if (g_restartPending && (long)(now - g_restartAt) >= 0) {
     g_restartPending = false;
     restartLink();
+  }
+
+  // A postcard transfer whose sender went silent is abandoned.
+  if (g_imgActive && now - g_imgLastAt > IMAGE_RX_TIMEOUT_MS) {
+    Serial.println("[link] image transfer timed out - dropped");
+    imageReset();
   }
 
   // --- Wi-Fi state machine (multi-network, round-robin on failure) ---

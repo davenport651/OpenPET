@@ -1,10 +1,27 @@
 // =====================================================================
-//  Sera-vice firmware v3.2 - LOLIN S3 Mini Pro
+//  Sera-vice firmware v3.3 - LOLIN S3 Mini Pro
 // ---------------------------------------------------------------------
 //  A tiny desk-pet Sera: a face on the 128x128 TFT, a mood-colored
 //  RGB LED, and an IMU so she reacts to being picked up, shaken and
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
+//
+//  v3.3 ties moods to real device events (Marcus's direction,
+//  2026-12-07) and retires the test-cycle button tricks:
+//   * Buttons no longer cycle moods - the moods are proven. A press
+//     just lights a small green dot at the bottom of the screen
+//     (left / centre / right, matching the button) as feedback, and
+//     is still reported to the agent as a PetLink event.
+//   * Holding OK starts a BLE battle search (battle.h): Thinking
+//     face + a pulsing Bluetooth glyph while she looks, Excited +
+//     solid green glyph while she talks to a partner, then the
+//     battle sprite sequence from the pack's extra frames.
+//   * Walking uses the pack's walk_1 / walk_2 frames when the pack
+//     carries them; the drawn step-mark overlay stays as fallback.
+//   * Postcards: the agent can push 1-2 one-off pictures over
+//     PetLink into the pack's reserved postcard slots; they display
+//     in the agent layer (single frame, or a two-frame animation)
+//     exactly where a pushed mood would sit.
 //
 //  v2 added theme packs (themepack.h): if a valid SRPK pack sits in
 //  the "themepack" flash partition, its portraits replace the drawn
@@ -34,12 +51,14 @@
 //  player, see jingles.h).
 //
 //  Controls:
-//    Left button (GPIO0)    hello! -> Happy
-//    OK button (GPIO47)     cycle: Thinking -> Smug -> Worried -> auto
-//    Right button (GPIO48)  same cycle, backwards
+//    Left / OK / Right      press: green dot at the screen's bottom
+//                           edge (left / centre / right) - feedback
+//                           only, buttons no longer change her mood
+//    OK button, HOLD ~1 s   battle search (again to cancel)
 //    Shake her              -> Excited
 //    Flip her face-down     -> Grumpy
-//    Carry her around       -> Walking (step marks under her face)
+//    Carry her around       -> Walking (pack walk frames, or step
+//                           marks under her face)
 //    Leave her alone ~10 min -> Sleepy; pick her up -> Happy
 //    Serial (115200)        c/h/t/e/s/w/g/z pick a mood, ? = help
 //                           '>' lines = PetLink provisioning (below)
@@ -50,6 +69,7 @@
 #include <TFT_eSPI.h>
 #include <FastIMU.h>
 
+#include "battle.h"
 #include "board_pins.h"
 #include "faces.h"
 #include "jingles.h"
@@ -94,6 +114,22 @@ bool agentActive = false;          // a pushed mood is on file
 bool agentSticky = false;          // pushed with hold 0 = until cleared
 unsigned long agentExpiresAt = 0;
 bool localInForce = false;         // the displayed mood is a local one
+
+// v3.3: the agent layer holds either a mood or a POSTCARD (one-off
+// pictures the agent pushed into the pack's postcard slots). A new
+// push of either kind replaces whatever the layer held.
+enum AgentKind : uint8_t { AGENT_MOOD, AGENT_POSTCARD };
+AgentKind agentKind = AGENT_MOOD;
+bool postcardActive = false;
+int postcardFrames = 0;            // 1 = still, 2 = animation
+int postcardPhase = 0;             // animation phase (0/1)
+unsigned long postcardNextFlipAt = 0;
+const unsigned long POSTCARD_FLIP_MS = 600;
+
+// Button feedback dot (v3.3): which bottom spot is lit, and until
+// when. -1 = no dot. The face redraw when it expires wipes it.
+int dotPos = -1;
+unsigned long dotUntil = 0;
 
 // Walking state (v3.2, local-only): step cadence tracking lives in
 // pollImu(); the overlay step phase is shared with drawWalkingOverlay.
@@ -159,21 +195,70 @@ void drawLinkIcon() {
   tft.fillCircle(cx, cy, 1, col);
 }
 
+// Bluetooth status glyph (v3.3) - a small badge in the top-left
+// corner, opposite the link icon. Battle::iconState() drives it:
+//   searching  blue, pulsing (badge redrawn by loop() on the beat)
+//   linked     solid green while she talks / battles
+//   idle       not drawn at all
+void drawBtIcon() {
+  int st = Battle::iconState();
+  if (st == 0) return;
+  const int bx = 2, by = 2;
+  tft.fillRoundRect(bx, by, 18, 15, 3, tft.color565(25, 25, 25));
+  bool glyphOff = (st == 1) && ((millis() / 500) % 2 == 1);
+  if (glyphOff) return;  // pulse: badge alone on the off-beat
+  uint16_t col = (st == 1) ? tft.color565(90, 160, 255)
+                           : tft.color565(60, 230, 90);
+  const int cx = bx + 8, top = by + 2, mid = by + 7, bot = by + 12;
+  tft.drawLine(cx, top, cx, bot, col);
+  tft.drawLine(cx, top, cx + 5, mid - 2, col);
+  tft.drawLine(cx + 5, mid - 2, cx, mid, col);
+  tft.drawLine(cx, mid, cx + 5, mid + 3, col);
+  tft.drawLine(cx + 5, mid + 3, cx, bot, col);
+}
+
+// The button feedback dot, if one is currently lit (v3.3).
+void drawButtonDot() {
+  if (dotPos < 0 || millis() >= dotUntil) return;
+  int x = (dotPos == 0) ? 12 : (dotPos == 1) ? 64 : 116;
+  tft.fillCircle(x, 118, 5, tft.color565(40, 230, 90));
+}
+
 // A valid theme pack wins over the drawn faces for normal display.
 // Blinks and animation ticks are fallback-face business: a portrait
 // is a finished picture, so while a pack is active we only redraw on
 // mood changes (the loop's blink/tick blocks are pack-aware too).
+// v3.3 display order: the battle script owns the screen while a
+// battle runs; a walking pet with pack walk frames shows those;
+// a postcard in the agent layer shows when no local mood is up.
 void drawCurrentFace(bool blink = false) {
+  if (Battle::displayActive()) return;  // battle draws its own frames
+  if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
+    uint8_t idx = stepPhase ? ThemePack::EXTRA_WALK_1 : ThemePack::EXTRA_WALK_0;
+    if (ThemePack::drawExtraFrame(tft, idx)) {
+      drawLinkIcon(); drawBtIcon(); drawButtonDot();
+      return;
+    }
+  }
+  if (!localInForce && agentKind == AGENT_POSTCARD && postcardActive &&
+      ThemePack::active()) {
+    int slot = (postcardFrames == 2 && postcardPhase == 1) ? 1 : 0;
+    if (ThemePack::drawExtraFrame(tft, ThemePack::postcardFrameIndex(slot))) {
+      drawLinkIcon(); drawBtIcon(); drawButtonDot();
+      return;
+    }
+    // slot unreadable: fall through to the mood portrait
+  }
   if (ThemePack::active()) {
     if (blink) return;  // portraits are finished pictures; they don't blink
     if (ThemePack::drawFrame(tft, (uint8_t)mood)) {
-      drawLinkIcon();  // the badge lives on top of the portrait too
+      drawLinkIcon(); drawBtIcon(); drawButtonDot();
       return;
     }
     // active but unreadable: fall through to the built-in face
   }
   drawFace(tft, mood, blink, animTick);
-  drawLinkIcon();
+  drawLinkIcon(); drawBtIcon(); drawButtonDot();
 }
 
 Mood restMood();  // defined just below; enterMood's auto path needs it
@@ -199,7 +284,7 @@ void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   const char* j = jingleFor(m);
   if (j) playJingle(j);  // silent stub on this hardware - see jingles.h
   drawCurrentFace();
-  if (walking) drawWalkingOverlay();
+  if (walking && !ThemePack::hasWalkFrames()) drawWalkingOverlay();
   Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
 }
 
@@ -213,6 +298,8 @@ void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
   unsigned long now = millis();
   if (src == SRC_AGENT) {
     agentMood = m;
+    agentKind = AGENT_MOOD;      // a mood push replaces any postcard
+    postcardActive = false;
     agentActive = true;
     agentSticky = (holdMs == 0);
     agentExpiresAt = now + holdMs;
@@ -266,23 +353,72 @@ Mood restMood() {
 //  interactions are also reported to the agent as events
 //  (petlink.h sendEvent).
 // ---------------------------------------------------------------------
-extern int ringIndex;  // defined with the button ring below
-
 Mood petlinkCurrentMood() { return mood; }
 
 Mood petlinkMoodSet(Mood m, unsigned long holdMs, const char* id) {
   (void)id;
-  ringIndex = -1;  // a push takes her out of the manual ring, like a greet
   enterMood(m, holdMs, SRC_AGENT);
   return mood;
 }
 
 Mood petlinkMoodClear(const char* id) {
   (void)id;
-  ringIndex = -1;
   agentActive = false;
+  agentKind = AGENT_MOOD;
+  postcardActive = false;
   if (!localInForce) showMood(restMood(), true, 0);
   return mood;
+}
+
+// A verified postcard from the agent (petlink.h did the chunking,
+// byte-count and hash checks): store its frame(s) in the pack's
+// postcard slots and file it in the agent layer, where it displays
+// exactly like a pushed mood - now if nothing local is up, or when
+// the local mood lapses - until its hold expires.
+bool petlinkImage(const char* id, int frames, const uint8_t* data,
+                  size_t len, unsigned long holdMs) {
+  (void)id;
+  (void)len;
+  if (ThemePack::receiving()) return false;  // mid pack-upload: not now
+  if (ThemePack::postcardSlots() < 2) {
+    Serial.println("[postcard] pack has no postcard slots - rejected");
+    return false;
+  }
+  if (!ThemePack::writePostcardFrame(0, data)) return false;
+  if (frames == 2 &&
+      !ThemePack::writePostcardFrame(1, data + ThemePack::FRAME_BYTES))
+    return false;
+  agentKind = AGENT_POSTCARD;
+  postcardActive = true;
+  postcardFrames = frames;
+  postcardPhase = 0;
+  postcardNextFlipAt = millis() + POSTCARD_FLIP_MS;
+  agentActive = true;
+  agentSticky = (holdMs == 0);
+  agentExpiresAt = millis() + holdMs;
+  if (!localInForce) {
+    moodSticky = true;  // the postcard has its own expiry (see loop)
+    drawCurrentFace();
+  }
+  Serial.printf("[postcard] %d frame(s) filed in the agent layer, "
+                "hold %lu ms\n", frames, holdMs);
+  return true;
+}
+
+// ---------------------------------------------------------------------
+//  Battle glue (v3.3) - battle.h runs the encounter; these hooks are
+//  its hands on the mood engine and the display.
+// ---------------------------------------------------------------------
+void battleMoodHook(Mood m) { enterMood(m, 0); }        // sticky local
+void battleRestHook() { enterMood(MOOD_CONTENT, 0); }   // back to auto
+void battleDrawHook(uint8_t frameIndex) {
+  ThemePack::drawExtraFrame(tft, frameIndex);
+  drawLinkIcon();
+  drawBtIcon();
+}
+bool battleFramesHook() { return ThemePack::hasBattleFrames(); }
+void battleEventHook(const char* event, const char* detail) {
+  PetLink::sendEvent(event, detail);
 }
 
 // ---------------------------------------------------------------------
@@ -294,49 +430,48 @@ struct Button {
   bool lastRead = HIGH;
   bool stable = HIGH;
   unsigned long changedAt = 0;
+  unsigned long pressedAt = 0;  // when the current press went stable
   bool poll() {  // returns true once per press
     bool now = digitalRead(pin);
     if (now != lastRead) { lastRead = now; changedAt = millis(); }
     if (now != stable && millis() - changedAt > 25) {
       stable = now;
+      if (stable == LOW) pressedAt = millis();
       return stable == LOW;  // buttons are active LOW
     }
     return false;
   }
+  bool heldFor(unsigned long ms) const {  // still down after ms?
+    return stable == LOW && millis() - pressedAt >= ms;
+  }
 };
 Button btnLeft{BTN_LEFT_PIN}, btnOk{BTN_OK_PIN}, btnRight{BTN_RIGHT_PIN};
 
-// Manual mood ring for the OK / Right buttons: Thinking -> Smug ->
-// Worried -> back to auto (Content). -1 = auto.
-int ringIndex = -1;
-const Mood RING[] = {MOOD_THINKING, MOOD_SMUG, MOOD_WORRIED};
-const int RING_LEN = 3;
-
-void ringStep(int dir) {
-  PetLink::sendEvent("button", dir > 0 ? "ok" : "right");
-  ringIndex += dir;
-  if (ringIndex >= RING_LEN) ringIndex = -1;
-  if (ringIndex < -1) ringIndex = RING_LEN - 1;
-  if (ringIndex < 0) enterMood(MOOD_CONTENT, 0);
-  else enterMood(RING[ringIndex], 0);
-}
-
 void noteActivity() { lastMotionAt = millis(); }
 
-// Any deliberate interaction: also her wake-up path out of Sleepy.
-void onButtonGreet() {
-  PetLink::sendEvent("button", "left");
+// v3.3: buttons are feedback + telemetry, not mood controls (the
+// mood-cycling ring and the left-button greet are retired - the
+// moods are proven, and real causes drive them now). A press lights
+// the green dot under the matching screen edge, reports the press
+// to the agent, and counts as activity. A press while she's asleep
+// still wakes her - to Content, neutrally, via the auto path.
+void onButtonPress(const char* which, int dot) {
+  PetLink::sendEvent("button", which);
   noteActivity();
-  ringIndex = -1;
-  enterMood(MOOD_HAPPY, 3500);
+  if (mood == MOOD_SLEEPY) enterMood(MOOD_CONTENT, 0);
+  dotPos = dot;
+  dotUntil = millis() + 900;
+  drawButtonDot();
 }
 
 // ---------------------------------------------------------------------
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.println("Sera-vice v3.2.1 commands: c=Content h=Happy t=Thinking "
+  Serial.println("Sera-vice v3.3.0 commands: c=Content h=Happy t=Thinking "
                  "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help");
+  Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = "
+                 "battle search (again to cancel).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
   Serial.println("PetLink provisioning (one per line, values stored in NVS, "
@@ -352,7 +487,7 @@ void printHelp() {
 void onSerialCommand(char c) {
   noteActivity();
   switch (c) {
-    case 'c': ringIndex = -1; enterMood(MOOD_CONTENT, 0); break;
+    case 'c': enterMood(MOOD_CONTENT, 0); break;
     case 'h': enterMood(MOOD_HAPPY, 3500); break;
     case 't': enterMood(MOOD_THINKING, 5000); break;
     case 'e': enterMood(MOOD_EXCITED, 3000); break;
@@ -479,10 +614,14 @@ void pollImu() {
     lastStepAt = now;
     stepPhase = !stepPhase;
     noteActivity();
-    if (walking) drawWalkingOverlay();
+    if (walking) {
+      // Pack walk art replaces the portrait per step; packs without
+      // walk frames keep the drawn step-mark overlay.
+      if (ThemePack::hasWalkFrames()) drawCurrentFace();
+      else drawWalkingOverlay();
+    }
     if (mood == MOOD_SLEEPY && stepStreak >= 2) {  // carried off mid-nap
       PetLink::sendEvent("pickup", "motion");
-      ringIndex = -1;
       enterMood(MOOD_HAPPY, 3000);
       return;
     }
@@ -490,7 +629,8 @@ void pollImu() {
   if (!walking && stepStreak >= 5) {
     walking = true;
     Serial.println("[imu] walking");
-    drawWalkingOverlay();
+    if (ThemePack::hasWalkFrames()) drawCurrentFace();
+    else drawWalkingOverlay();
   }
   if (walking && now - lastStepAt > 2500) {
     walking = false;
@@ -511,7 +651,6 @@ void pollImu() {
     if (motionSince == 0) motionSince = now;
     if (mood == MOOD_SLEEPY && now - motionSince >= 500) {
       PetLink::sendEvent("pickup", "motion");
-      ringIndex = -1;
       motionSince = 0;
       enterMood(MOOD_HAPPY, 3000);
       return;
@@ -578,7 +717,7 @@ void splash() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawString("SERA", 64, 44, 4);
   tft.setTextColor(tft.color565(140, 200, 255), TFT_BLACK);
-  tft.drawString("sera-vice v3.2", 64, 70, 2);
+  tft.drawString("sera-vice v3.3", 64, 70, 2);
 #ifdef SERA_PANEL_GC9A01
   tft.drawString("panel: GC9A01", 64, 88, 2);
 #elif defined(SERA_PANEL_ST7789)
@@ -637,10 +776,20 @@ void setup() {
   PetLink::setMoodProvider(petlinkCurrentMood);
   PetLink::onMoodSet(petlinkMoodSet);
   PetLink::onMoodClear(petlinkMoodClear);
+  PetLink::onImage(petlinkImage);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
   PetLink::init();
 
-  Serial.println("Sera-vice v3.2.1 booted.");
+  // Battle (v3.3): hooks only - the radio stays off until a search
+  // starts. Her battle identity is her PetLink device id when she
+  // has one, else a plain "openpet".
+  Battle::init(PetLink::g_cfg.deviceId.length()
+                   ? PetLink::g_cfg.deviceId.c_str()
+                   : "openpet",
+               battleMoodHook, battleRestHook, battleDrawHook,
+               battleFramesHook, battleEventHook);
+
+  Serial.println("Sera-vice v3.3.0 booted.");
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)
@@ -654,10 +803,37 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // --- inputs ---
-  if (btnLeft.poll()) onButtonGreet();
-  if (btnOk.poll()) { noteActivity(); ringStep(+1); }
-  if (btnRight.poll()) { noteActivity(); ringStep(-1); }
+  // --- inputs (v3.3: presses are feedback + events; OK hold is
+  // the battle search - see onButtonPress / Battle::toggleSearch) ---
+  if (btnLeft.poll()) onButtonPress("left", 0);
+  if (btnOk.poll()) onButtonPress("ok", 1);
+  if (btnRight.poll()) onButtonPress("right", 2);
+  static bool okLongFired = false;
+  if (btnOk.stable == HIGH) okLongFired = false;
+  if (!okLongFired && btnOk.heldFor(1000)) {
+    okLongFired = true;
+    noteActivity();
+    Battle::toggleSearch();
+  }
+  Battle::loop();
+
+  // Button dot expiry: the face redraw wipes it.
+  if (dotPos >= 0 && now >= dotUntil) {
+    dotPos = -1;
+    drawCurrentFace();
+  }
+
+  // Bluetooth glyph: repaint on its pulse beat while searching, and
+  // whenever the battle state changes (face draws repaint it too).
+  static int lastBtIcon = 0;
+  static unsigned long lastBtBeat = 0;
+  int btIcon = Battle::iconState();
+  if (btIcon != lastBtIcon || (btIcon == 1 && now - lastBtBeat >= 250)) {
+    lastBtIcon = btIcon;
+    lastBtBeat = now;
+    if (btIcon == 0) drawCurrentFace();  // badge gone: wipe it
+    else drawBtIcon();
+  }
   // Serial: '>' provisioning lines, SRPK pack uploads and single-
   // letter commands share the port - see pollSerial() for the rules.
   pollSerial();
@@ -686,11 +862,28 @@ void loop() {
   static unsigned long lastImuAt = 0;
   if (now - lastImuAt > 60 && !ThemePack::receiving()) { lastImuAt = now; pollImu(); }
 
+  // --- postcard display (v3.3): two-frame postcards animate while
+  // they hold the display, and the postcard's own expiry settles
+  // her at rest (the mood-expiry block below is stood down while a
+  // postcard is up - petlinkImage() pinned moodSticky for this). ---
+  bool postcardShowing = agentKind == AGENT_POSTCARD && postcardActive &&
+                         agentActive && !localInForce;
+  if (postcardShowing && postcardFrames == 2 && now >= postcardNextFlipAt) {
+    postcardPhase ^= 1;
+    postcardNextFlipAt = now + POSTCARD_FLIP_MS;
+    drawCurrentFace();
+  }
+  if (postcardShowing && !agentSticky && now >= agentExpiresAt) {
+    agentActive = false;
+    postcardActive = false;
+    showMood(restMood(), true, 0);
+  }
+
   // --- mood expiry, layered (v3.2): a lapsed local mood hands the
   // display back to a still-held push; a lapsed push on the display
   // settles at rest; a push expiring UNDER a local mood just drops
   // off the file. ---
-  if (!moodSticky && now >= moodExpiresAt) {
+  if (!postcardShowing && !moodSticky && now >= moodExpiresAt) {
     if (mood == MOOD_THINKING) playJingle(Jingles::DONE);  // chart: Done chirp on completion
     if (localInForce) {
       releaseLocal();
@@ -701,6 +894,7 @@ void loop() {
   }
   if (agentActive && !agentSticky && localInForce && now >= agentExpiresAt) {
     agentActive = false;
+    postcardActive = false;
     Serial.println("[mood] push lapsed under local mood");
   }
 

@@ -1,0 +1,423 @@
+// =====================================================================
+//  battle.h - OpenPET encounters: BLE battle search (v3.3)
+// ---------------------------------------------------------------------
+//  Marcus's design (2026-12-07): moods should be tied to something
+//  real. Holding the OK button starts a BATTLE SEARCH:
+//
+//    * her mood becomes Thinking and a Bluetooth glyph pulses in
+//      the top-left corner while she looks;
+//    * when a partner is found the glyph goes solid green and her
+//      mood becomes Excited while the two devices talk;
+//    * the devices exchange their info blocks (id + battle stats)
+//      and run the battle sprite sequence - ready, attack, damage,
+//      win/lose - from the theme pack's extra frames;
+//    * the result is reported to the agent as a PetLink event.
+//
+//  Encounters are PHYSICAL (Marcus's 2026-12-05 ruling): devices
+//  find each other over BLE in the room, never through the relay.
+//  The relay only hears the outcome, like any other event.
+//
+//  Transport shape: a searching device advertises the OpenPET
+//  battle service, runs a GATT server holding its info block, AND
+//  scans for the same service on other devices. When two searchers
+//  meet, the one with the lower BLE MAC initiates the connection
+//  (both sides can compute that rule, so they never both dial or
+//  both wait). The initiator reads the responder's info, writes its
+//  own, and disconnects; the responder learns the initiator's info
+//  from that write. Both then run the same sprite script locally.
+//
+//  The battle RESOLUTION is deliberately a stub - see
+//  resolveBattle() below.
+// =====================================================================
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <BLEAdvertisedDevice.h>
+#include <BLEClient.h>
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <Preferences.h>
+
+#include "faces.h"  // Mood enum
+#include "themepack.h"  // EXTRA_BATTLE_* frame indices
+
+namespace Battle {
+
+// OpenPET battle service v1 (the "openpet" hex pun is intentional).
+const char* const SERVICE_UUID = "6f70656e-7065-4000-8000-000000000001";
+const char* const INFO_UUID = "6f70656e-7065-4000-8000-000000000002";
+
+const unsigned long SEARCH_TIMEOUT_MS = 45000UL;
+const unsigned long RESPOND_WAIT_MS = 10000UL;
+
+enum State : uint8_t { IDLE, SEARCHING, LINKED, BATTLING };
+State g_state = IDLE;
+
+// ---- hooks into main.cpp (the mood engine + display live there) ----
+typedef void (*MoodHook)(Mood m);        // enter a sticky local mood
+typedef void (*RestHook)();              // release the local layer
+typedef void (*DrawHook)(uint8_t frameIndex);  // draw a pack frame
+typedef bool (*FramesHook)();            // battle frames available?
+typedef void (*EventHook)(const char* event, const char* detail);
+
+MoodHook g_moodHook = nullptr;
+RestHook g_restHook = nullptr;
+DrawHook g_drawHook = nullptr;
+FramesHook g_framesHook = nullptr;
+EventHook g_eventHook = nullptr;
+
+char g_ourId[32] = "openpet";
+bool g_bleReady = false;
+
+// Battle stats. PLACEHOLDER VALUES from the stat draft (HP/ATK/SPD/
+// DEF/Level) - stored in NVS so they can be tuned without a rebuild
+// once the real stat model is ruled on. Nothing reads them yet
+// except the info exchange: resolveBattle() is a stub.
+struct Stats { int hp, atk, spd, def, lvl; };
+Stats g_us = {20, 7, 5, 3, 1};
+Stats g_them = {0, 0, 0, 0, 0};
+char g_peerId[32] = "";
+
+inline void loadStats() {
+  Preferences prefs;
+  if (!prefs.begin("battle", true)) return;
+  g_us.hp = prefs.getInt("hp", g_us.hp);
+  g_us.atk = prefs.getInt("atk", g_us.atk);
+  g_us.spd = prefs.getInt("spd", g_us.spd);
+  g_us.def = prefs.getInt("def", g_us.def);
+  g_us.lvl = prefs.getInt("lvl", g_us.lvl);
+  prefs.end();
+}
+
+inline String infoJson() {
+  JsonDocument doc;
+  doc["id"] = g_ourId;
+  doc["hp"] = g_us.hp;
+  doc["atk"] = g_us.atk;
+  doc["spd"] = g_us.spd;
+  doc["def"] = g_us.def;
+  doc["lvl"] = g_us.lvl;
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+inline bool parseInfo(const String& s) {
+  JsonDocument doc;
+  if (deserializeJson(doc, s)) return false;
+  const char* id = doc["id"];
+  strncpy(g_peerId, id ? id : "?", sizeof(g_peerId) - 1);
+  g_peerId[sizeof(g_peerId) - 1] = '\0';
+  g_them.hp = doc["hp"].as<int>();
+  g_them.atk = doc["atk"].as<int>();
+  g_them.spd = doc["spd"].as<int>();
+  g_them.def = doc["def"].as<int>();
+  g_them.lvl = doc["lvl"].as<int>();
+  return true;
+}
+
+// =====================================================================
+//  resolveBattle() - TO BE IMPLEMENTED.
+//
+//  The real resolution is a design decision that has NOT been made
+//  yet: the stat model (how HP/ATK/SPD/DEF/Level interact), how both
+//  devices agree on the outcome without a referee (deterministic
+//  from the two info blocks is the leading shape), and whether mood
+//  modifies stats. The stat draft lives in the project notes; the
+//  ruling is Marcus's to make.
+//
+//  Placeholder behaviour so an encounter can be walked end-to-end
+//  today: the INITIATING device wins. Both sides know the role bit,
+//  so the pair always agrees on the outcome, and the sprite script
+//  below stays honest when the real rules land - only this function
+//  changes.
+// =====================================================================
+inline bool resolveBattle(bool weInitiated, const Stats& us,
+                          const Stats& them) {
+  (void)us;
+  (void)them;
+  return weInitiated;  // placeholder - see the note above
+}
+
+// ---- BLE plumbing -----------------------------------------------------
+BLEServer* g_server = nullptr;
+BLECharacteristic* g_infoChar = nullptr;
+BLEScan* g_scan = nullptr;
+BLEAdvertisedDevice* g_found = nullptr;  // heap copy from the scan callback
+bool g_connectPending = false;
+bool g_peerConnected = false;   // a client is on our server right now
+bool g_peerInfoIn = false;      // ...and it wrote its info block
+unsigned long g_searchStartedAt = 0;
+unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
+
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override { g_peerConnected = true; }
+  void onDisconnect(BLEServer*) override { g_peerConnected = false; }
+};
+
+class InfoCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    String v = c->getValue();
+    if (v.length() && parseInfo(v)) {
+      g_peerInfoIn = true;
+      Serial.printf("[battle] peer info in: %s\n", v.c_str());
+    }
+  }
+};
+
+class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice dev) override {
+    if (g_state != SEARCHING || g_found) return;
+    if (!dev.haveServiceUUID() ||
+        !dev.isAdvertisingService(BLEUUID(SERVICE_UUID)))
+      return;
+    g_found = new BLEAdvertisedDevice(dev);
+    Serial.printf("[battle] found a partner: %s\n",
+                  dev.getAddress().toString().c_str());
+  }
+};
+
+inline void bleSetup() {
+  if (g_bleReady) return;
+  char name[40];
+  snprintf(name, sizeof(name), "OpenPET-%s", g_ourId);
+  BLEDevice::init(name);
+  g_server = BLEDevice::createServer();
+  g_server->setCallbacks(new ServerCallbacks());
+  BLEService* svc = g_server->createService(SERVICE_UUID);
+  g_infoChar = svc->createCharacteristic(
+      INFO_UUID, BLECharacteristic::PROPERTY_READ |
+                     BLECharacteristic::PROPERTY_WRITE);
+  g_infoChar->setCallbacks(new InfoCallbacks());
+  g_infoChar->setValue(infoJson().c_str());
+  svc->start();
+  g_scan = BLEDevice::getScan();
+  g_scan->setAdvertisedDeviceCallbacks(new ScanCallbacks());
+  g_scan->setActiveScan(true);
+  g_scan->setInterval(120);
+  g_scan->setWindow(60);  // 50% duty: leaves airtime for advertising
+  g_bleReady = true;
+}
+
+inline void advertisingStart() {
+  BLEAdvertising* adv = g_server->getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(true);
+  adv->start();
+}
+
+inline void allStop() {
+  if (!g_bleReady) return;
+  g_scan->stop();
+  g_server->getAdvertising()->stop();
+}
+
+// ---- the battle sprite script -----------------------------------------
+// Both devices run this locally from the role bit + outcome, so the
+// pair stays in sync without further messages. Phases (ms from the
+// start of the battle): READY 0-1200, EXCHANGE1 1200-2000 (winner
+// attacks, loser takes it), EXCHANGE2 2000-2800 (the other way),
+// RESULT 2800-6400 (win / lose faces), then it ends.
+bool g_weInitiated = false;
+bool g_weWon = false;
+unsigned long g_battleStartedAt = 0;
+int g_phase = -1;
+
+inline void drawPhase(int phase) {
+  if (g_framesHook && g_framesHook() && g_drawHook) {
+    uint8_t frame;
+    switch (phase) {
+      case 0: frame = ThemePack::EXTRA_BATTLE_READY; break;
+      case 1: frame = g_weWon ? ThemePack::EXTRA_BATTLE_ATTACK
+                              : ThemePack::EXTRA_BATTLE_DAMAGE; break;
+      case 2: frame = g_weWon ? ThemePack::EXTRA_BATTLE_DAMAGE
+                              : ThemePack::EXTRA_BATTLE_ATTACK; break;
+      default: frame = g_weWon ? ThemePack::EXTRA_BATTLE_WIN
+                               : ThemePack::EXTRA_BATTLE_LOSE; break;
+    }
+    g_drawHook(frame);
+  } else if (phase == 3 && g_moodHook) {
+    // No battle art in the pack: the result still lands as a mood.
+    g_moodHook(g_weWon ? MOOD_HAPPY : MOOD_GRUMPY);
+  }
+}
+
+inline void beginBattle(bool weInitiated) {
+  g_weInitiated = weInitiated;
+  g_weWon = resolveBattle(weInitiated, g_us, g_them);
+  g_state = BATTLING;
+  g_battleStartedAt = millis();
+  g_phase = -1;
+  Serial.printf("[battle] battle vs %s - we %s\n", g_peerId,
+                g_weWon ? "win (placeholder rule)" : "lose (placeholder rule)");
+}
+
+inline void endBattle() {
+  g_state = IDLE;
+  if (g_eventHook) {
+    char detail[48];
+    snprintf(detail, sizeof(detail), "vs %s: %s", g_peerId,
+             g_weWon ? "win" : "lose");
+    g_eventHook("battle", detail);
+  }
+  if (g_restHook) g_restHook();
+}
+
+// ---- public surface -----------------------------------------------------
+inline void init(const char* ourId, MoodHook moodHook, RestHook restHook,
+                 DrawHook drawHook, FramesHook framesHook,
+                 EventHook eventHook) {
+  if (ourId && ourId[0]) {
+    strncpy(g_ourId, ourId, sizeof(g_ourId) - 1);
+    g_ourId[sizeof(g_ourId) - 1] = '\0';
+  }
+  g_moodHook = moodHook;
+  g_restHook = restHook;
+  g_drawHook = drawHook;
+  g_framesHook = framesHook;
+  g_eventHook = eventHook;
+  loadStats();
+}
+
+inline State state() { return g_state; }
+
+// For the top-left status glyph: 0 = hidden, 1 = searching (pulse
+// me), 2 = linked (solid green).
+inline int iconState() {
+  if (g_state == SEARCHING) return 1;
+  if (g_state == LINKED || g_state == BATTLING) return 2;
+  return 0;
+}
+
+// While BATTLING the sprite script owns the screen; main.cpp's own
+// face draws stand down (overlays still repaint).
+inline bool displayActive() { return g_state == BATTLING; }
+
+inline void cancelSearch() {
+  if (g_state != SEARCHING && g_state != LINKED) return;
+  allStop();
+  if (g_found) { delete g_found; g_found = nullptr; }
+  g_connectPending = false;
+  g_state = IDLE;
+  Serial.println("[battle] search cancelled");
+  if (g_restHook) g_restHook();
+}
+
+// The OK long-press: start a search, or cancel the running one.
+inline void toggleSearch() {
+  if (g_state == SEARCHING || g_state == LINKED) {
+    cancelSearch();
+    return;
+  }
+  if (g_state != IDLE) return;
+  bleSetup();
+  g_peerInfoIn = false;
+  g_peerId[0] = '\0';
+  g_infoChar->setValue(infoJson().c_str());
+  advertisingStart();
+  g_scan->start(0, nullptr, true);  // continuous, callback-driven
+  g_searchStartedAt = millis();
+  g_respondWaitAt = 0;
+  g_state = SEARCHING;
+  Serial.println("[battle] searching for a partner...");
+  if (g_moodHook) g_moodHook(MOOD_THINKING);
+}
+
+// The initiator's half of the exchange, run from loop() (never from
+// the scan callback's task).
+inline void runConnect() {
+  g_connectPending = false;
+  static BLEClient* client = nullptr;  // one client, reused per encounter
+  if (!client) client = BLEDevice::createClient();
+  bool ok = false;
+  if (client->connect(g_found)) {
+    BLERemoteService* svc = client->getService(SERVICE_UUID);
+    BLERemoteCharacteristic* ch =
+        svc ? svc->getCharacteristic(INFO_UUID) : nullptr;
+    if (ch) {
+      String theirs = ch->readValue();
+      if (parseInfo(theirs)) {
+        ch->writeValue(infoJson().c_str(), false);
+        ok = true;
+        Serial.printf("[battle] exchanged info with %s\n", g_peerId);
+      }
+    }
+  }
+  client->disconnect();
+  delete g_found;
+  g_found = nullptr;
+  if (ok) {
+    allStop();
+    g_state = LINKED;
+    if (g_moodHook) g_moodHook(MOOD_EXCITED);
+    beginBattle(true);
+  } else {
+    Serial.println("[battle] exchange failed - back to searching");
+    g_scan->start(0, nullptr, true);
+  }
+}
+
+inline void loop() {
+  unsigned long now = millis();
+
+  if (g_state == SEARCHING) {
+    if (now - g_searchStartedAt > SEARCH_TIMEOUT_MS) {
+      Serial.println("[battle] nobody found - search over");
+      cancelSearch();
+      return;
+    }
+    // Responder path: a partner dialled us and left its info.
+    if (g_peerInfoIn && !g_peerConnected) {
+      allStop();
+      g_state = LINKED;
+      if (g_moodHook) g_moodHook(MOOD_EXCITED);
+      beginBattle(false);
+      return;
+    }
+    if (g_peerConnected) {
+      // Someone is mid-exchange with us; pause scanning meanwhile.
+      g_scan->stop();
+      return;
+    }
+    if (g_found && !g_connectPending) {
+      // The lower MAC initiates. Both sides see both addresses, so
+      // both compute the same roles.
+      String ours = BLEDevice::getAddress().toString();
+      String theirs = g_found->getAddress().toString();
+      if (ours < theirs) {
+        g_scan->stop();
+        g_connectPending = true;  // runConnect() in a moment
+      } else {
+        // We are the responder: stop scanning and wait to be
+        // dialled, but not forever - the partner may have missed us.
+        g_scan->stop();
+        delete g_found;
+        g_found = nullptr;
+        g_respondWaitAt = now;
+      }
+    }
+    if (g_respondWaitAt && now - g_respondWaitAt > RESPOND_WAIT_MS &&
+        !g_peerConnected) {
+      g_respondWaitAt = 0;
+      g_scan->start(0, nullptr, true);
+    }
+    if (g_connectPending) runConnect();
+    return;
+  }
+
+  if (g_state == BATTLING) {
+    unsigned long t = now - g_battleStartedAt;
+    int phase = (t < 1200) ? 0 : (t < 2000) ? 1 : (t < 2800) ? 2 : 3;
+    if (phase != g_phase) {
+      g_phase = phase;
+      drawPhase(phase);
+    }
+    if (t >= 6400) endBattle();
+    return;
+  }
+}
+
+}  // namespace Battle

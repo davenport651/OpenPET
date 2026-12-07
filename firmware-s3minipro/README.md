@@ -192,6 +192,47 @@ and the installed pack survive.
 - If the IMU doesn't answer at boot, she still runs — buttons and
   serial keep working, motion triggers switch off, splash says so.
 
+## What's new in v3.3 — encounters, postcards, honest buttons
+
+Built Dec 7, 2026. Everything from v3.2.1 carries over; the theme of
+the release is Marcus's "moods tied to something real":
+
+- **Battle search** (`src/battle.h`): HOLD OK ~1 s and she searches
+  for another OpenPET over BLE — Thinking face, Bluetooth glyph
+  pulsing top-left. A partner found turns the glyph solid green and
+  her mood Excited while the devices exchange info blocks (id +
+  HP/ATK/SPD/DEF/Level, NVS-stored placeholder stats), then run the
+  battle sprite sequence (ready / attack / damage / win / lose) from
+  the pack's extra frames, and report the result as a PetLink
+  `battle` event. Both sides advertise + scan; the lower BLE MAC
+  initiates, so a pair never deadlocks. **The resolution itself is a
+  stub** (`resolveBattle()` — the initiator wins) until the stat
+  model is ruled on; only that function changes when it lands.
+  Holding OK again cancels a search; a search times out at 45 s.
+- **Postcards**: packs may reserve their last 2 frames as writable
+  postcard slots (SRPK header bytes 48/49; the payload CRC sums the
+  slots as zeros, so a pushed picture never invalidates the pack).
+  The agent pushes 1–2 frames over PetLink (`image.begin/chunk/end`,
+  base64, SHA-256 verified before anything is stored or drawn) via
+  `petlink_agent.py postcard` — one frame displays as a still, two
+  as a 600 ms two-frame animation, sitting in the agent layer
+  exactly like a pushed mood. Relay allow-list + caps updated to
+  match; postcards are live-only (never queued for an offline pet).
+- **Walking, with art**: when the pack carries the standard extras
+  layout (frames 13/14 = walk_1/walk_2), walking shows the walk
+  cycle instead of the drawn footprint overlay. Packs without walk
+  frames keep the overlay.
+- **Buttons are feedback now**: the mood-cycling ring and the
+  left-button greet are retired — the moods are proven and real
+  causes drive them. A press lights a small green dot at the bottom
+  of the screen (left / centre / right, matching the button) for
+  ~0.9 s, still reports a PetLink `button` event, and still wakes
+  her from Sleepy (to Content, neutrally).
+- **Pack format**: frame cap raised 16 → 32 in the firmware,
+  `build_pack.py` (`--postcard-slots 2`), and the configurator's
+  validator. The winter pack is now 17 frames (8 moods, 5 battle,
+  2 walk, 2 postcard slots).
+
 ## What's stubbed, and why
 
 - **Sound**: the board has *no buzzer*. The chart's RTTTL jingles are
@@ -241,11 +282,17 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   mood (footprint marks under the face, cadence-gated steps).
 - `sera-vice-v3.2.1-st7789-dio40-full.bin` — **v3.2.1** (1,436,272
   bytes). Built Dec 4, 2026: calmer still — waking from sleep needs
-  ~500 ms of sustained motion, shake needs a 1.0 g jerk. **This is
-  the current build**, running on the reference unit.
+  ~500 ms of sustained motion, shake needs a 1.0 g jerk. Was the
+  running build until v3.3.
+- `sera-vice-v3.3-st7789-dio40-full.bin` — **v3.3** (1,844,544
+  bytes). Built Dec 7, 2026: battle search, postcards, pack walk
+  frames, button feedback dots — see "What's new in v3.3" below.
+  **This is the current build** (host-verified; first flash is
+  Marcus's bench session). App-only twin:
+  `sera-vice-v3.3-st7789-app.bin` at 0x10000.
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.2.1-st7789-dio40-full.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.3-st7789-dio40-full.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

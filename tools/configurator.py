@@ -266,7 +266,7 @@ def validate_pack(data):
     width, height = struct.unpack_from("<HH", data, 18)
     if version != 1:
         raise ValueError("unsupported SRPK version %d" % version)
-    if frames < 8 or frames > 16:
+    if frames < 8 or frames > 32:
         raise ValueError("bad frame count %d" % frames)
     if pixel_format != 1:
         raise ValueError("bad pixel format %d" % pixel_format)
@@ -279,7 +279,20 @@ def validate_pack(data):
     if len(data) != total:
         raise ValueError("file is %d bytes, header says %d"
                          % (len(data), total))
+    pc_count = data[48]
+    pc_first = data[49]
+    if pc_count not in (0, 2):
+        raise ValueError("bad postcard slot count %d" % pc_count)
+    if pc_count and pc_first + pc_count != frames:
+        raise ValueError("postcard slots are not the last frames")
     payload = data[header_size:total]
+    if pc_count:
+        # Firmware CRCs the postcard slot regions as zeros: their
+        # contents are runtime data (agent-pushed pictures), not pack
+        # data. A freshly built pack has zeros there anyway.
+        start = pc_first * SRPK_FRAME_BYTES
+        end = start + pc_count * SRPK_FRAME_BYTES
+        payload = payload[:start] + bytes(end - start) + payload[end:]
     if (zlib.crc32(payload) & 0xFFFFFFFF) != crc_stored:
         raise ValueError("bad crc")
     name = data[22:48].split(b"\x00")[0].decode("ascii", "replace")

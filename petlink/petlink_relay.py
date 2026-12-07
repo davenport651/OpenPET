@@ -35,8 +35,18 @@ HELLO_TIMEOUT = float(os.environ.get("PETLINK_HELLO_TIMEOUT", "10"))
 MAX_MSG_BYTES = 4096
 
 # Directional allow-lists. "hello" is handled during the handshake.
-DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack"}
-AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get"}
+DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack", "image.ack"}
+AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get",
+                   "image.begin", "image.chunk", "image.end"}
+
+# Postcard discipline (v3.3): a postcard is 1-2 raw RGB565 frames of
+# 32768 B, base64-chunked at <= 3072 chars per chunk (which keeps
+# every message under MAX_MSG_BYTES). Anything outside these bounds
+# is dropped, never forwarded - the relay stays a rendezvous, not a
+# file channel.
+IMAGE_FRAME_BYTES = 32768
+IMAGE_MAX_CHUNKS = 64
+IMAGE_MAX_CHUNK_CHARS = 3072
 
 
 def sha256(value: str) -> str:
@@ -111,7 +121,7 @@ class Relay:
         if mtype == "heartbeat":
             self.heartbeats[device_id] = {"ts": now_ts(), "msg": obj}
             await self.forward_to_agent(device_id, obj)
-        elif mtype in ("event", "mood.ack"):
+        elif mtype in ("event", "mood.ack", "image.ack"):
             await self.forward_to_agent(device_id, obj)
         # anything else: dropped
 
@@ -139,6 +149,34 @@ class Relay:
                     "online": False,
                     "last": hb["msg"] if hb else None,
                 })
+        elif mtype in ("image.begin", "image.chunk", "image.end"):
+            # Postcards are live-only: a multi-message transfer can't
+            # ride the single pending-command slot, and a stale
+            # postcard must never pop up hours later (the mood TTL
+            # rule, applied to pictures). Bounds are enforced here so
+            # a bad agent can't stream junk through the relay.
+            if mtype == "image.begin":
+                frames = obj.get("frames")
+                if (frames not in (1, 2)
+                        or obj.get("bytes") != frames * IMAGE_FRAME_BYTES
+                        or not isinstance(obj.get("chunks"), int)
+                        or not 1 <= obj["chunks"] <= IMAGE_MAX_CHUNKS):
+                    return  # malformed begin: dropped
+            elif mtype == "image.chunk":
+                data = obj.get("data")
+                if (not isinstance(data, str)
+                        or len(data) > IMAGE_MAX_CHUNK_CHARS):
+                    return  # oversized chunk: dropped
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            elif mtype == "image.begin":
+                await self.send(self.agents[device_id], {
+                    "type": "image.ack",
+                    "id": obj.get("id"),
+                    "shown": False,
+                    "reason": "device offline",
+                })
+            # chunks/end for an offline device: dropped
         # anything else: dropped
 
     async def flush_pending(self, device_id):
