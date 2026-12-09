@@ -179,8 +179,9 @@ class Emu:
             from bleak import BleakScanner
             from bless import (BlessServer, GATTAttributePermissions,
                                GATTCharacteristicProperties)
-        except ImportError:
-            sys.exit("Missing dependency: pip install bleak bless")
+        except ImportError as exc:
+            sys.exit(f"Import failed ({exc}); if bleak/bless are installed, "
+                     "this is a version clash, not a missing package")
 
         self.own_address = (self.address_override or
                             local_adapter_address())
