@@ -8,6 +8,9 @@
 //      the top-left corner while she looks;
 //    * when a partner is found the glyph goes solid green and her
 //      mood becomes Excited while the two devices talk;
+//    * if the search times out with nobody found, she goes Grumpy
+//      for a few seconds before settling back (Marcus, 2026-12-09:
+//      "she tried and nobody came" should read on her face);
 //    * the devices exchange their info blocks (id + battle stats)
 //      and run the battle sprite sequence - ready, attack, damage,
 //      win/lose - from the theme pack's extra frames;
@@ -52,6 +55,7 @@ const char* const INFO_UUID = "6f70656e-7065-4000-8000-000000000002";
 
 const unsigned long SEARCH_TIMEOUT_MS = 45000UL;
 const unsigned long RESPOND_WAIT_MS = 10000UL;
+const unsigned long FAIL_GRUMPY_MS = 3500UL;  // failed search: grumpy beat
 
 enum State : uint8_t { IDLE, SEARCHING, LINKED, BATTLING };
 State g_state = IDLE;
@@ -152,6 +156,7 @@ bool g_peerConnected = false;   // a client is on our server right now
 bool g_peerInfoIn = false;      // ...and it wrote its info block
 unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
+unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override { g_peerConnected = true; }
@@ -298,6 +303,7 @@ inline bool displayActive() { return g_state == BATTLING; }
 
 inline void cancelSearch() {
   if (g_state != SEARCHING && g_state != LINKED) return;
+  g_failGrumpyUntil = 0;
   allStop();
   if (g_found) { delete g_found; g_found = nullptr; }
   g_connectPending = false;
@@ -314,6 +320,7 @@ inline void toggleSearch() {
   }
   if (g_state != IDLE) return;
   bleSetup();
+  g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
   g_peerId[0] = '\0';
   g_infoChar->setValue(infoJson().c_str());
@@ -363,10 +370,22 @@ inline void runConnect() {
 inline void loop() {
   unsigned long now = millis();
 
+  // Failed-search grumpy beat: once it lapses, release the local
+  // layer so she settles back to whatever she was doing before.
+  if (g_failGrumpyUntil && (long)(now - g_failGrumpyUntil) >= 0) {
+    g_failGrumpyUntil = 0;
+    if (g_state == IDLE && g_restHook) g_restHook();
+  }
+
   if (g_state == SEARCHING) {
     if (now - g_searchStartedAt > SEARCH_TIMEOUT_MS) {
-      Serial.println("[battle] nobody found - search over");
-      cancelSearch();
+      Serial.println("[battle] nobody found - grumpy, then rest");
+      allStop();
+      if (g_found) { delete g_found; g_found = nullptr; }
+      g_connectPending = false;
+      g_state = IDLE;
+      g_failGrumpyUntil = now + FAIL_GRUMPY_MS;
+      if (g_moodHook) g_moodHook(MOOD_GRUMPY);
       return;
     }
     // Responder path: a partner dialled us and left its info.

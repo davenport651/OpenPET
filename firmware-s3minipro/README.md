@@ -287,9 +287,13 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 - `sera-vice-v3.3-st7789-dio40-full.bin` — **v3.3** (1,844,544
   bytes). Built Dec 7, 2026: battle search, postcards, pack walk
   frames, button feedback dots — see "What's new in v3.3" below.
-  **This is the current build** (host-verified; first flash is
-  Marcus's bench session). App-only twin:
-  `sera-vice-v3.3-st7789-app.bin` at 0x10000.
+  App-only twin: `sera-vice-v3.3-st7789-app.bin` at 0x10000.
+- `sera-vice-v3.3.1-st7789-dio40-full.bin` — **v3.3.1** (1,844,752
+  bytes). Built Dec 9, 2026: a failed battle search (45 s, nobody
+  found) now lands as Grumpy for ~3.5 s before she settles back,
+  instead of dropping straight back to rest (Marcus's desk-side
+  call). **This is the current build.** App-only twin:
+  `sera-vice-v3.3.1-st7789-app.bin` at 0x10000.
 
 ```bash
 esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.3-st7789-dio40-full.bin
