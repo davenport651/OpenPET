@@ -46,8 +46,13 @@ agent), then replies `{"type":"hello","server_time":…,"server_time_iso":…}`.
 Unauthenticated sockets are closed quickly.
 
 - Device → Agent: `heartbeat` (relay also caches the latest for `status.get`),
-  `event`, `mood.ack`.
-- Agent → Device: `mood.set`, `mood.clear`, `status.get`.
+  `event`, `mood.ack`, `image.ack`.
+- Agent → Device: `mood.set`, `mood.clear`, `status.get`,
+  `image.begin`, `image.chunk`, `image.end` (postcards).
+- Postcards are live-only and strictly bounded: 1–2 frames of 32,768 B,
+  base64 chunks of at most 3,072 chars, at most 64 chunks; anything outside
+  those bounds is dropped, never forwarded. An `image.begin` for an offline
+  device gets a synthetic `image.ack` (`shown:false`, "device offline").
 - `mood.set`/`mood.clear` while the device is offline: relay keeps the newest
   command only, drops after `PETLINK_CMD_TTL` (120 s).
 - `status.get` while the device is offline: relay answers
