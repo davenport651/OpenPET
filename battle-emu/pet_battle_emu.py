@@ -20,7 +20,10 @@ The battle resolution is the firmware's documented stub: the
 INITIATOR wins. Only the exchange and the sequence are real.
 
 Linux/BlueZ is the tested target (the bench PC). Needs:
-    pip install bleak bless
+    pip install bleak bless     (Linux/macOS)
+    pip install bleak           (Windows - the GATT server there is
+                                 native WinRT, no bless; see
+                                 WinRTInfoServer below)
 and a powered BLE adapter; advertising may need root or bluetooth
 group rights - if start() fails with a D-Bus permission error, run
 with sudo.
@@ -35,6 +38,8 @@ import asyncio
 import json
 import sys
 import time
+
+from uuid import UUID
 
 # Mirrors firmware-s3minipro/src/battle.h - keep these in sync.
 SERVICE_UUID = "6f70656e-7065-4000-8000-000000000001"
@@ -90,6 +95,223 @@ def local_adapter_address():
     return None
 
 
+async def local_adapter_address_winrt():
+    """This machine's Bluetooth adapter address via WinRT (Windows).
+
+    Returns the same lowercase colon-separated form the firmware
+    compares against, or None when there is no default adapter."""
+    from winrt.windows.devices.bluetooth import BluetoothAdapter
+
+    adapter = await BluetoothAdapter.get_default_async()
+    if adapter is None:
+        return None
+    raw = "%012x" % adapter.bluetooth_address
+    return ":".join(raw[i:i + 2] for i in range(0, 12, 2))
+
+
+# -- peripheral (GATT server) backends -----------------------------------
+# Emu.watch_for_writes() needs only one thing from the server: a
+# `.value` holding the info characteristic's current bytes, plus
+# async start()/stop(). Two backends provide that - bless everywhere
+# except Windows, native WinRT on Windows.
+
+class BlessInfoServer:
+    """Peripheral half on bless (Linux/BlueZ, macOS/CoreBluetooth)."""
+
+    def __init__(self, name, info_bytes):
+        self._name = name
+        self._info = bytes(info_bytes)
+        self._server = None
+        self._char = None
+
+    @property
+    def value(self):
+        if self._char is None:
+            return self._info
+        return bytes(self._char.value or b"")
+
+    async def start(self):
+        try:
+            from bless import (BlessServer, GATTAttributePermissions,
+                               GATTCharacteristicProperties)
+        except ImportError as exc:
+            sys.exit(f"Import failed ({exc}); if bleak/bless are "
+                     "installed, this is a version clash, not a "
+                     "missing package")
+        server = BlessServer(name=self._name)
+        server.add_new_service(SERVICE_UUID)
+        props = (GATTCharacteristicProperties.read |
+                 GATTCharacteristicProperties.write)
+        perms = (GATTAttributePermissions.readable |
+                 GATTAttributePermissions.writeable)
+        server.add_new_characteristic(SERVICE_UUID, INFO_UUID, props,
+                                      self._info, perms)
+        await server.start()
+        self._server = server
+        self._char = server.get_characteristic(INFO_UUID)
+
+    async def stop(self):
+        if self._server is not None:
+            await self._server.stop()
+            self._server = None
+
+
+class WinRTInfoServer:
+    """Peripheral half on Windows: a GattServiceProvider built
+    directly on the modern winrt-* packages (the ones bleak 3.x
+    installs), instead of bless - bless 0.2.6's WinRT backend imports
+    the legacy bleak_winrt package, which has no wheel for Python
+    3.14. This mirrors that backend's logic against winrt.windows.*:
+    create the provider, add one read/write characteristic, answer
+    read/write requests dynamically from the request handlers."""
+
+    def __init__(self, info_bytes):
+        self._value = bytes(info_bytes)
+        self._loop = None
+        self._provider = None
+        self._characteristic = None
+        self._adv_token = None
+        self._read_token = None
+        self._write_token = None
+        # WinRT classes the request handlers need; start() fills
+        # these in (the handlers run later, on WinRT threads).
+        self._AdvertisementStatus = None
+        self._GattWriteOption = None
+        self._DataReader = None
+        self._DataWriter = None
+
+    @property
+    def value(self):
+        return self._value
+
+    async def start(self):
+        try:
+            from winrt.windows.devices.bluetooth import BluetoothError
+            from winrt.windows.devices.bluetooth.genericattributeprofile import (  # noqa: E501
+                GattCharacteristicProperties,
+                GattLocalCharacteristicParameters,
+                GattProtectionLevel,
+                GattServiceProvider,
+                GattServiceProviderAdvertisementStatus,
+                GattServiceProviderAdvertisingParameters,
+                GattWriteOption,
+            )
+            from winrt.windows.storage.streams import DataReader, DataWriter
+        except ImportError as exc:
+            sys.exit(f"Import failed ({exc}); on Windows the server "
+                     "needs the winrt-* packages - they arrive as "
+                     "dependencies of bleak 3.x (pip install bleak)")
+        self._AdvertisementStatus = GattServiceProviderAdvertisementStatus
+        self._GattWriteOption = GattWriteOption
+        self._DataReader = DataReader
+        self._DataWriter = DataWriter
+        self._loop = asyncio.get_running_loop()
+
+        result = await GattServiceProvider.create_async(UUID(SERVICE_UUID))
+        if result.error != BluetoothError.SUCCESS:
+            raise RuntimeError("GattServiceProvider.create_async "
+                               f"failed: {result.error}")
+        self._provider = result.service_provider
+        self._adv_token = self._provider.add_advertisement_status_changed(
+            self._on_advertisement_status_changed)
+
+        # No static value: reads are answered dynamically by the
+        # read-request handler, exactly as in bless's backend.
+        params = GattLocalCharacteristicParameters()
+        params.characteristic_properties = (
+            GattCharacteristicProperties.READ |
+            GattCharacteristicProperties.WRITE)
+        params.read_protection_level = GattProtectionLevel.PLAIN
+        params.write_protection_level = GattProtectionLevel.PLAIN
+        char_result = await self._provider.service.create_characteristic_async(
+            UUID(INFO_UUID), params)
+        if char_result.error != BluetoothError.SUCCESS:
+            raise RuntimeError("create_characteristic_async failed: "
+                               f"{char_result.error}")
+        self._characteristic = char_result.characteristic
+        self._read_token = self._characteristic.add_read_requested(
+            self._on_read_requested)
+        self._write_token = self._characteristic.add_write_requested(
+            self._on_write_requested)
+
+        adv_parameters = GattServiceProviderAdvertisingParameters()
+        adv_parameters.is_discoverable = True
+        adv_parameters.is_connectable = True
+        self._provider.start_advertising(adv_parameters)
+
+    async def stop(self):
+        if self._characteristic is not None:
+            if self._read_token is not None:
+                self._characteristic.remove_read_requested(self._read_token)
+                self._read_token = None
+            if self._write_token is not None:
+                self._characteristic.remove_write_requested(self._write_token)
+                self._write_token = None
+            self._characteristic = None
+        if self._provider is not None:
+            if self._adv_token is not None:
+                self._provider.remove_advertisement_status_changed(
+                    self._adv_token)
+                self._adv_token = None
+            self._provider.stop_advertising()
+            self._provider = None
+
+    # -- WinRT event handlers -----------------------------------------
+    # These fire on WinRT threads, not the asyncio loop. Each takes
+    # the request deferral, hands the async work to the emu's loop,
+    # and the coroutine completes the deferral when done.
+
+    def _on_advertisement_status_changed(self, sender, args):
+        if args.status == self._AdvertisementStatus.ABORTED:
+            print(f"[emu] WARNING: advertising aborted ({args.error}); "
+                  "the pet will not find us")
+
+    def _on_read_requested(self, sender, args):
+        self._schedule(self._serve_read(args, args.get_deferral()))
+
+    def _on_write_requested(self, sender, args):
+        self._schedule(self._serve_write(args, args.get_deferral()))
+
+    def _schedule(self, coro):
+        try:
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError as exc:  # loop already closed (shutdown)
+            coro.close()
+            print(f"[emu] dropped a GATT request: {exc}")
+
+    async def _serve_read(self, args, deferral):
+        try:
+            request = await args.get_request_async()
+            if request is None:
+                return
+            writer = self._DataWriter()
+            writer.write_bytes(self._value)
+            request.respond_with_value(writer.detach_buffer())
+        except Exception as exc:
+            print(f"[emu] read request failed: {exc}")
+        finally:
+            deferral.complete()
+
+    async def _serve_write(self, args, deferral):
+        try:
+            request = await args.get_request_async()
+            if request is None:
+                return
+            # request.offset is ignored, as in bless's backend: the
+            # pet sends its whole info block in a single write.
+            reader = self._DataReader.from_buffer(request.value)
+            value = bytearray()
+            for _ in range(reader.unconsumed_buffer_length):
+                value.append(reader.read_byte())
+            self._value = bytes(value)
+            if request.option == self._GattWriteOption.WRITE_WITH_RESPONSE:
+                request.respond()
+        except Exception as exc:
+            print(f"[emu] write request failed: {exc}")
+        finally:
+            deferral.complete()
+
+
 class Emu:
     def __init__(self, args):
         self.id = args.id
@@ -137,11 +359,10 @@ class Emu:
         """Poll our info characteristic: a write carrying a peer info
         block while we're searching IS the exchange (the initiator
         disconnects right after writing, then starts its battle)."""
-        char = server.get_characteristic(INFO_UUID)
-        seen = bytes(char.value or b"")
+        seen = server.value
         while not self.done.is_set():
             await asyncio.sleep(0.1)
-            value = bytes(char.value or b"")
+            value = server.value
             if value == seen:
                 continue
             seen = value
@@ -177,14 +398,18 @@ class Emu:
     async def run(self):
         try:
             from bleak import BleakScanner
-            from bless import (BlessServer, GATTAttributePermissions,
-                               GATTCharacteristicProperties)
         except ImportError as exc:
-            sys.exit(f"Import failed ({exc}); if bleak/bless are installed, "
+            sys.exit(f"Import failed ({exc}); if bleak is installed, "
                      "this is a version clash, not a missing package")
 
         self.own_address = (self.address_override or
                             local_adapter_address())
+        if self.own_address is None and sys.platform == "win32":
+            try:
+                self.own_address = await local_adapter_address_winrt()
+            except Exception as exc:
+                print(f"[emu] could not read the adapter address "
+                      f"from WinRT ({exc})")
         if self.own_address:
             print(f"[emu] adapter address: {self.own_address}")
         else:
@@ -192,16 +417,13 @@ class Emu:
                   "the role rule needs it. Pass --address if the emu "
                   "and the pet disagree about who dials.")
 
-        # Peripheral half: advertise + hold our info block.
-        server = BlessServer(name=f"OpenPET-{self.id}")
-        server.add_new_service(SERVICE_UUID)
-        props = (GATTCharacteristicProperties.read |
-                 GATTCharacteristicProperties.write)
-        perms = (GATTAttributePermissions.readable |
-                 GATTAttributePermissions.writeable)
-        server.add_new_characteristic(
-            SERVICE_UUID, INFO_UUID, props,
-            self.info_json().encode("utf-8"), perms)
+        # Peripheral half: advertise + hold our info block. Native
+        # WinRT server on Windows; bless everywhere else.
+        info = self.info_json().encode("utf-8")
+        if sys.platform == "win32":
+            server = WinRTInfoServer(info)
+        else:
+            server = BlessInfoServer(f"OpenPET-{self.id}", info)
         await server.start()
         print(f"[emu] advertising as OpenPET-{self.id}, "
               f"info: {self.info_json()}")

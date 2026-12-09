@@ -25,6 +25,28 @@ Advertising through D-Bus may need privileges — if `server.start()`
 fails with a permission error, run with `sudo`, or make sure your
 user is in the `bluetooth` group and the bluetooth service is up.
 
+## Setup (Windows)
+
+```powershell
+pip install bleak
+python pet_battle_emu.py
+```
+
+No bless on Windows: bless 0.2.6's WinRT backend imports the legacy
+`bleak-winrt` package, which has no wheel for Python 3.14 (its
+source build needs a C++ toolchain). Instead, the emulator builds
+its GATT server directly on the modern `winrt-*` packages that
+bleak 3.x already installs — they expose the same
+`GattServiceProvider` APIs bless wrapped — so a current Python
+(3.14 included) works as-is. The `winrt-*` packages arrive as
+bleak's own dependencies; no separate install or pin is needed.
+
+One cosmetic difference: the advertised name is your PC's Bluetooth
+name, not `OpenPET-<id>` — the pet finds the emu by service UUID,
+so it doesn't matter. The emu reads the adapter's Bluetooth
+address through WinRT for the who-dials rule, so `--address` is
+rarely needed on Windows either.
+
 ## The test
 
 1. Start the emu. It advertises and scans for up to 90 s
@@ -47,15 +69,16 @@ initiator wins — until the real stat model replaces
 
 `--id`, `--hp/--atk/--spd/--def/--lvl` set the emu's info block.
 `--address AA:BB:CC:DD:EE:FF` overrides the adapter address the emu
-uses for the role rule, if it can't read one from
-`/sys/class/bluetooth/` (it prints a warning when it can't — without
-the address it can still be *found*, but it won't dial).
+uses for the role rule, if it can't read one itself (from
+`/sys/class/bluetooth/` on Linux, from WinRT on Windows — it prints
+a warning when it can't; without the address it can still be
+*found*, but it won't dial).
 
 ## Limits
 
 - The responder path is triggered by the info write arriving; the
-  emu can't see the peer's address on that path with the BlueZ
-  server backend, so it narrates the battle without it. The
+  emu can't see the peer's address on that path (neither server
+  backend surfaces it), so it narrates the battle without it. The
   initiator path (emu dials) is the fully instrumented one — and
   which side dials is decided by the addresses, not by preference.
 - One encounter per run. Restart it for another round.
