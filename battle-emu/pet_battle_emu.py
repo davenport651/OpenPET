@@ -165,14 +165,32 @@ class WinRTInfoServer:
     create the provider, add one read/write characteristic, answer
     read/write requests dynamically from the request handlers."""
 
+    # Delay before re-calling start_advertising after an
+    # Aborted/Stopped status, so a radio that keeps refusing is
+    # retried at a human pace instead of in a tight loop.
+    ADV_RESTART_DELAY_S = 1.0
+
     def __init__(self, info_bytes):
         self._value = bytes(info_bytes)
         self._loop = None
         self._provider = None
         self._characteristic = None
+        self._adv_parameters = None
+        self._want_advertising = False
+        self._adv_restarts = 0
+        self._adv_restart_pending = False
         self._adv_token = None
         self._read_token = None
         self._write_token = None
+        # Strong references to the exact callables registered with
+        # WinRT. A bound method is a fresh object on every attribute
+        # access; if the projection doesn't retain the delegate, a
+        # temporary could be garbage-collected and the handler
+        # silently unregistered with it. These live exactly as long
+        # as the server does.
+        self._adv_status_handler = None
+        self._read_handler = None
+        self._write_handler = None
         # WinRT classes the request handlers need; start() fills
         # these in (the handlers run later, on WinRT threads).
         self._AdvertisementStatus = None
@@ -206,6 +224,9 @@ class WinRTInfoServer:
         self._DataReader = DataReader
         self._DataWriter = DataWriter
         self._loop = asyncio.get_running_loop()
+        self._adv_status_handler = self._on_advertisement_status_changed
+        self._read_handler = self._on_read_requested
+        self._write_handler = self._on_write_requested
 
         result = await GattServiceProvider.create_async(UUID(SERVICE_UUID))
         if result.error != BluetoothError.SUCCESS:
@@ -213,7 +234,7 @@ class WinRTInfoServer:
                                f"failed: {result.error}")
         self._provider = result.service_provider
         self._adv_token = self._provider.add_advertisement_status_changed(
-            self._on_advertisement_status_changed)
+            self._adv_status_handler)
 
         # No static value: reads are answered dynamically by the
         # read-request handler, exactly as in bless's backend.
@@ -230,16 +251,21 @@ class WinRTInfoServer:
                                f"{char_result.error}")
         self._characteristic = char_result.characteristic
         self._read_token = self._characteristic.add_read_requested(
-            self._on_read_requested)
+            self._read_handler)
         self._write_token = self._characteristic.add_write_requested(
-            self._on_write_requested)
+            self._write_handler)
 
         adv_parameters = GattServiceProviderAdvertisingParameters()
         adv_parameters.is_discoverable = True
         adv_parameters.is_connectable = True
+        self._adv_parameters = adv_parameters
+        self._want_advertising = True
         self._provider.start_advertising(adv_parameters)
 
     async def stop(self):
+        # Clear the flag first: the Stopped status our own
+        # stop_advertising() raises must not trigger a restart.
+        self._want_advertising = False
         if self._characteristic is not None:
             if self._read_token is not None:
                 self._characteristic.remove_read_requested(self._read_token)
@@ -257,45 +283,74 @@ class WinRTInfoServer:
             self._provider = None
 
     # -- WinRT event handlers -----------------------------------------
-    # These fire on WinRT threads, not the asyncio loop. Each takes
-    # the request deferral, hands the async work to the emu's loop,
-    # and the coroutine completes the deferral when done.
+    # These fire on WinRT threads, not the asyncio loop, and follow
+    # bless 0.2.6's WinRT backend (server.py read_characteristic /
+    # write_characteristic) exactly: take the deferral, fetch the
+    # request by running get_request_async() on a throwaway event
+    # loop on THIS thread, serve it synchronously, complete the
+    # deferral. The first version of this class handed the request
+    # to the emu's main loop via run_coroutine_threadsafe instead;
+    # in the first field run the pet's write never surfaced - no
+    # log, no error, no capture. Processing in-thread removes that
+    # whole failure class, and every request is now logged with its
+    # byte count as it arrives, so whatever a peer actually sends
+    # is visible in the emu's output.
 
-    def _on_advertisement_status_changed(self, sender, args):
-        if args.status == self._AdvertisementStatus.ABORTED:
-            print(f"[emu] WARNING: advertising aborted ({args.error}); "
-                  "the pet will not find us")
+    @staticmethod
+    def _enum_label(value):
+        """'NAME (n)' for a WinRT enum member, for honest logs."""
+        try:
+            return f"{value.name} ({int(value)})"
+        except (AttributeError, TypeError, ValueError):
+            return str(value)
+
+    def _fetch_request(self, args):
+        """Run args.get_request_async() to completion on the
+        calling (WinRT) thread, bless-style."""
+        async def _get():
+            return await args.get_request_async()
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(_get())
+        finally:
+            loop.close()
 
     def _on_read_requested(self, sender, args):
-        self._schedule(self._serve_read(args, args.get_deferral()))
-
-    def _on_write_requested(self, sender, args):
-        self._schedule(self._serve_write(args, args.get_deferral()))
-
-    def _schedule(self, coro):
         try:
-            asyncio.run_coroutine_threadsafe(coro, self._loop)
-        except RuntimeError as exc:  # loop already closed (shutdown)
-            coro.close()
-            print(f"[emu] dropped a GATT request: {exc}")
-
-    async def _serve_read(self, args, deferral):
+            deferral = args.get_deferral()
+        except Exception as exc:
+            print(f"[emu] read request failed: {exc!r}")
+            return
         try:
-            request = await args.get_request_async()
+            request = self._fetch_request(args)
             if request is None:
+                print("[emu] read request arrived but produced no "
+                      "request object (peer already gone?)")
                 return
             writer = self._DataWriter()
             writer.write_bytes(self._value)
             request.respond_with_value(writer.detach_buffer())
+            print(f"[emu] read request: served {len(self._value)} "
+                  f"bytes {self._value!r}")
         except Exception as exc:
-            print(f"[emu] read request failed: {exc}")
+            print(f"[emu] read request failed: {exc!r}")
         finally:
-            deferral.complete()
+            try:
+                deferral.complete()
+            except Exception as exc:
+                print(f"[emu] read deferral failed: {exc!r}")
 
-    async def _serve_write(self, args, deferral):
+    def _on_write_requested(self, sender, args):
         try:
-            request = await args.get_request_async()
+            deferral = args.get_deferral()
+        except Exception as exc:
+            print(f"[emu] write request failed: {exc!r}")
+            return
+        try:
+            request = self._fetch_request(args)
             if request is None:
+                print("[emu] write request arrived but produced no "
+                      "request object (peer already gone?)")
                 return
             # request.offset is ignored, as in bless's backend: the
             # pet sends its whole info block in a single write.
@@ -304,12 +359,71 @@ class WinRTInfoServer:
             for _ in range(reader.unconsumed_buffer_length):
                 value.append(reader.read_byte())
             self._value = bytes(value)
+            try:
+                peer = json.loads(self._value.decode("utf-8"))
+                print(f"[emu] write request: {len(self._value)} "
+                      f"bytes, peer info: {peer}")
+            except (ValueError, UnicodeDecodeError):
+                print(f"[emu] write request: {len(self._value)} "
+                      f"bytes, not valid JSON: {self._value!r}")
             if request.option == self._GattWriteOption.WRITE_WITH_RESPONSE:
                 request.respond()
         except Exception as exc:
-            print(f"[emu] write request failed: {exc}")
+            print(f"[emu] write request failed: {exc!r}")
         finally:
-            deferral.complete()
+            try:
+                deferral.complete()
+            except Exception as exc:
+                print(f"[emu] write deferral failed: {exc!r}")
+
+    # -- advertising self-healing --------------------------------------
+    # Windows fires AdvertisementStatusChanged whenever advertising
+    # stops - including after a connection ends, and (as the first
+    # field run showed, ABORTED with error SUCCESS at startup) for
+    # reasons of its own. Whenever the status lands on Aborted or
+    # Stopped while the server is supposed to be up, start again.
+    # (The local GATT API surfaces no general peer-disconnect event
+    # to the provider; this status watch is what catches the
+    # post-disconnect case.)
+
+    def _on_advertisement_status_changed(self, sender, args):
+        try:
+            print(f"[emu] advertising status: "
+                  f"{self._enum_label(args.status)} "
+                  f"(error: {self._enum_label(args.error)})")
+            if not self._want_advertising:
+                return
+            if args.status in (self._AdvertisementStatus.ABORTED,
+                               self._AdvertisementStatus.STOPPED):
+                self._schedule_advertising_restart()
+        except Exception as exc:
+            print(f"[emu] advertising status handler failed: {exc!r}")
+
+    def _schedule_advertising_restart(self):
+        if self._adv_restart_pending or self._loop is None:
+            return
+        self._adv_restart_pending = True
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._restart_advertising(), self._loop)
+        except RuntimeError as exc:  # loop already closed (shutdown)
+            self._adv_restart_pending = False
+            print(f"[emu] advertising restart dropped: {exc}")
+
+    async def _restart_advertising(self):
+        try:
+            await asyncio.sleep(self.ADV_RESTART_DELAY_S)
+            if not self._want_advertising or self._provider is None:
+                return
+            self._adv_restarts += 1
+            print(f"[emu] restarting advertising "
+                  f"(attempt {self._adv_restarts})")
+            try:
+                self._provider.start_advertising(self._adv_parameters)
+            except Exception as exc:
+                print(f"[emu] advertising restart failed: {exc!r}")
+        finally:
+            self._adv_restart_pending = False
 
 
 class Emu:
@@ -369,6 +483,8 @@ class Emu:
             try:
                 peer = json.loads(value.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
+                print(f"[emu] ignoring unparseable write "
+                      f"({len(value)} bytes): {value!r}")
                 continue
             if not isinstance(peer, dict) or "id" not in peer:
                 continue
