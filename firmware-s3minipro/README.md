@@ -260,6 +260,32 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.5 — serial must never stall the loop
+
+Built Dec 10, 2026, from Marcus's field report: battles perfect on
+v3.4.2, broken on v3.4.3/v3.4.4, and the device "very very slow
+until I toggle the serial port monitor" after a flash or reboot.
+
+One root cause for both symptoms, and it predates v3.4.3: native
+USB CDC. Arduino-ESP32's `USBCDC::write()` busy-waits up to
+`tx_timeout_ms` — **250 ms by default** — per print when the host
+has the port open (DTR asserted) but isn't draining it, which is
+exactly the state after esptool/configurator flashing with the
+monitor closed. The firmware never called `setTxTimeoutMs()`, so
+every event print (boot banner, mood changes, menu open/activate,
+battle steps) could starve the main loop for a quarter second.
+Toggling the monitor drained the buffer and unblocked her; battle
+encounters, which print between BLE steps, timed out under the
+same starvation. The v3.4.3/v3.4.4 diffs themselves are innocent
+(panel-only menu redraw, About page, scan-heal rate limit) — the
+regression was test conditions: monitor open for the v3.4.2
+battle tests, closed for the later ones.
+
+Fix: `Serial.setTxTimeoutMs(10)` in `setup()`. Any single print
+can now stall the loop at most 10 ms; logging stays intact when a
+monitor or the configurator is actually reading (bursts like
+`>link_status` still drain). No battle or menu code changed.
+
 ## What's new in v3.4.4 — About page
 
 Built Dec 10, 2026, at Marcus's direction ("add 'about' to the
@@ -433,13 +459,22 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 
 - `sera-vice-v3.4.4-st7789-dio40-full.bin` — **v3.4.4**
   (1,887,360 bytes). Built Dec 10, 2026: About menu page (see
-  "What's new in v3.4.4" above). **This is the current build.**
+  "What's new in v3.4.4" above).
   App-only twin: `sera-vice-v3.4.4-st7789-app.bin`
   (1,821,824 bytes) at 0x10000 — prefer that on a provisioned
   unit.
 
+- `sera-vice-v3.4.5-st7789-dio40-full.bin` — **v3.4.5**
+  (1,887,408 bytes, ends 0x1CCCB0). Built Dec 10, 2026: USB CDC
+  TX timeout capped at 10 ms so serial logging can never stall
+  the loop with the monitor closed (see "What's new in v3.4.5"
+  above). **This is the current build.**
+  App-only twin: `sera-vice-v3.4.5-st7789-app.bin`
+  (1,821,872 bytes) at 0x10000 — prefer that on a provisioned
+  unit.
+
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.4-st7789-app.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.5-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

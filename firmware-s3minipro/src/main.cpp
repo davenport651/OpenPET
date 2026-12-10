@@ -6,6 +6,13 @@
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
 //
+//  v3.4.5 fixes USB CDC serial stalling the loop (Marcus's field
+//  report, 2026-12-10): with the host port open but the monitor
+//  closed, every Serial print busy-waited the framework's default
+//  250 ms TX timeout - device very slow after flash/reboot until
+//  the monitor was toggled, battle timing broken. setup() now
+//  caps the TX timeout at 10 ms; see the comment there.
+//
 //  v3.4.4 adds an "About" menu entry (Marcus, 2026-12-10): the
 //  splash text again - OpenPET / device name / version / panel /
 //  IMU - as a page over the menu's dimmed face. It is the first
@@ -888,6 +895,17 @@ void drawAboutPage(TFT_eSPI& t) {
 // ---------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  // USB CDC must never stall the loop (v3.4.5). Arduino-ESP32's
+  // USBCDC::write() busy-waits up to tx_timeout_ms (default 250 ms)
+  // PER PRINT when the host has the port open (DTR asserted) but
+  // isn't draining it - exactly the state after a flash or reboot
+  // with the serial monitor closed. Every event print (boot banner,
+  // mood, menu, battle steps) then cost a quarter-second of loop
+  // starvation: device felt very slow until the monitor was
+  // toggled, and battle timing broke. 10 ms bounds any single
+  // print's stall to noise while still letting a live monitor /
+  // the configurator drain bursts (link_status, help) intact.
+  Serial.setTxTimeoutMs(10);
 
   // RGB LED power gate first, or the LED ignores us completely
   pinMode(RGB_PWR_PIN, OUTPUT);
