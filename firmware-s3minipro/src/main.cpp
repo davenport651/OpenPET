@@ -6,6 +6,13 @@
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
 //
+//  v3.4.2 rebrands the boot splash (Marcus, 2026-12-10): "OpenPET"
+//  on top, the device name as subtitle (PetLink::displayName() -
+//  explicit >device_name=, else derived from device_id, else
+//  "OpenPET-mini"), version line under it. The splash used to say
+//  SERA / sera-vice; the framework name leads now, the unit's own
+//  name follows.
+//
 //  v3.4 adds the menu sub-system (menu.h, Marcus's design
 //  2026-12-10): holding OK opens a small menu over a dimmed copy
 //  of her face - left/right cycle, centre activates, ~10 s idle
@@ -561,8 +568,9 @@ void onButtonPress(const char* which, int dot) {
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.println("Sera-vice v3.4.1 commands: c=Content h=Happy t=Thinking "
-                 "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help");
+  Serial.printf("OpenPET v%s commands: c=Content h=Happy t=Thinking "
+                "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help\n",
+                PetLink::FW_VERSION);
   Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
                  "(left/right cycle, OK activates, idle ~10 s closes).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
@@ -571,7 +579,8 @@ void printHelp() {
                  "passwords/keys never echoed back):");
   Serial.println("  >wifi_add=<ssid>  then  >wifi_pass=<password>   (repeat to save more networks)");
   Serial.println("  >relay_url=wss://<host>/petlink   >device_id=<id>   >device_key=<key>");
-  Serial.println("  >config={\"ssid\":..,\"pass\":..,\"relay_url\":..,\"device_id\":..,\"device_key\":..}");
+  Serial.println("  >device_name=<name>   (splash subtitle; empty clears back to derived)");
+  Serial.println("  >config={\"ssid\":..,\"pass\":..,\"relay_url\":..,\"device_id\":..,\"device_key\":..,\"device_name\":..}");
   Serial.println("      one-line setup for a PC configurator (any subset of fields)");
   Serial.println("  >reboot   restart her (config kept)      >link_status   show link config/state");
   Serial.println("  >link_reset   forget Wi-Fi + relay config");
@@ -805,12 +814,18 @@ void updateLed() {
 //  Boot splash
 // ---------------------------------------------------------------------
 void splash() {
+  // v3.4.2: framework name on top, this unit's name as subtitle,
+  // version under it. Config is loaded before splash() in setup()
+  // so displayName() can derive from the provisioned device_id.
   tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("SERA", 64, 44, 4);
+  tft.drawString("OpenPET", 64, 34, 4);
   tft.setTextColor(tft.color565(140, 200, 255), TFT_BLACK);
-  tft.drawString("sera-vice v3.4", 64, 70, 2);
+  tft.drawString(PetLink::displayName(), 64, 58, 2);
+  char ver[16];
+  snprintf(ver, sizeof(ver), "v%s", PetLink::FW_VERSION);
+  tft.drawString(ver, 64, 74, 2);
 #ifdef SERA_PANEL_GC9A01
   tft.drawString("panel: GC9A01", 64, 88, 2);
 #elif defined(SERA_PANEL_ST7789)
@@ -858,6 +873,7 @@ void setup() {
     prevAx = accelData.accelX; prevAy = accelData.accelY; prevAz = accelData.accelZ;
   }
 
+  PetLink::loadConfig();  // splash subtitle derives from device_id
   splash();
   lastMotionAt = millis();
   enterMood(MOOD_CONTENT, 0);
@@ -890,7 +906,8 @@ void setup() {
                              nullptr, nullptr};
   Menu::addEntry(battleEntry);
 
-  Serial.println("Sera-vice v3.4.1 booted.");
+  Serial.printf("OpenPET v%s booted (%s).\n", PetLink::FW_VERSION,
+                PetLink::displayName().c_str());
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)

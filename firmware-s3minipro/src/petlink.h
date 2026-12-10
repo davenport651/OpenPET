@@ -51,11 +51,17 @@
 //      >wifi_pass=<password>   save staged SSID + password to NVS
 //      >relay_url=wss://host/path
 //      >device_id=<id>
+//      >device_name=<name>     display name for the boot splash
+//                              subtitle (v3.4.2; cosmetic, no link
+//                              restart). Unset: derived from
+//                              device_id, capitalized; no id either:
+//                              "OpenPET-mini". Empty value clears it.
 //      >device_key=<key>       saved, never echoed back
 //      >link_reset             forget ALL of the above (NVS wipe)
 //      >link_status            show config state (secrets: set/not set)
 //      >config={...}           one-line JSON with any subset of
-//                              ssid/pass/relay_url/device_id/device_key
+//                              ssid/pass/relay_url/device_id/device_key/
+//                              device_name
 //                              - the PC-configurator path: everything
 //                              lands at once, applied together
 //      >reboot                 restart the board (config kept)
@@ -89,7 +95,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.1";
+const char* const FW_VERSION = "3.4.2";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -155,6 +161,7 @@ struct Config {
   String relayUrl;
   String deviceId;
   String deviceKey;
+  String deviceName;  // splash subtitle (v3.4.2); "" = derive
 };
 Config g_cfg;
 String g_pendingSsid;  // staged by >wifi_add=, committed by >wifi_pass=
@@ -176,6 +183,7 @@ inline void loadConfig() {
   g_cfg.relayUrl = prefs.getString("relay_url", "");
   g_cfg.deviceId = prefs.getString("device_id", "");
   g_cfg.deviceKey = prefs.getString("device_key", "");
+  g_cfg.deviceName = prefs.getString("device_name", "");
   prefs.end();
 }
 
@@ -198,6 +206,21 @@ inline void saveString(const char* key, const String& value) {
   if (!prefs.begin(PREF_NAMESPACE, false)) return;
   prefs.putString(key, value);
   prefs.end();
+}
+
+// The name the boot splash shows under "OpenPET" (v3.4.2).
+// Resolution order: explicit device_name, else device_id with its
+// first letter capitalized (an already-provisioned unit named e.g.
+// "seravice" in PetLink comes up "Seravice" with zero
+// re-provisioning), else the generic class name.
+inline String displayName() {
+  if (g_cfg.deviceName.length()) return g_cfg.deviceName;
+  if (g_cfg.deviceId.length()) {
+    String n = g_cfg.deviceId;
+    if (n[0] >= 'a' && n[0] <= 'z') n[0] = n[0] - 'a' + 'A';
+    return n;
+  }
+  return String("OpenPET-mini");
 }
 
 inline bool linkConfigured() {
@@ -666,6 +689,8 @@ inline void printStatus() {
                 g_cfg.relayUrl.length() ? g_cfg.relayUrl.c_str() : "(not set)");
   Serial.printf("[link] device_id: %s\n",
                 g_cfg.deviceId.length() ? g_cfg.deviceId.c_str() : "(not set)");
+  Serial.printf("[link] device_name: %s%s\n", displayName().c_str(),
+                g_cfg.deviceName.length() ? "" : " (derived)");
   Serial.printf("[link] device_key: %s\n",
                 g_cfg.deviceKey.length() ? "set (never shown)" : "(not set)");
   if (g_wifiState == WIFI_UP) {
@@ -737,19 +762,23 @@ inline bool handleProvisionLine(const char* line) {
   }
   if (s.startsWith("config=")) {
     // One-shot JSON provisioning - the PC-configurator path. Any
-    // subset of {"ssid","pass","relay_url","device_id","device_key"}
-    // in a single line, applied together, ONE scheduled restart.
+    // subset of {"ssid","pass","relay_url","device_id","device_key",
+    // "device_name"} in a single line, applied together, ONE
+    // scheduled restart (device_name alone doesn't restart the
+    // link - it is cosmetic).
     JsonDocument doc;
     if (deserializeJson(doc, s.c_str() + 7)) {
       Serial.println("[link] config: bad JSON - nothing saved");
       return true;
     }
     int applied = 0;
+    bool restartNeeded = false;
     const char* ssid = doc["ssid"];
     if (ssid && ssid[0]) {
       const char* pass = doc["pass"];
       commitNetwork(String(ssid), String(pass ? pass : ""));
       applied++;
+      restartNeeded = true;
     }
     const char* url = doc["relay_url"];
     if (url && url[0]) {
@@ -761,6 +790,7 @@ inline bool handleProvisionLine(const char* line) {
         saveString("relay_url", g_cfg.relayUrl);
         Serial.printf("[link] config: relay_url saved: %s\n", url);
         applied++;
+        restartNeeded = true;
       } else {
         Serial.println("[link] config: relay_url is not a ws:// or "
                        "wss:// URL - skipped");
@@ -772,6 +802,7 @@ inline bool handleProvisionLine(const char* line) {
       saveString("device_id", g_cfg.deviceId);
       Serial.printf("[link] config: device_id saved: %s\n", did);
       applied++;
+      restartNeeded = true;
     }
     const char* dkey = doc["device_key"];
     if (dkey && dkey[0]) {
@@ -779,11 +810,21 @@ inline bool handleProvisionLine(const char* line) {
       saveString("device_key", g_cfg.deviceKey);
       Serial.println("[link] config: device_key saved (not echoed)");
       applied++;
+      restartNeeded = true;
     }
-    Serial.printf("[link] config: %d field(s) applied - a single link "
-                  "restart follows\n",
-                  applied);
-    if (applied) scheduleRestart();
+    if (doc["device_name"].is<const char*>()) {
+      // Present-but-empty clears the explicit name (back to derived).
+      g_cfg.deviceName = doc["device_name"].as<const char*>();
+      if (g_cfg.deviceName.length() > 24)
+        g_cfg.deviceName = g_cfg.deviceName.substring(0, 24);
+      saveString("device_name", g_cfg.deviceName);
+      Serial.printf("[link] config: device_name saved: %s\n",
+                    displayName().c_str());
+      applied++;
+    }
+    Serial.printf("[link] config: %d field(s) applied%s\n", applied,
+                  restartNeeded ? " - a single link restart follows" : "");
+    if (restartNeeded) scheduleRestart();
     return true;
   }
   if (s.startsWith("relay_url=")) {
@@ -807,6 +848,19 @@ inline bool handleProvisionLine(const char* line) {
     saveString("device_id", g_cfg.deviceId);
     Serial.printf("[link] device_id saved: %s\n", g_cfg.deviceId.c_str());
     scheduleRestart();
+    return true;
+  }
+  if (s.startsWith("device_name=")) {
+    // Cosmetic only - no link restart. Empty value clears the
+    // explicit name and the splash falls back to the derived one.
+    g_cfg.deviceName = s.substring(12);
+    g_cfg.deviceName.trim();
+    if (g_cfg.deviceName.length() > 24)
+      g_cfg.deviceName = g_cfg.deviceName.substring(0, 24);
+    saveString("device_name", g_cfg.deviceName);
+    Serial.printf("[link] device_name saved: %s%s\n",
+                  displayName().c_str(),
+                  g_cfg.deviceName.length() ? "" : " (derived)");
     return true;
   }
   if (s.startsWith("device_key=")) {
@@ -845,8 +899,8 @@ inline bool handleProvisionLine(const char* line) {
   }
   Serial.println("[link] unknown provisioning command. Valid: "
                  ">wifi_add= >wifi_pass= >relay_url= >device_id= "
-                 ">device_key= >config={json} >reboot >link_reset "
-                 ">link_status");
+                 ">device_name= >device_key= >config={json} >reboot "
+                 ">link_reset >link_status");
   return false;
 }
 
