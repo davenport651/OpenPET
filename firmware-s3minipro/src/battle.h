@@ -2,7 +2,8 @@
 //  battle.h - OpenPET encounters: BLE battle search (v3.3)
 // ---------------------------------------------------------------------
 //  Marcus's design (2026-12-07): moods should be tied to something
-//  real. Holding the OK button starts a BATTLE SEARCH:
+//  real. A BATTLE SEARCH (v3.3: hold OK; v3.4: the menu's Battle!
+//  entry - see menu.h) works like this:
 //
 //    * her mood becomes Thinking and a Bluetooth glyph pulses in
 //      the top-left corner while she looks;
@@ -312,7 +313,8 @@ inline void cancelSearch() {
   if (g_restHook) g_restHook();
 }
 
-// The OK long-press: start a search, or cancel the running one.
+// Start a search, or cancel the running one. (v3.3: the OK
+// long-press; v3.4: the menu's Battle! / Stop search entry.)
 inline void toggleSearch() {
   if (g_state == SEARCHING || g_state == LINKED) {
     cancelSearch();

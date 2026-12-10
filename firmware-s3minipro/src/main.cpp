@@ -1,10 +1,19 @@
 // =====================================================================
-//  Sera-vice firmware v3.3 - LOLIN S3 Mini Pro
+//  Sera-vice firmware v3.4 - LOLIN S3 Mini Pro
 // ---------------------------------------------------------------------
 //  A tiny desk-pet Sera: a face on the 128x128 TFT, a mood-colored
 //  RGB LED, and an IMU so she reacts to being picked up, shaken and
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
+//
+//  v3.4 adds the menu sub-system (menu.h, Marcus's design
+//  2026-12-10): holding OK opens a small menu over a dimmed copy
+//  of her face - left/right cycle, centre activates, ~10 s idle
+//  closes it. Battle search moves INTO the menu as its first entry
+//  ("Battle!", or "Stop search" while a search runs); the long
+//  press no longer toggles the search directly - one gesture, one
+//  meaning. Modules register entries with Menu::addEntry(); that
+//  table is the seam the future plugin system plugs into.
 //
 //  v3.3 ties moods to real device events (Marcus's direction,
 //  2026-12-07) and retires the test-cycle button tricks:
@@ -54,7 +63,9 @@
 //    Left / OK / Right      press: green dot at the screen's bottom
 //                           edge (left / centre / right) - feedback
 //                           only, buttons no longer change her mood
-//    OK button, HOLD ~1 s   battle search (again to cancel)
+//    OK button, HOLD ~1 s   open the menu (Battle! / Cancel);
+//                           left/right cycle, OK activates,
+//                           ~10 s idle closes it
 //    Shake her              -> Excited
 //    Flip her face-down     -> Grumpy
 //    Carry her around       -> Walking (pack walk frames, or step
@@ -73,6 +84,7 @@
 #include "board_pins.h"
 #include "faces.h"
 #include "jingles.h"
+#include "menu.h"
 #include "petlink.h"
 #include "themepack.h"
 
@@ -232,6 +244,7 @@ void drawButtonDot() {
 // battle runs; a walking pet with pack walk frames shows those;
 // a postcard in the agent layer shows when no local mood is up.
 void drawCurrentFace(bool blink = false) {
+  if (Menu::isOpen()) return;  // menu owns the screen (menu.h)
   if (Battle::displayActive()) return;  // battle draws its own frames
   if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
     uint8_t idx = stepPhase ? ThemePack::EXTRA_WALK_1 : ThemePack::EXTRA_WALK_0;
@@ -261,6 +274,74 @@ void drawCurrentFace(bool blink = false) {
   drawLinkIcon(); drawBtIcon(); drawButtonDot();
 }
 
+// Which pack frame drawCurrentFace() would show right now, or -1
+// when the built-in drawn face is up (no pack, or the pack frame
+// unreadable). Mirrors drawCurrentFace's display order; the menu
+// background below is its only caller.
+int currentFrameIndex() {
+  if (!ThemePack::active()) return -1;
+  if (walking && ThemePack::hasWalkFrames())
+    return stepPhase ? ThemePack::EXTRA_WALK_1 : ThemePack::EXTRA_WALK_0;
+  if (!localInForce && agentKind == AGENT_POSTCARD && postcardActive) {
+    int slot = (postcardFrames == 2 && postcardPhase == 1) ? 1 : 0;
+    return ThemePack::postcardFrameIndex(slot);
+  }
+  return (uint8_t)mood;
+}
+
+// One pixel of the menu background: dimmed to ~45% and desaturated
+// ~60% toward grey, so the face stays recognizable underneath the
+// menu panel without competing with it. Input/output are TRUE
+// RGB565 values; callers handle the byte order of wherever the
+// pixels live (pack frames and sprite RAM both store high byte
+// first - see themepack.h).
+uint16_t dimPixel(uint16_t px) {
+  int r = ((px >> 11) & 0x1F) << 3;
+  int g = ((px >> 5) & 0x3F) << 2;
+  int b = (px & 0x1F) << 3;
+  int grey = (r * 77 + g * 150 + b * 29) >> 8;
+  r = (r + (grey - r) * 3 / 5) * 45 / 100;
+  g = (g + (grey - g) * 3 / 5) * 45 / 100;
+  b = (b + (grey - b) * 3 / 5) * 45 / 100;
+  return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+// The menu's background (v3.4): the current face, dimmed, painted
+// fullscreen under the menu panel. Rendered through a sprite so
+// both face sources take the same path: a pack frame is read
+// straight into sprite RAM (pack pixels are already in sprite
+// byte order), the built-in face is drawn with primitives (which
+// store into sprite RAM in that same order). The link/BT badges
+// repaint bright on top - they are status, not scenery.
+void drawMenuBackground() {
+  static TFT_eSprite spr(&tft);
+  static bool sprTried = false;
+  if (!sprTried) {
+    sprTried = true;
+    spr.setColorDepth(16);
+    spr.createSprite(128, 128);  // kept for the device's lifetime
+  }
+  if (!spr.created()) {  // out of RAM: plain dark backdrop
+    tft.fillScreen(tft.color565(12, 12, 14));
+    drawLinkIcon(); drawBtIcon();
+    return;
+  }
+  int frame = currentFrameIndex();
+  if (frame < 0 ||
+      !ThemePack::readFrame((uint8_t)frame, (uint16_t*)spr.getPointer())) {
+    drawFace(spr, mood, false, animTick);
+  }
+  uint16_t* px = (uint16_t*)spr.getPointer();
+  for (int i = 0; i < 128 * 128; i++) {
+    uint16_t swapped = px[i];
+    uint16_t truePx = (uint16_t)((swapped >> 8) | (swapped << 8));
+    uint16_t dimmed = dimPixel(truePx);
+    px[i] = (uint16_t)((dimmed >> 8) | (dimmed << 8));
+  }
+  spr.pushSprite(0, 0);
+  drawLinkIcon(); drawBtIcon();
+}
+
 Mood restMood();  // defined just below; enterMood's auto path needs it
 
 // Step marks for Walking, drawn OVER whatever face is up (portrait
@@ -284,7 +365,8 @@ void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   const char* j = jingleFor(m);
   if (j) playJingle(j);  // silent stub on this hardware - see jingles.h
   drawCurrentFace();
-  if (walking && !ThemePack::hasWalkFrames()) drawWalkingOverlay();
+  if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen())
+    drawWalkingOverlay();
   Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
 }
 
@@ -421,6 +503,17 @@ void battleEventHook(const char* event, const char* detail) {
   PetLink::sendEvent(event, detail);
 }
 
+// The menu's Battle entry (v3.4): the label follows the search
+// state, so the old long-press toggle survives as a menu choice -
+// "Battle!" starts a search, "Stop search" cancels the running
+// one (user-cancel: no grumpy face, as before).
+const char* battleMenuLabel() {
+  return (Battle::state() == Battle::SEARCHING ||
+          Battle::state() == Battle::LINKED)
+             ? "Stop search"
+             : "Battle!";
+}
+
 // ---------------------------------------------------------------------
 //  Buttons - simple polled debounce (LOLIN's example uses interrupts;
 //  polling is easier to follow and plenty fast for a desk pet)
@@ -468,10 +561,10 @@ void onButtonPress(const char* which, int dot) {
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.println("Sera-vice v3.3.1 commands: c=Content h=Happy t=Thinking "
+  Serial.println("Sera-vice v3.4.0 commands: c=Content h=Happy t=Thinking "
                  "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help");
-  Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = "
-                 "battle search (again to cancel).");
+  Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
+                 "(left/right cycle, OK activates, idle ~10 s closes).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
   Serial.println("PetLink provisioning (one per line, values stored in NVS, "
@@ -618,7 +711,7 @@ void pollImu() {
       // Pack walk art replaces the portrait per step; packs without
       // walk frames keep the drawn step-mark overlay.
       if (ThemePack::hasWalkFrames()) drawCurrentFace();
-      else drawWalkingOverlay();
+      else if (!Menu::isOpen()) drawWalkingOverlay();
     }
     if (mood == MOOD_SLEEPY && stepStreak >= 2) {  // carried off mid-nap
       PetLink::sendEvent("pickup", "motion");
@@ -630,7 +723,7 @@ void pollImu() {
     walking = true;
     Serial.println("[imu] walking");
     if (ThemePack::hasWalkFrames()) drawCurrentFace();
-    else drawWalkingOverlay();
+    else if (!Menu::isOpen()) drawWalkingOverlay();
   }
   if (walking && now - lastStepAt > 2500) {
     walking = false;
@@ -717,7 +810,7 @@ void splash() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawString("SERA", 64, 44, 4);
   tft.setTextColor(tft.color565(140, 200, 255), TFT_BLACK);
-  tft.drawString("sera-vice v3.3", 64, 70, 2);
+  tft.drawString("sera-vice v3.4", 64, 70, 2);
 #ifdef SERA_PANEL_GC9A01
   tft.drawString("panel: GC9A01", 64, 88, 2);
 #elif defined(SERA_PANEL_ST7789)
@@ -789,7 +882,15 @@ void setup() {
                battleMoodHook, battleRestHook, battleDrawHook,
                battleFramesHook, battleEventHook);
 
-  Serial.println("Sera-vice v3.3.1 booted.");
+  // Menu (v3.4): core owns Cancel; modules register their entries.
+  // Battle is the first - future plugins add theirs the same way.
+  Menu::init(tft, drawMenuBackground, []() { drawCurrentFace(); });
+  Menu::Entry battleEntry = {nullptr, battleMenuLabel,
+                             []() { Battle::toggleSearch(); },
+                             nullptr, nullptr};
+  Menu::addEntry(battleEntry);
+
+  Serial.println("Sera-vice v3.4.0 booted.");
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)
@@ -803,19 +904,40 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // --- inputs (v3.3: presses are feedback + events; OK hold is
-  // the battle search - see onButtonPress / Battle::toggleSearch) ---
-  if (btnLeft.poll()) onButtonPress("left", 0);
-  if (btnOk.poll()) onButtonPress("ok", 1);
-  if (btnRight.poll()) onButtonPress("right", 2);
+  // --- inputs. Outside the menu (v3.3 behaviour, unchanged):
+  // presses are feedback + PetLink events. HOLD OK ~1 s opens the
+  // menu (v3.4) - the press-down itself already fired its dot and
+  // event, exactly as it did when the hold toggled battle search.
+  // Inside the menu, presses are navigation only: no events, no
+  // dots. The battle script outranks the menu - if a partner is
+  // found while it is open, it preempts (see menu.h).
+  bool pressL = btnLeft.poll();
+  bool pressOk = btnOk.poll();
+  bool pressR = btnRight.poll();
   static bool okLongFired = false;
+  if (Menu::isOpen()) {
+    if (pressL) { noteActivity(); Menu::move(-1); }
+    if (pressR) { noteActivity(); Menu::move(+1); }
+    if (pressOk) {
+      noteActivity();
+      Menu::activate();
+      okLongFired = true;  // held OK must not reopen it on close
+    }
+  } else {
+    if (pressL) onButtonPress("left", 0);
+    if (pressOk) onButtonPress("ok", 1);
+    if (pressR) onButtonPress("right", 2);
+  }
   if (btnOk.stable == HIGH) okLongFired = false;
-  if (!okLongFired && btnOk.heldFor(1000)) {
+  if (!okLongFired && !Menu::isOpen() && btnOk.heldFor(1000) &&
+      !Battle::displayActive()) {
     okLongFired = true;
     noteActivity();
-    Battle::toggleSearch();
+    Menu::open();
   }
   Battle::loop();
+  if (Menu::isOpen() && Battle::displayActive()) Menu::preempt();
+  Menu::loop();  // idle timeout
 
   // Button dot expiry: the face redraw wipes it.
   if (dotPos >= 0 && now >= dotUntil) {
@@ -831,7 +953,10 @@ void loop() {
   if (btIcon != lastBtIcon || (btIcon == 1 && now - lastBtBeat >= 250)) {
     lastBtIcon = btIcon;
     lastBtBeat = now;
-    if (btIcon == 0) drawCurrentFace();  // badge gone: wipe it
+    if (Menu::isOpen()) {
+      // The menu background repainted the badge bright on open;
+      // don't pulse over the panel. Close repaints everything.
+    } else if (btIcon == 0) drawCurrentFace();  // badge gone: wipe it
     else drawBtIcon();
   }
   // Serial: '>' provisioning lines, SRPK pack uploads and single-
@@ -854,7 +979,7 @@ void loop() {
   PetLink::LinkStatus ls = PetLink::linkStatus();
   if (ls != lastLinkStatus) {
     lastLinkStatus = ls;
-    drawLinkIcon();
+    if (!Menu::isOpen()) drawLinkIcon();  // menu close repaints it
   }
 
   // --- IMU at ~16 Hz (paused while a pack streams in: draining the

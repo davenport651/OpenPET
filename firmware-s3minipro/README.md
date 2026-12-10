@@ -233,6 +233,33 @@ the release is Marcus's "moods tied to something real":
   validator. The winter pack is now 17 frames (8 moods, 5 battle,
   2 walk, 2 postcard slots).
 
+## What's new in v3.4 — the menu
+
+Built Dec 10, 2026, at Marcus's direction. Design record:
+[`../menu-system-design.md`](../menu-system-design.md).
+
+- **Hold OK ~1 s opens a menu** over a dimmed, desaturated copy of
+  her face. Left/right cycle (wrapping), centre activates, ~10 s
+  idle closes it back to the face. **Cancel** is always last.
+- **Battle search moved into the menu** as its first entry
+  ("Battle!", default-highlighted; "Stop search" while a search
+  runs). The long press no longer toggles the search directly —
+  one gesture, one meaning. Everything else about encounters is
+  unchanged (45 s timeout, grumpy beat on nobody-found, no grumpy
+  on user-cancel).
+- **Modules register entries** with `Menu::addEntry()` (`src/menu.h`)
+  — label (static or dynamic) + action callback, optional enabled
+  predicate, and an icon-asset field carried for the future
+  named-asset manifest. That registration table is the seam the
+  plugin system plugs into; menu core doesn't change when a module
+  adds an entry.
+- While the menu is open it is the topmost local UI: navigation
+  presses send no PetLink events and light no dots; pushed
+  moods/postcards arriving mid-menu wait underneath and show on
+  close. A battle starting mid-menu preempts it (the same
+  `Menu::preempt()` point approval mode and the dead mood will use
+  when they land).
+
 ## What's stubbed, and why
 
 - **Sound**: the board has *no buzzer*. The chart's RTTTL jingles are
@@ -292,11 +319,17 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   bytes). Built Dec 9, 2026: a failed battle search (45 s, nobody
   found) now lands as Grumpy for ~3.5 s before she settles back,
   instead of dropping straight back to rest (Marcus's desk-side
-  call). **This is the current build.** App-only twin:
-  `sera-vice-v3.3.1-st7789-app.bin` at 0x10000.
+  call). App-only twin: `sera-vice-v3.3.1-st7789-app.bin` at 0x10000.
+- `sera-vice-v3.4.0-st7789-dio40-full.bin` — **v3.4.0** (1,880,768
+  bytes). Built Dec 10, 2026: the menu sub-system — hold OK opens
+  it, battle search is its first entry (see "What's new in v3.4"
+  above). **This is the current build** (host-built; hardware
+  verification pending Marcus's flash). App-only twin:
+  `sera-vice-v3.4.0-st7789-app.bin` at 0x10000 — prefer that on a
+  provisioned unit, it keeps Wi-Fi/relay config and the pack.
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.3-st7789-dio40-full.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.4.0-st7789-dio40-full.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at
@@ -339,6 +372,8 @@ pip-venv esptool.
 - `src/petlink.h` — v3: NVS config + provisioning console, Wi-Fi
   state machine, and the PetLink WebSocket client (hello / heartbeat
   / events / mood.ack out; mood.set / mood.clear / status.get in)
+- `src/battle.h` — v3.3: BLE battle search + sprite script
+- `src/menu.h` — v3.4: the menu sub-system + entry registration API
 - `src/jingles.h` — chart RTTTL data + the (currently silent) player
 - `src/board_pins.h` — every pin, with its source
 - `partitions.csv` — v2 flash layout (see the partition map above)

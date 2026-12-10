@@ -274,6 +274,19 @@ inline bool drawFrame(TFT_eSPI& tft, uint8_t moodIndex) {
   return drawExtraFrame(tft, moodIndex);
 }
 
+// Stage a frame's raw pixels into a caller buffer (FRAME_BYTES) for
+// callers that transform before display - the menu's dimmed
+// background (menu.h / drawMenuBackground in main.cpp) is the first.
+// Pixels are exactly as stored in the pack: RGB565, HIGH byte first
+// (see the format note at the top), which is also the byte order
+// TFT_eSprite RAM uses, so a frame can be read straight into a
+// sprite's buffer and pushed back out unchanged.
+inline bool readFrame(uint8_t frameIndex, uint16_t* buf) {
+  if (!g_active || frameIndex >= g_frameCount || !buf) return false;
+  return esp_partition_read(g_part, g_offsets[frameIndex], buf,
+                            FRAME_BYTES) == ESP_OK;
+}
+
 inline uint8_t frameCount() { return g_frameCount; }
 
 // True when the pack carries the standard extras layout far enough
