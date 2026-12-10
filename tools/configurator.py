@@ -4,16 +4,24 @@
 Replaces miniterm + typed serial incantations for setup and
 maintenance of an OpenPET pet (ESP32-S3 reference build):
 
-  * serial monitor (log view + send box, mood letters as buttons)
-  * configuration form -> the one-shot `>config={...}` JSON the
-    v3.1+ firmware already speaks (Wi-Fi, relay URL, device id/key)
-  * theme pack upload - streams an SRPK .pack.bin over the port
-  * ROM upload - esptool flashing with the board rules baked in
+  * Connect tab - serial port picker + monitor (log view + send
+    box, mood letters as buttons)
+  * Configure tab - configuration form -> the one-shot
+    `>config={...}` JSON the v3.1+ firmware already speaks
+    (Wi-Fi, relay URL, device id/key)
+  * Theme Packs tab - streams an SRPK .pack.bin over the port
+    (viewer/editor are future work, see ../configurator-design.md)
+  * Firmware tab - esptool flashing with the board rules baked in
     (chip esp32s3; app image at 0x10000 keeps provisioning; full
     image at 0x0 behind an explicit "wipes provisioning" toggle;
-    DIO/40MHz for merged images; --no-stub for broken esptools)
-  * storage panel - the device's flash layout as one horizontal
-    bar, parsed from the project's partitions.csv
+    DIO/40MHz for merged images; --no-stub for broken esptools),
+    the device-name field (boot splash subtitle, firmware
+    v3.4.2+), and the plugin checkbox panel (build-time modules
+    per ../plugin-system-design.md)
+  * storage bar pinned at the bottom of the window, visible on
+    every tab - the flash layout from partitions.csv, updating
+    live as ROM / pack / plugin selections change, with the
+    projected app size and over-budget warnings
 
 Bare-minimum rule (see ../configurator-design.md): ONE real
 dependency, pyserial. UI is stdlib tkinter. Flashing shells out to
@@ -89,6 +97,38 @@ FIXED_REGIONS = [
 ]
 
 # Canvas colors per segment kind/name: (fill, used-fill).
+# Plugin panel (../plugin-system-design.md, direction set
+# 2026-12-09): the base ROM is always compiled in and shown
+# locked; modules are checkboxes. Sizes are the module's own
+# code only - shared subsystems (BLE stack, PetLink, mood
+# engine) are base and never charged to a module.
+BASE_FEATURES = [
+    "PetLink (agent link)",
+    "BLE subsystem",
+    "Buzzer / audio",
+    "Mood engine + mood map",
+    "Postcards",
+]
+# size_est: bytes the module adds to the app image.
+# included_now: compiled into the current release firmware, so
+# the projection anchors on the selected ROM and only charges
+# the delta. Battles was measured from the v3.4.2 ELF symbol
+# table (~6.8 KB of Battle:: code); Alarm/Approval are unbuilt
+# and their numbers are estimates, labeled as such in the UI.
+MODULES = [
+    {"key": "battles", "label": "Battles", "size_est": 7000,
+     "included_now": True,
+     "note": "measured from firmware symbols"},
+    {"key": "alarm", "label": "Alarm clock", "size_est": 8000,
+     "included_now": False, "note": "estimate, not built yet"},
+    {"key": "approval", "label": "Approval token", "size_est": 6000,
+     "included_now": False, "note": "estimate, not built yet"},
+]
+# Projection anchor when no ROM file is selected: the current
+# release app image size. Update per release; the UI labels it.
+DEFAULT_APP_ANCHOR = 1820400   # sera-vice-v3.4.2-st7789-app.bin
+DEFAULT_APP_ANCHOR_LABEL = "v3.4.2 release"
+
 SEGMENT_COLORS = {
     "fixed":     ("#8d9db6", "#5f718f"),
     "nvs":       ("#7fb069", "#4e7d3a"),
@@ -169,11 +209,20 @@ class Segment:
     offset: int
     size: int
     kind: str                      # fixed | nvs | phy | app | themepack | gap | other
-    used: object = None            # bytes used, or None when unknowable
+    used: object = None            # bytes used (clamped to size)
+    used_requested: object = None  # bytes asked for, before clamping
 
     @property
     def end(self):
         return self.offset + self.size
+
+    @property
+    def over(self):
+        """True when the requested used bytes exceed the segment -
+        the over-budget state the bar paints red. Clamping `used`
+        for the fill width must never hide this."""
+        return (self.used_requested is not None
+                and self.used_requested > self.size)
 
 
 def _segment_kind(part):
@@ -212,9 +261,12 @@ def build_segments(partitions, flash_total, used_by_kind=None):
             offset = cursor
             if size <= 0:
                 continue
+        used_requested = None
         if used is not None:
-            used = max(0, min(int(used), size))
-        segments.append(Segment(name, offset, size, kind, used))
+            used_requested = int(used)
+            used = max(0, min(used_requested, size))
+        segments.append(Segment(name, offset, size, kind, used,
+                                used_requested))
         cursor = offset + size
     if cursor < flash_total:
         segments.append(Segment("unallocated", cursor,
@@ -305,7 +357,7 @@ def validate_pack(data):
 # (src/petlink.h handleProvisionLine).
 # ---------------------------------------------------------------------
 def build_config_line(ssid="", password="", relay_url="",
-                      device_id="", device_key=""):
+                      device_id="", device_key="", device_name=""):
     """The one-shot >config={...} line (any subset of fields)."""
     doc = {}
     if ssid:
@@ -317,6 +369,8 @@ def build_config_line(ssid="", password="", relay_url="",
         doc["device_id"] = device_id
     if device_key:
         doc["device_key"] = device_key
+    if device_name:
+        doc["device_name"] = device_name
     if not doc:
         return ""
     return ">config=" + json.dumps(doc, separators=(",", ":"))
@@ -360,6 +414,35 @@ def build_flash_command(esptool_argv, port, image_path, full=False,
         cmd.append(APP_ADDRESS)
     cmd.append(str(image_path))
     return cmd
+
+
+def projected_app_size(anchor_size, selected_keys):
+    """Estimated app size with the selected modules compiled in.
+
+    The anchor is a real app image (selected ROM, or the current
+    release) which already includes the modules flagged
+    included_now; the projection only charges the delta between
+    the selection and that baseline. Estimate, not a compile -
+    the UI says so wherever this number appears."""
+    delta = 0
+    for mod in MODULES:
+        selected = mod["key"] in selected_keys
+        if selected and not mod["included_now"]:
+            delta += mod["size_est"]
+        elif not selected and mod["included_now"]:
+            delta -= mod["size_est"]
+    return max(0, int(anchor_size) + delta)
+
+
+def parse_device_name_status(text):
+    """Pull the device name out of a >link_status reply chunk.
+
+    Firmware prints: [link] device_name: <name>[ (derived)]
+    Returns the name, or None when the chunk has no such line."""
+    import re
+    m = re.search(r"\[link\] device_name: (.+?)"
+                  r"(?: \(derived\))?\r?$", text, re.MULTILINE)
+    return m.group(1).strip() if m else None
 
 
 # ---------------------------------------------------------------------
@@ -613,47 +696,53 @@ class ConfiguratorApp:
             self.settings.setdefault(key, value)
         self.busy = False            # an upload/flash owns the port
         self._port_values = []       # device strings behind the combo
+        self.segments = []
+        self.projected_app = None    # estimated app size w/ plugins
+        self._storage_dirty = False
+        self._want_device_name = False  # parse next link_status reply
+        self._log_tail = ""          # partial line for status parsing
 
-        # All panels live in one scrollable column, so every panel
-        # stays reachable on short screens (the stack is ~1100 px).
-        outer = ttk.Frame(root)
-        outer.pack(fill="both", expand=True)
-        scroll_canvas = tk.Canvas(outer, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(outer, orient="vertical",
-                                  command=scroll_canvas.yview)
-        scroll_canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        scroll_canvas.pack(side="left", fill="both", expand=True)
-        inner = ttk.Frame(scroll_canvas)
-        window_id = scroll_canvas.create_window((0, 0), window=inner,
-                                                anchor="nw")
-        inner.bind("<Configure>", lambda _e: scroll_canvas.configure(
-            scrollregion=scroll_canvas.bbox("all")))
-        scroll_canvas.bind("<Configure>", lambda e: scroll_canvas
-                           .itemconfigure(window_id, width=e.width))
+        # Tabs on top, storage bar pinned at the bottom of the
+        # window (Marcus, 2026-12-10): the bar is needed on every
+        # page - pack size vs themepack partition, firmware/plugins
+        # vs app partition - so it never hides behind a tab. It
+        # updates live from any tab's selections.
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True, padx=4, pady=4)
+        tab_connect = ttk.Frame(self.notebook)
+        tab_configure = ttk.Frame(self.notebook)
+        tab_packs = ttk.Frame(self.notebook)
+        tab_firmware = ttk.Frame(self.notebook)
+        self.notebook.add(tab_connect, text="Connect")
+        self.notebook.add(tab_configure, text="Configure")
+        self.notebook.add(tab_packs, text="Theme Packs")
+        self.notebook.add(tab_firmware, text="Firmware")
 
-        def _wheel(event):
-            if event.num == 4:       # Linux scroll up
-                scroll_canvas.yview_scroll(-3, "units")
-            elif event.num == 5:     # Linux scroll down
-                scroll_canvas.yview_scroll(3, "units")
-            else:                    # Windows / macOS MouseWheel
-                scroll_canvas.yview_scroll(
-                    int(-event.delta / 120) * 3, "units")
-        root.bind_all("<MouseWheel>", _wheel)
-        root.bind_all("<Button-4>", _wheel)
-        root.bind_all("<Button-5>", _wheel)
+        self._build_port_panel(tab_connect)
+        self._build_monitor_panel(tab_connect)
+        self._build_config_panel(tab_configure)
+        self._build_pack_panel(tab_packs)
+        self._build_flash_panel(tab_firmware)
+        self._build_device_name_panel(tab_firmware)
+        self._build_plugin_panel(tab_firmware)
+        self._build_storage_frame(root)
 
-        self._build_port_panel(inner)
-        self._build_monitor_panel(inner)
-        self._build_config_panel(inner)
-        self._build_pack_panel(inner)
-        self._build_flash_panel(inner)
-        self._build_storage_panel(inner)
+        # Live storage updates: any selection that changes a size
+        # redraws the pinned bar. (The old panel only recomputed
+        # on its Reload button, and the ROM/pack pickers wrote to
+        # different variables than the storage panel read - so the
+        # bar never visibly changed. One source of truth now: the
+        # Firmware tab's ROM field and the Theme Packs tab's pack
+        # field feed the bar directly.)
+        for var in (self.rom_var, self.pack_var, self.csv_var,
+                    self.flash_mode):
+            var.trace_add("write", lambda *_a: self._queue_storage())
+        for var in self.plugin_vars.values():
+            var.trace_add("write", lambda *_a: self._queue_storage())
 
         self.refresh_ports()
         self.refresh_esptool_status()
-        self.reload_storage()
+        self.update_storage()
         self.root.after(60, self._poll_events)
         self.root.after(2000, self._auto_refresh_ports)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -738,7 +827,7 @@ class ConfiguratorApp:
     # -----------------------------------------------------------------
     def _build_monitor_panel(self, parent):
         frame = ttk.LabelFrame(parent, text="Serial monitor")
-        frame.pack(fill="x", padx=8, pady=4)
+        frame.pack(fill="both", expand=True, padx=8, pady=4)
         self.log_text = tk.Text(frame, height=12, wrap="word",
                                 state="disabled",
                                 font=("TkFixedFont", 10))
@@ -865,7 +954,8 @@ class ConfiguratorApp:
             ssid=first_ssid, password=first_pass,
             relay_url=self.config_vars["relay_url"].get().strip(),
             device_id=self.config_vars["device_id"].get().strip(),
-            device_key=self.config_vars["device_key"].get().strip())
+            device_key=self.config_vars["device_key"].get().strip(),
+            device_name=self.device_name_var.get().strip()[:24])
         lines = ([line] if line else [])
         for ssid, password in rows[1:]:
             lines += build_wifi_pair_lines(ssid, password)
@@ -921,6 +1011,11 @@ class ConfiguratorApp:
         self.pack_progress.pack(fill="x", padx=6, pady=(0, 2))
         self.pack_status = ttk.Label(frame, text="")
         self.pack_status.pack(anchor="w", padx=6, pady=(0, 4))
+        ttk.Label(parent, text="Pack viewer/editor are future work "
+                               "(see configurator-design.md v2 notes). "
+                               "The selected pack's size shows in the "
+                               "storage bar below.",
+                  wraplength=900).pack(anchor="w", padx=8, pady=4)
 
     def _browse(self, var, setting_key, filetypes):
         chosen = filedialog.askopenfilename(filetypes=filetypes)
@@ -1013,6 +1108,107 @@ class ConfiguratorApp:
         self.flash_status = ttk.Label(frame, text="")
         self.flash_status.pack(anchor="w", padx=6, pady=(0, 4))
 
+    # -----------------------------------------------------------------
+    # Firmware tab - device name (boot splash subtitle, v3.4.2+)
+    # -----------------------------------------------------------------
+    def _build_device_name_panel(self, parent):
+        frame = ttk.LabelFrame(
+            parent, text="Device name (boot splash subtitle)")
+        frame.pack(fill="x", padx=8, pady=4)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=4)
+        ttk.Label(row, text="Name:", width=14).pack(side="left")
+        self.device_name_var = tk.StringVar(
+            value=self.settings.get("device_name", ""))
+        ttk.Entry(row, textvariable=self.device_name_var,
+                  width=28).pack(side="left")
+        ttk.Button(row, text="Send to device",
+                   command=self.send_device_name).pack(
+                       side="left", padx=4)
+        ttk.Button(row, text="Read from device",
+                   command=self.read_device_name).pack(side="left")
+        self.device_name_status = ttk.Label(row, text="")
+        self.device_name_status.pack(side="left", padx=8)
+        ttk.Label(frame, text="Shown under \"OpenPET\" on the boot "
+                              "splash. Empty = derived from the "
+                              "device ID. Also sent with the "
+                              "Configure tab's config line when "
+                              "filled in.",
+                  wraplength=900).pack(anchor="w", padx=6, pady=(0, 4))
+
+    def send_device_name(self):
+        if not self.serial_mgr.is_open:
+            self._log("\n[not connected - connect the monitor "
+                      "first]\n")
+            return
+        name = self.device_name_var.get().strip()[:24]
+        self.settings["device_name"] = name
+        save_settings(self.settings)
+        self.send_text(">device_name=" + name, newline=True)
+        self.device_name_status.config(
+            text="sent - takes effect on next boot")
+
+    def read_device_name(self):
+        if not self.serial_mgr.is_open:
+            self._log("\n[not connected - connect the monitor "
+                      "first]\n")
+            return
+        self._want_device_name = True
+        self.send_text(">link_status", newline=True)
+        self.device_name_status.config(text="asking the device...")
+
+    # -----------------------------------------------------------------
+    # Firmware tab - plugin checkboxes (build-time modules)
+    # -----------------------------------------------------------------
+    def _build_plugin_panel(self, parent):
+        frame = ttk.LabelFrame(
+            parent, text="Plugins (build-time modules)")
+        frame.pack(fill="x", padx=8, pady=4)
+        saved = self.settings.get("plugins", {})
+        self.plugin_vars = {}
+        ttk.Label(frame, text="Base ROM (always included):",
+                  font=("TkDefaultFont", 9, "bold")).pack(
+                      anchor="w", padx=6, pady=(4, 0))
+        base_row = ttk.Frame(frame)
+        base_row.pack(fill="x", padx=6)
+        for i, name in enumerate(BASE_FEATURES):
+            # A checkmark label, not a disabled checkbutton: some
+            # themes render disabled checkbuttons with no visible
+            # check, which reads as "off" - the opposite of locked-on.
+            ttk.Label(base_row, text="\u2713 " + name,
+                      foreground="#444444").grid(
+                          row=i // 3, column=i % 3,
+                          sticky="w", padx=4)
+        ttk.Label(frame, text="Modules:",
+                  font=("TkDefaultFont", 9, "bold")).pack(
+                      anchor="w", padx=6, pady=(6, 0))
+        for mod in MODULES:
+            var = tk.BooleanVar(
+                value=saved.get(mod["key"], mod["included_now"]))
+            self.plugin_vars[mod["key"]] = var
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=6)
+            ttk.Checkbutton(
+                row, text="%s  (~%s)" % (mod["label"],
+                                         fmt_bytes(mod["size_est"])),
+                variable=var).pack(side="left")
+            ttk.Label(row, text=mod["note"]
+                      + ("; in current firmware"
+                         if mod["included_now"] else ""),
+                      foreground="#555555").pack(side="left", padx=4)
+        # Honesty label: projection only, no compile yet. Never
+        # imply the flashed ROM reflects these checkboxes.
+        ttk.Label(frame, text="Projected size in the storage bar "
+                              "below is an estimate. Selecting "
+                              "modules does not yet compile a "
+                              "custom ROM - the ROM builder compile "
+                              "step is coming; flashing writes the "
+                              "file selected above, unchanged.",
+                  wraplength=900).pack(anchor="w", padx=6, pady=4)
+
+    def selected_plugins(self):
+        return {k for k, v in self.plugin_vars.items() if v.get()}
+
     def _flash_mode_changed(self):
         full = self.flash_mode.get() == "full"
         self.wipe_check.config(state="normal" if full else "disabled")
@@ -1072,12 +1268,15 @@ class ConfiguratorApp:
                          daemon=True).start()
 
     # -----------------------------------------------------------------
-    # Panel 6 - storage visualizer
+    # Storage bar - pinned at the bottom of the window, visible on
+    # every tab (Marcus, 2026-12-10). Live-updates from the ROM
+    # selection (Firmware tab), pack selection (Theme Packs tab)
+    # and plugin checkboxes (Firmware tab).
     # -----------------------------------------------------------------
-    def _build_storage_panel(self, parent):
+    def _build_storage_frame(self, parent):
         frame = ttk.LabelFrame(
-            parent, text="Storage - flash layout (from partitions.csv)")
-        frame.pack(fill="x", padx=8, pady=4)
+            parent, text="Storage - flash layout (live)")
+        frame.pack(fill="x", side="bottom", padx=8, pady=(0, 8))
 
         ctl = ttk.Frame(frame)
         ctl.pack(fill="x", padx=6, pady=4)
@@ -1089,7 +1288,8 @@ class ConfiguratorApp:
         ttk.Button(ctl, text="Browse...",
                    command=lambda: self._browse(
                        self.csv_var, "csv_path",
-                       [("Partition table", "*.csv"), ("All files", "*")])
+                       [("Partition table", "*.csv"),
+                        ("All files", "*")])
                    ).pack(side="left")
         ttk.Label(ctl, text="Flash size:").pack(side="left", padx=8)
         self.flash_sizes = {"2 MB": 2 * 1024 * 1024,
@@ -1104,73 +1304,134 @@ class ConfiguratorApp:
             width=7, values=list(self.flash_sizes))
         size_combo.pack(side="left")
         size_combo.bind("<<ComboboxSelected>>",
-                        lambda _e: self.reload_storage())
+                        lambda _e: self.update_storage())
+        ttk.Button(ctl, text="Reload",
+                   command=self.update_storage).pack(
+                       side="left", padx=8)
 
-        row2 = ttk.Frame(frame)
-        row2.pack(fill="x", padx=6, pady=2)
-        ttk.Label(row2, text="App .bin:").pack(side="left")
-        self.fwbin_var = tk.StringVar(
-            value=self.settings.get("firmware_bin", ""))
-        ttk.Entry(row2, textvariable=self.fwbin_var, width=44).pack(
-            side="left", padx=4)
-        ttk.Button(row2, text="Browse...",
-                   command=lambda: self._browse(
-                       self.fwbin_var, "firmware_bin",
-                       [("Firmware image", "*.bin"), ("All files", "*")])
-                   ).pack(side="left")
-        ttk.Label(row2, text="Pack .bin:").pack(side="left", padx=8)
-        self.packbin_var = tk.StringVar(
-            value=self.settings.get("pack_path", ""))
-        ttk.Entry(row2, textvariable=self.packbin_var, width=36).pack(
-            side="left", padx=4)
-        ttk.Button(row2, text="Browse...",
-                   command=lambda: self._browse(
-                       self.packbin_var, "pack_path",
-                       [("SRPK pack", "*.pack.bin"), ("All files", "*")])
-                   ).pack(side="left")
-        ttk.Button(row2, text="Reload",
-                   command=self.reload_storage).pack(side="left", padx=8)
-
-        self.storage_canvas = tk.Canvas(frame, height=118,
+        self.storage_canvas = tk.Canvas(frame, height=112,
                                         highlightthickness=0)
-        self.storage_canvas.pack(fill="x", padx=6, pady=4)
+        self.storage_canvas.pack(fill="x", padx=6, pady=2)
         self.storage_canvas.bind("<Configure>",
                                  lambda _e: self.draw_storage())
-        self.storage_legend = tk.Text(frame, height=7, wrap="none",
+        self.storage_summary = ttk.Label(
+            frame, text="", font=("TkDefaultFont", 9, "bold"),
+            wraplength=960)
+        self.storage_summary.pack(anchor="w", padx=6)
+        self.storage_legend = tk.Text(frame, height=8, wrap="none",
                                       state="disabled",
                                       font=("TkFixedFont", 9))
-        self.storage_legend.pack(fill="x", padx=6, pady=(0, 6))
-        self.segments = []
+        self.storage_legend.pack(fill="x", padx=6, pady=(2, 6))
 
-    def reload_storage(self):
+    def _queue_storage(self):
+        """Coalesce bursts of trace callbacks into one redraw."""
+        if not self._storage_dirty:
+            self._storage_dirty = True
+            self.root.after_idle(self._run_queued_storage)
+
+    def _run_queued_storage(self):
+        self._storage_dirty = False
+        self.update_storage()
+
+    def _selected_file_size(self, var):
+        path = var.get().strip()
+        if path and Path(path).exists():
+            return Path(path).stat().st_size
+        return None
+
+    def update_storage(self):
         csv_path = self.csv_var.get().strip()
         self.settings["csv_path"] = csv_path
         self.settings["flash_size_label"] = self.flash_size_var.get()
+        self.settings["plugins"] = {
+            k: bool(v.get()) for k, v in self.plugin_vars.items()}
         save_settings(self.settings)
         try:
             partitions = parse_partitions_csv(csv_path)
         except Exception as exc:
             self.segments = []
-            self._set_legend("could not read %s: %s" % (csv_path, exc))
+            self.projected_app = None
+            self.storage_summary.config(
+                text="could not read %s: %s" % (csv_path, exc),
+                foreground="#b00020")
+            self._set_legend("")
             self.draw_storage()
             return
+
+        # App used = the ROM selected on the Firmware tab. A full
+        # image carries bootloader+table in its first 0x10000, so
+        # its app portion is the rest.
+        rom_size = self._selected_file_size(self.rom_var)
+        app_used = None
+        if rom_size is not None:
+            app_used = rom_size
+            if (self.flash_mode.get() == "full"
+                    and rom_size > 0x10000):
+                app_used = rom_size - 0x10000
+        anchor = app_used if app_used is not None \
+            else DEFAULT_APP_ANCHOR
+        self.projected_app = projected_app_size(
+            anchor, self.selected_plugins())
+        pack_used = self._selected_file_size(self.pack_var)
+
         used = {}
-        fw = self.fwbin_var.get().strip()
-        if fw and Path(fw).exists():
-            used["app"] = Path(fw).stat().st_size
-        pack = self.packbin_var.get().strip()
-        if pack and Path(pack).exists():
-            used["themepack"] = Path(pack).stat().st_size
+        if app_used is not None:
+            used["app"] = app_used
+        if pack_used is not None:
+            used["themepack"] = pack_used
         total = self.flash_sizes.get(self.flash_size_var.get(),
                                      4 * 1024 * 1024)
         self.segments = build_segments(partitions, total, used)
+
+        by_kind = {s.kind: s for s in self.segments}
+        app_seg = by_kind.get("app")
+        pack_seg = by_kind.get("themepack")
+        parts = []
+        warn = False
+        if app_seg is not None:
+            if app_used is not None:
+                parts.append(
+                    "App: %s selected of %s (%s free)"
+                    % (fmt_bytes(app_used), fmt_bytes(app_seg.size),
+                       fmt_bytes(app_seg.size - app_used)))
+            else:
+                parts.append("App: no ROM selected (anchor %s, %s)"
+                             % (fmt_bytes(DEFAULT_APP_ANCHOR),
+                                DEFAULT_APP_ANCHOR_LABEL))
+            headroom = app_seg.size - self.projected_app
+            parts.append(
+                "Projected with plugins: %s estimated (%s %s)"
+                % (fmt_bytes(self.projected_app),
+                   fmt_bytes(abs(headroom)),
+                   "headroom" if headroom >= 0 else "OVER BUDGET"))
+            if headroom < 0 or app_seg.over:
+                warn = True
+        if pack_seg is not None:
+            if pack_used is not None:
+                parts.append(
+                    "Pack: %s of %s (%s free)"
+                    % (fmt_bytes(pack_used),
+                       fmt_bytes(pack_seg.size),
+                       fmt_bytes(pack_seg.size - pack_used)))
+                if pack_seg.over:
+                    parts.append("PACK OVER BUDGET")
+                    warn = True
+            else:
+                parts.append("Pack: none selected")
+        self.storage_summary.config(
+            text="  ·  ".join(parts),
+            foreground="#b00020" if warn else "")
+
         lines = []
         for seg in self.segments:
             line = "%-16s 0x%06X  %8s total" % (
                 seg.name, seg.offset, fmt_bytes(seg.size))
-            if seg.used is not None:
+            if seg.used_requested is not None:
                 line += ", %s used, %s free" % (
-                    fmt_bytes(seg.used), fmt_bytes(seg.size - seg.used))
+                    fmt_bytes(seg.used_requested),
+                    fmt_bytes(seg.size - seg.used_requested))
+                if seg.over:
+                    line += "  <-- OVER"
             lines.append(line)
         self._set_legend("\n".join(lines))
         self.draw_storage()
@@ -1190,7 +1451,7 @@ class ConfiguratorApp:
         total = sum(s.size for s in self.segments)
         margin = 8
         avail = width - 2 * margin
-        bar_y0, bar_h = 46, 44
+        bar_y0, bar_h = 40, 40
         small_font = tk.font.Font(family="TkDefaultFont", size=8)
         offset_font = tk.font.Font(family="TkDefaultFont", size=7)
 
@@ -1213,14 +1474,16 @@ class ConfiguratorApp:
                 widths.append(r - fixed * (r / big_total
                                             if big_total else 0))
 
-        # Draw the segments themselves, collecting the tiny ones for
-        # the label pass below.
+        # Draw the segments themselves, collecting the tiny ones
+        # for the label pass below.
         small = []  # (center_x, text)
         x = float(margin)
         last_offset_right = -1.0
         for seg, w in zip(self.segments, widths):
             fill, used_fill = SEGMENT_COLORS.get(
                 seg.kind, SEGMENT_COLORS["other"])
+            if seg.over:
+                used_fill = "#c62828"
             canvas.create_rectangle(x, bar_y0, x + w, bar_y0 + bar_h,
                                     fill=fill, outline="#444444")
             if seg.used:
@@ -1228,22 +1491,42 @@ class ConfiguratorApp:
                 canvas.create_rectangle(x, bar_y0, x + uw,
                                         bar_y0 + bar_h,
                                         fill=used_fill, outline="")
+            # Projected app size (plugins) as an overlay: a hatched
+            # extension past the selected ROM, or a marker line
+            # when the projection is smaller. Red past the edge.
+            if seg.kind == "app" and self.projected_app:
+                pw = w * self.projected_app / float(seg.size)
+                if pw > (w * (seg.used or 0) / float(seg.size)):
+                    over = self.projected_app > seg.size
+                    canvas.create_rectangle(
+                        x + w * (seg.used or 0) / float(seg.size),
+                        bar_y0, x + min(pw, w), bar_y0 + bar_h,
+                        fill="#c62828" if over else "#90caf9",
+                        outline="", stipple="gray50")
+                canvas.create_line(x + min(pw, w), bar_y0 - 3,
+                                   x + min(pw, w), bar_y0 + bar_h + 3,
+                                   fill="#c62828"
+                                   if self.projected_app > seg.size
+                                   else "#1565c0", width=2)
+                canvas.create_text(
+                    x + min(pw, w), bar_y0 + bar_h + 20,
+                    text="projected %s" % fmt_bytes(
+                        self.projected_app),
+                    font=offset_font, fill="#1565c0")
             if w >= 74:
                 canvas.create_text(
-                    x + w / 2, bar_y0 + 14, text=seg.name,
+                    x + w / 2, bar_y0 + 13, text=seg.name,
                     font=("TkDefaultFont", 9, "bold"), fill="#111111")
                 sub = fmt_bytes(seg.size)
-                if seg.used is not None:
-                    sub += " · %s used" % fmt_bytes(seg.used)
-                canvas.create_text(x + w / 2, bar_y0 + 30, text=sub,
+                if seg.used_requested is not None:
+                    sub += " · %s used" % fmt_bytes(seg.used_requested)
+                canvas.create_text(x + w / 2, bar_y0 + 28, text=sub,
                                    font=("TkDefaultFont", 8),
                                    fill="#111111")
             else:
                 small.append((x + w / 2,
                               "%s (%s)" % (seg.name,
                                            fmt_bytes(seg.size))))
-            # Offset marker under the bar, skipped when it would
-            # collide with the previous one (the legend lists all).
             off_text = "0x%X" % seg.offset
             if x >= last_offset_right + 4:
                 canvas.create_text(x, bar_y0 + bar_h + 4, anchor="nw",
@@ -1252,16 +1535,13 @@ class ConfiguratorApp:
                 last_offset_right = x + offset_font.measure(off_text)
             x += w
 
-        # Tiny-segment labels: two rows above the bar. Each label
-        # wants to sit over its segment but is pushed right (never
-        # left past the margin, never over its row neighbour) when
-        # the cluster is crowded; a slanted leader line keeps the
-        # pointer honest.
+        # Tiny-segment labels: two rows above the bar, leader lines
+        # keep the pointer honest (see git history for rationale).
         rows = {0: [], 1: []}
         for i, item in enumerate(small):
             rows[i % 2].append(item)
         for row, items in rows.items():
-            ly = 6 if row == 0 else 22
+            ly = 4 if row == 0 else 20
             prev_right = float(margin)
             for center_x, text in items:
                 tw = small_font.measure(text)
@@ -1274,6 +1554,7 @@ class ConfiguratorApp:
                                    font=small_font, fill="#111111")
                 prev_right = left + tw + 6
 
+
     # -----------------------------------------------------------------
     # Event plumbing
     # -----------------------------------------------------------------
@@ -1284,6 +1565,20 @@ class ConfiguratorApp:
                 kind = event[0]
                 if kind == "log":
                     self._log(event[1])
+                    if self._want_device_name:
+                        self._log_tail += event[1]
+                        name = parse_device_name_status(
+                            self._log_tail)
+                        if name is not None:
+                            self._want_device_name = False
+                            self._log_tail = ""
+                            self.device_name_var.set(name)
+                            self.settings["device_name"] = name
+                            save_settings(self.settings)
+                            self.device_name_status.config(
+                                text="device reports: %s" % name)
+                        elif len(self._log_tail) > 8192:
+                            self._log_tail = self._log_tail[-2048:]
                 elif kind == "port":
                     if event[1] == "open":
                         self.connect_btn.config(text="Disconnect")
@@ -1419,6 +1714,43 @@ def run_selftest():
     check("fmt_bytes", fmt_bytes(0x1F0000) == "1.94 MB"
           and fmt_bytes(262240) == "256.1 KB")
 
+    # Plugin projection: anchor already includes Battles.
+    anchor = DEFAULT_APP_ANCHOR
+    check("projection baseline = anchor",
+          projected_app_size(anchor, {"battles"}) == anchor)
+    check("projection adds unbuilt modules",
+          projected_app_size(anchor, {"battles", "alarm", "approval"})
+          == anchor + 8000 + 6000)
+    check("projection subtracts deselected included module",
+          projected_app_size(anchor, set()) == anchor - 7000)
+    check("projection over-budget is representable",
+          projected_app_size(0x1F0000, {"battles", "alarm"})
+          > 0x1F0000)
+
+    # Over-budget segments keep the requested size visible.
+    over_segs = build_segments(parts, total,
+                               {"app": 0x1F0000 + 5000,
+                                "themepack": 0x100000 + 1})
+    oapp = [x for x in over_segs if x.kind == "app"][0]
+    otp = [x for x in over_segs if x.kind == "themepack"][0]
+    check("over-budget flagged, fill clamped",
+          oapp.over and otp.over and oapp.used == oapp.size
+          and oapp.used_requested == 0x1F0000 + 5000)
+
+    named = build_config_line(device_id="openpet-01",
+                              device_name="Seravice")
+    ndoc = json.loads(named[len(">config="):])
+    check("config line carries device_name",
+          ndoc == {"device_id": "openpet-01",
+                   "device_name": "Seravice"})
+    check("device name status parse",
+          parse_device_name_status(
+              "[link] device_name: Seravice (derived)\n")
+          == "Seravice"
+          and parse_device_name_status(
+              "[link] device_name: My Pet\n") == "My Pet"
+          and parse_device_name_status("nothing here") is None)
+
     print("SELFTEST %s (%d failure(s))"
           % ("OK" if not failures else "FAILED", len(failures)))
     return 1 if failures else 0
@@ -1433,9 +1765,33 @@ def run_smoke():
     app = ConfiguratorApp(root)
     root.update_idletasks()
     root.update()
-    print("SMOKE OK: window built, %d storage segments, serial=%s, "
-          "esptool=%s" % (len(app.segments), HAVE_SERIAL,
-                          find_esptool()))
+    tabs = [app.notebook.tab(i, "text")
+            for i in range(app.notebook.index("end"))]
+    assert tabs == ["Connect", "Configure", "Theme Packs",
+                    "Firmware"], tabs
+    assert app.storage_canvas.winfo_exists()
+    # Live storage: plugin toggle grows the projection, ROM
+    # selection moves the app used size - no Reload button needed.
+    before = app.projected_app
+    app.plugin_vars["alarm"].set(
+        not app.plugin_vars["alarm"].get())
+    root.update_idletasks()
+    root.update()
+    assert app.projected_app != before, (before, app.projected_app)
+    app_bin = (REPO_ROOT / "firmware-s3minipro"
+               / "sera-vice-v3.4.2-st7789-app.bin")
+    if app_bin.exists():
+        app.rom_var.set(str(app_bin))
+        root.update_idletasks()
+        root.update()
+        app_seg = [x for x in app.segments if x.kind == "app"][0]
+        assert app_seg.used_requested == app_bin.stat().st_size, \
+            (app_seg.used_requested, app_bin.stat().st_size)
+    print("SMOKE OK: tabs=%s, %d storage segments, projected=%s, "
+          "serial=%s, esptool=%s"
+          % (tabs, len(app.segments),
+             fmt_bytes(app.projected_app), HAVE_SERIAL,
+             find_esptool()))
     app.serial_mgr.close()
     root.destroy()
     return 0

@@ -101,3 +101,51 @@ friction undeniable.
 - Marcus's words for the editor's point: he has been suggesting
   graphics "completely blind" to their size — the viewer/editor pair
   plus the v1 storage bar close that loop.
+
+## Tabs + live storage bar + plugin panel (built 2026-12-10)
+
+Marcus's direction the same day, after the menu firmware landed:
+tab out the configurator's functions, make the storage bar
+actually work, and put plugin checkboxes where users can watch
+the size consequence in real time.
+
+- **Layout:** Connect (port + monitor) / Configure / Theme Packs
+  / Firmware (ROM upload + device name + plugin checkboxes).
+  The storage bar is **not** a tab and not Firmware-only: it is
+  pinned in a frame at the bottom of the window, visible on
+  every tab, because each page needs it (pack vs themepack
+  partition, firmware/plugins vs app partition). Marcus's
+  refinement, superseding the first sketch that put storage on
+  the Firmware tab.
+- **Storage-bar root cause:** the bar only recomputed on its own
+  Reload button / flash-size change, and the ROM and pack
+  pickers wrote to *different variables* than the storage panel
+  read (duplicate file fields). Selecting files therefore never
+  changed the bar — Marcus: "I have not seen anything change
+  inside that bar chart." Fix: one source of truth (the Firmware
+  tab's ROM field, the Theme Packs tab's pack field) with trace
+  callbacks into a single `update_storage()`, plus over-budget
+  state kept visible (used bytes are no longer silently clamped
+  away; the segment records requested vs clamped and paints
+  red).
+- **Plugin panel:** base features (PetLink, BLE, buzzer/audio,
+  mood map, postcards) shown locked-on; modules Battles / Alarm
+  clock / Approval token as checkboxes per
+  plugin-system-design.md. Battles' size (~7 KB) is measured
+  from the v3.4.2 ELF symbol table; Alarm (~8 KB) and Approval
+  (~6 KB) are labeled estimates. Projection anchors on the
+  selected ROM (or the current release size) and charges only
+  the delta from the modules already in that image.
+- **Honesty rule:** selecting modules does **not** compile a
+  custom ROM yet. The panel says so in plain text; the bar
+  labels the number "estimated"; flashing writes the selected
+  file unchanged. Next step when the ROM builder lands: invoke
+  the firmware build with module defines from this panel and
+  replace the projection with the real output size — the panel
+  and bar are already shaped for it.
+- **Device name** lives on the Firmware tab next to the flash
+  upload (Marcus): send/read over serial (`>device_name=`,
+  parsed back from `>link_status`), and it rides the Configure
+  tab's `>config={...}` line when filled in. Firmware contract
+  in firmware v3.4.2: NVS `device_name`, derived from device_id
+  when unset.
