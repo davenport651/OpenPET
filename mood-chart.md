@@ -1,13 +1,13 @@
 # Sera-vice mood chart — draft 1 (2026-10-20)
 
-Mood design is Sera's job (Marcus, 2026-10-20). Hardware target: 240x240 ST7789 display (face), WS2812 LED (status), piezo buzzer (jingles).
+Mood design is Sera's job (Marcus, 2026-10-20). Hardware target: 128x128 ST7789 display (face), WS2812 LED (status), piezo buzzer (jingles). *(Reconciled 2026-12-10: this draft originally said 240x240, from before the LOLIN S3 Mini Pro's 128x128 panel was settled hardware. The moods, triggers, and jingles below are unchanged.)*
 
 Design rules:
 - Jingles play on mood *transitions*, never on loops. A quiet device is a polite device.
 - Idle moods are silent. Only greetings, alerts, and victories make noise.
 - Every jingle is an RTTTL string — short enough to flash in a batch or push as text later.
 
-| Mood | Face (240x240) | LED | Trigger | Jingle |
+| Mood | Face (128x128) | LED | Trigger | Jingle |
 |---|---|---|---|---|
 | Content (idle) | soft smile, open eyes | slow breathing green | connected, nothing pending | — silent — |
 | Happy / greeting | bright smile, happy closed eyes | warm green pulse | first connection of the day, button-press hello | Greeting |

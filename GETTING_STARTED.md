@@ -163,11 +163,15 @@ On boot the device joins Wi-Fi, dials the relay, and introduces
 itself with a `hello` (device ID, firmware version, current mood).
 Your agent's relay client connects the same way, with the **agent
 key**. From there the agent can push a mood (`mood.set` — it holds
-for a while, then the device falls back to its own mood engine; any
-button press, shake, or pickup cancels the hold instantly), clear it,
-or ask for status. If the device is offline, the relay keeps only the
-newest command and only for ~120 seconds — a mood pushed at noon
-never pops up at 6 PM.
+for a while in its own layer, then the device falls back to its own
+mood engine), clear it, or ask for status. If the device is offline,
+the relay keeps only the newest command and only for ~120 seconds —
+a mood pushed at noon never pops up at 6 PM.
 
-Local interaction always wins. The link is a way for the agent to
-visit, not to drive.
+Local interaction borrows the screen, it doesn't cancel the visit:
+a button press, shake, or pickup shows the device's own reaction
+briefly, then the pushed mood returns until its hold expires, a new
+push replaces it, or the agent clears it. (Layered priority, ruled
+2026-12-03; earlier drafts of this page said local interaction
+cancelled the hold — that behavior is gone.) The link is a way for
+the agent to visit, not to drive.
