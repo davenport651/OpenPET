@@ -260,6 +260,40 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.6 — scanner watchdog, repeat battles hardened
+
+Built Dec 10, 2026, from Marcus's field report: with the serial
+monitor open (so the v3.4.5 stall is out of the picture), the
+first battle worked perfectly and subsequent attempts advertised
+searching but never dialled, timing out into grumpy.
+
+Not a v3.4.3/v3.4.4 regression: `src/battle.h` is byte-identical
+from v3.4.1 to v3.4.5 except the scan-heal rate-limit gate, and
+the listener log shows two battle wins minutes apart the same
+afternoon before a search failed — an intermittent scanner wedge
+latent since v3.4.1. The Arduino BLE library has several ways to
+silently stop reporting partners (its seen-address dedup map, its
+`m_stopped` flag set by the async scan-complete event, controller
+state after a connect/disconnect cycle) while the firmware's own
+`g_scanRunning` flag believed all was well, so the self-heal
+never fired. Full record: header comment in `src/battle.h`,
+failure 3.
+
+Fix, all in `src/battle.h`:
+
+- **`wantDuplicates=true`** on the scan callbacks — the library's
+  dedup map never gates discovery again (our callback already
+  guards on state, found-partner, and failed-peer cooldown).
+- **Self-heal checks the library's own `isScanning()`**, not just
+  our flag; a scanner that stopped under us is restarted after a
+  250 ms settle gap.
+- **Scan watchdog**: every 10 s of fruitless search the scanner
+  is stop/started to re-kick the controller, well inside the
+  45 s search window. Watch for `[battle] scan watchdog:` /
+  `[battle] scanner stopped under us` in the serial log — either
+  line during a search that then finds a partner is the wedge
+  being caught and cleared.
+
 ## What's new in v3.4.5 — serial must never stall the loop
 
 Built Dec 10, 2026, from Marcus's field report: battles perfect on
@@ -468,13 +502,23 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   (1,887,408 bytes, ends 0x1CCCB0). Built Dec 10, 2026: USB CDC
   TX timeout capped at 10 ms so serial logging can never stall
   the loop with the monitor closed (see "What's new in v3.4.5"
-  above). **This is the current build.**
+  above).
   App-only twin: `sera-vice-v3.4.5-st7789-app.bin`
   (1,821,872 bytes) at 0x10000 — prefer that on a provisioned
   unit.
 
+- `sera-vice-v3.4.6-st7789-dio40-full.bin` — **v3.4.6**
+  (1,887,840 bytes, ends 0x1CCE60). Built Dec 10, 2026: scanner
+  watchdog + duplicate advertisements accepted, so repeat
+  battles can't wedge on library scan state (see "What's new
+  in v3.4.6" above). Includes the v3.4.5 serial fix.
+  **This is the current build.**
+  App-only twin: `sera-vice-v3.4.6-st7789-app.bin`
+  (1,822,304 bytes) at 0x10000 — prefer that on a provisioned
+  unit.
+
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.5-st7789-app.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.6-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

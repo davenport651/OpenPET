@@ -51,6 +51,22 @@
 //     keeps that map across scans. So a partner seen once was
 //     invisible to every later search until reboot. Fix: every
 //     scan start clears results (is_continue=false).
+//  3. Even with that fix, repeat battles were intermittent
+//     (Dec 10 afternoon: two wins, then searches that advertised
+//     but never dialled, monitor open, every firmware version -
+//     battle.h was byte-identical across them, so no version
+//     regression; a latent scanner wedge). The library has
+//     several ways to silently stop reporting: its dedup map,
+//     its m_stopped flag (set by the async scan-complete event,
+//     after which results are discarded), and controller state
+//     after a connect/disconnect cycle - while our g_scanRunning
+//     flag believed all was well, so the self-heal never fired.
+//     Fix (v3.4.6): wantDuplicates=true so the dedup map never
+//     gates the callback at all (our callback already guards),
+//     a self-heal that checks the library's own isScanning(),
+//     and a watchdog that stop/starts the scanner every 10 s of
+//     fruitless search, re-kicking the controller well inside
+//     the 45 s search window.
 // =====================================================================
 #pragma once
 
@@ -178,6 +194,10 @@ unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
 unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
 bool g_scanRunning = false;     // our view of the scanner, for self-heal
+unsigned long g_scanStartedAt = 0;  // last successful scanStart()
+unsigned long g_scanRestartAt = 0;  // watchdog: restart scanner then
+const unsigned long SCAN_WATCHDOG_MS = 10000UL;   // fruitless-scan re-kick
+const unsigned long SCAN_RESTART_GAP_MS = 250UL;  // stop->start settle gap
 bool g_advConfigured = false;   // advertising payload built exactly once
 char g_lastFailAddr[20] = "";   // peer whose exchange just failed...
 unsigned long g_lastFailAt = 0;  // ...ignored briefly so we don't hammer it
@@ -232,7 +252,13 @@ inline void bleSetup() {
   g_infoChar->setValue(infoJson().c_str());
   svc->start();
   g_scan = BLEDevice::getScan();
-  g_scan->setAdvertisedDeviceCallbacks(new ScanCallbacks());
+  // wantDuplicates=TRUE (v3.4.6, header note failure 3): with
+  // false, the library records every seen address and never
+  // reports it again until results are cleared - one more piece
+  // of state that can silently eat a partner. Our callback
+  // already guards on state/g_found/cooldown, so duplicates cost
+  // nothing and the dedup map never gates discovery.
+  g_scan->setAdvertisedDeviceCallbacks(new ScanCallbacks(), true);
   g_scan->setActiveScan(true);
   g_scan->setInterval(120);
   g_scan->setWindow(60);  // 50% duty: leaves airtime for advertising
@@ -260,7 +286,11 @@ inline void advertisingStart() {
 inline void scanStart() {
   if (g_scanRunning) return;
   g_scanRunning = g_scan->start(0, nullptr, false);
-  if (!g_scanRunning) Serial.println("[battle] scan start FAILED");
+  if (g_scanRunning) {
+    g_scanStartedAt = millis();
+  } else {
+    Serial.println("[battle] scan start FAILED");
+  }
 }
 
 inline void scanStop() {
@@ -271,6 +301,7 @@ inline void scanStop() {
 
 inline void allStop() {
   if (!g_bleReady) return;
+  g_scanRestartAt = 0;  // no watchdog restart after we stop on purpose
   scanStop();
   g_server->getAdvertising()->stop();
 }
@@ -376,6 +407,7 @@ inline void toggleSearch() {
   }
   if (g_state != IDLE) return;
   bleSetup();
+  g_scanRestartAt = 0;    // fresh search; no stale watchdog restart
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
   g_peerId[0] = '\0';
@@ -497,19 +529,47 @@ inline void loop() {
       g_respondWaitAt = 0;
       scanStart();
     }
-    // Self-heal: searching, nobody found, nobody connected, not
-    // waiting to be dialled - the scanner should be running. (A
-    // peer that connected to our server and left without writing
-    // used to leave it stopped until the search timed out.)
-    // Rate-limited (v3.4.3): if scanStart() ever fails persistently,
-    // retrying + logging at loop rate would flood serial and churn
-    // the BLE stack for the whole search.
-    static unsigned long lastHealAt = 0;
-    if (!g_found && !g_connectPending && !g_respondWaitAt &&
-        !g_scanRunning && now - lastHealAt >= 500) {
-      lastHealAt = now;
-      Serial.println("[battle] scan was stopped - restarting it");
+    // Scanner self-heal + watchdog (header note, failure 3):
+    // searching, nobody found, nobody connected (that case
+    // returned above), not waiting to be dialled - the scanner
+    // should be running AND reporting. Three ways it can fail:
+    //  - stopped outright (a peer that connected to our server
+    //    and left without writing used to leave it stopped until
+    //    the search timed out): restart it, rate-limited so a
+    //    persistently failing start can't flood serial (v3.4.3).
+    //  - stopped under us: our flag says running, the library's
+    //    isScanning() says no (its async scan-complete event set
+    //    m_stopped, after which results are discarded). Restart
+    //    after a settle gap so the stop's completion event can't
+    //    land after the start and re-wedge it.
+    //  - running but wedged (controller state after a previous
+    //    encounter): every SCAN_WATCHDOG_MS of fruitless search,
+    //    stop/start to re-kick it, well inside the 45 s window.
+    bool wantScan = !g_found && !g_connectPending && !g_respondWaitAt;
+    if (wantScan && g_scanRestartAt &&
+        (long)(now - g_scanRestartAt) >= 0) {
+      g_scanRestartAt = 0;
       scanStart();
+    } else if (wantScan && !g_scanRestartAt) {
+      bool libScanning = g_scan->isScanning();
+      if (!g_scanRunning && !libScanning) {
+        static unsigned long lastHealAt = 0;
+        if (now - lastHealAt >= 500) {
+          lastHealAt = now;
+          Serial.println("[battle] scan was stopped - restarting it");
+          scanStart();
+        }
+      } else if (g_scanRunning && !libScanning) {
+        Serial.println("[battle] scanner stopped under us - restarting it");
+        g_scanRunning = false;
+        g_scanRestartAt = now + SCAN_RESTART_GAP_MS;
+      } else if (g_scanRunning &&
+                 now - g_scanStartedAt >= SCAN_WATCHDOG_MS) {
+        Serial.println("[battle] scan watchdog: no partner in 10s - "
+                       "restarting scanner");
+        scanStop();
+        g_scanRestartAt = now + SCAN_RESTART_GAP_MS;
+      }
     }
     if (g_connectPending) runConnect();
     return;
