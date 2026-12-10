@@ -501,8 +501,13 @@ inline void loop() {
     // waiting to be dialled - the scanner should be running. (A
     // peer that connected to our server and left without writing
     // used to leave it stopped until the search timed out.)
+    // Rate-limited (v3.4.3): if scanStart() ever fails persistently,
+    // retrying + logging at loop rate would flood serial and churn
+    // the BLE stack for the whole search.
+    static unsigned long lastHealAt = 0;
     if (!g_found && !g_connectPending && !g_respondWaitAt &&
-        !g_scanRunning) {
+        !g_scanRunning && now - lastHealAt >= 500) {
+      lastHealAt = now;
       Serial.println("[battle] scan was stopped - restarting it");
       scanStart();
     }

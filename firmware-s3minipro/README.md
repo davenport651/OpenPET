@@ -287,6 +287,20 @@ landing while her **write** never arrived. Two bugs, both in
   writing, a 3 s cooldown after a failed exchange, and serial
   logging at each exchange step.
 
+## What's new in v3.4.3 — menu navigation redraw fix
+
+Built Dec 10, 2026, after Marcus reported the device "feels a lot
+more slow" on v3.4.2. Audit of the v3.4.0–3.4.2 changes found no
+per-loop cost with the menu closed (menu/battle loops are
+state-gated; no new delays; device-name resolution is boot-only),
+but menu navigation was repainting the ENTIRE dimmed background
+on every left/right press — 32 KB pack-frame read, a 16k-pixel
+dim pass (~100k hardware divisions), and a fullscreen SPI push —
+just to move the highlight bar. Now the background paints once
+on open and navigation repaints only the panel; the dim math is
+multiply/shift. Also rate-limited the battle scan self-heal so a
+persistently failing scan start can't retry/log at loop rate.
+
 ## What's new in v3.4.2 — OpenPET splash, device name
 
 Built Dec 10, 2026 (Marcus's ruling the same day): the boot
@@ -387,14 +401,21 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 - `sera-vice-v3.4.2-st7789-dio40-full.bin` — **v3.4.2**
   (1,885,936 bytes). Built Dec 10, 2026: OpenPET splash +
   configurable device name (see "What's new in v3.4.2" above).
-  **This is the current build** (host-built; hardware
-  verification pending Marcus's flash). App-only twin:
+  App-only twin:
   `sera-vice-v3.4.2-st7789-app.bin` (1,820,400 bytes) at
   0x10000 — prefer that on a provisioned unit; NVS survives, so
   the splash derives the subtitle from the saved device_id.
 
+- `sera-vice-v3.4.3-st7789-dio40-full.bin` — **v3.4.3**
+  (1,885,936 bytes). Built Dec 10, 2026: menu navigation
+  panel-only redraw + division-free dim + scan self-heal rate
+  limit (see "What's new in v3.4.3" above). **This is the
+  current build.** App-only twin:
+  `sera-vice-v3.4.3-st7789-app.bin` (1,820,400 bytes) at
+  0x10000 — prefer that on a provisioned unit.
+
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.2-st7789-app.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.3-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

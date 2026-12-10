@@ -134,10 +134,15 @@ inline const char* rowLabel(int row) {
 // selection on a green highlight bar (the button-dot green). The
 // window scrolls to keep the selection visible when there are more
 // entries than rows; small triangles mark more above/below.
-inline void draw() {
+// withBackground=false repaints only the panel (navigation): the
+// dimmed face underneath doesn't change while the menu is open -
+// painting is suppressed elsewhere by design - so re-rendering it
+// per press (32 KB pack read + 16k-pixel dim + fullscreen push)
+// was pure lag between button and highlight. open() paints both.
+inline void draw(bool withBackground = true) {
   if (!g_tft) return;
   TFT_eSPI& tft = *g_tft;
-  if (g_drawBackground) g_drawBackground();
+  if (withBackground && g_drawBackground) g_drawBackground();
 
   const int total = totalRows();
   const int visible = total < VISIBLE_ROWS ? total : VISIBLE_ROWS;
@@ -233,7 +238,7 @@ inline void move(int dir) {
   } while (!rowEnabled(next));
   g_sel = next;
   g_lastActivityAt = millis();
-  draw();
+  draw(false);  // panel only; background already up (see draw())
 }
 
 // Centre press: run the selected entry. The menu closes (and the

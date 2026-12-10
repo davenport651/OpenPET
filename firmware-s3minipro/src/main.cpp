@@ -307,9 +307,12 @@ uint16_t dimPixel(uint16_t px) {
   int g = ((px >> 5) & 0x3F) << 2;
   int b = (px & 0x1F) << 3;
   int grey = (r * 77 + g * 150 + b * 29) >> 8;
-  r = (r + (grey - r) * 3 / 5) * 45 / 100;
-  g = (g + (grey - g) * 3 / 5) * 45 / 100;
-  b = (b + (grey - b) * 3 / 5) * 45 / 100;
+  // ~60% toward grey, then ~45% brightness - multiply/shift only:
+  // this runs per pixel (16k), and the divide form cost ~100k
+  // hardware divisions per menu open (v3.4.3).
+  r = (r + ((grey - r) * 154 >> 8)) * 115 >> 8;
+  g = (g + ((grey - g) * 154 >> 8)) * 115 >> 8;
+  b = (b + ((grey - b) * 154 >> 8)) * 115 >> 8;
   return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
