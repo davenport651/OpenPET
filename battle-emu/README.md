@@ -65,6 +65,26 @@ The outcome follows the firmware's documented stub rule — the
 initiator wins — until the real stat model replaces
 `resolveBattle()` on both sides.
 
+## Reading the log (Windows)
+
+Windows reports an `ABORTED` advertising status at startup and
+then `STARTED` a moment later — that sequence is normal noise,
+not a failure. The emu's self-healing is state-aware: a restart
+scheduled by the `ABORTED` checks the live status before firing
+and cancels itself (`advertising restart not needed - status is
+STARTED`) instead of calling `start_advertising()` into a working
+advertisement, which Windows punishes with
+`E_ILLEGAL_METHOD_CALL` and a dead advertisement.
+
+While waiting, the emu prints a proof-of-life line every ~15 s
+(`still waiting - advertising: STARTED (2)`) and repeats the
+status each time it sights the pet. If those lines say `STARTED`,
+the advertisement is on air and the pet should find it; if they
+say `ABORTED`/`STOPPED` with restart attempts failing, the radio
+is refusing and the pet never will. A successful encounter adds
+`read request:` / `write request:` lines with byte counts as the
+pet dials in, then `peer wrote its info:` and the battle banner.
+
 ## Knobs
 
 `--id`, `--hp/--atk/--spd/--def/--lvl` set the emu's info block.

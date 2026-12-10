@@ -83,6 +83,33 @@ def initiator_for(addr_a, addr_b):
     return a if a < b else b
 
 
+# GattServiceProviderAdvertisementStatus values (WinRT). Kept as
+# plain ints so the restart decision below is testable without
+# importing any BLE/WinRT module (see --selftest).
+ADV_CREATED, ADV_STOPPED, ADV_STARTED, ADV_ABORTED = 0, 1, 2, 3
+
+
+def advertising_needs_restart(status_value, want_advertising):
+    """The whole advertising state machine in one decision: restart
+    ONLY from a genuinely-down state (Stopped/Aborted) while the
+    server is supposed to be up. Started means leave it alone -
+    calling start_advertising() again raises E_ILLEGAL_METHOD_CALL
+    and knocks a working advertisement off the air (the Dec 10
+    field failure). Created means the first start is still in
+    flight; its status event will say how it landed."""
+    return bool(want_advertising) and status_value in (
+        ADV_STOPPED, ADV_ABORTED)
+
+
+def is_illegal_method_call(exc):
+    """True for WinRT E_ILLEGAL_METHOD_CALL (0x8000000E), which
+    start_advertising() raises when advertising is already started.
+    The winrt projection surfaces it as OSError with the HRESULT in
+    .winerror (and in args)."""
+    return (getattr(exc, "winerror", None) == -2147483634 or
+            -2147483634 in getattr(exc, "args", ()))
+
+
 def local_adapter_address():
     """Best-effort read of this machine's Bluetooth adapter address."""
     import glob
@@ -130,6 +157,10 @@ class BlessInfoServer:
             return self._info
         return bytes(self._char.value or b"")
 
+    def status_line(self):
+        """One-line proof-of-life for the waiting loop's log."""
+        return "advertising via bless (status not exposed)"
+
     async def start(self):
         try:
             from bless import (BlessServer, GATTAttributePermissions,
@@ -165,10 +196,13 @@ class WinRTInfoServer:
     create the provider, add one read/write characteristic, answer
     read/write requests dynamically from the request handlers."""
 
-    # Delay before re-calling start_advertising after an
-    # Aborted/Stopped status, so a radio that keeps refusing is
-    # retried at a human pace instead of in a tight loop.
+    # Advertising self-healing pacing: first retry after 1s,
+    # doubling to a 15s cap, giving up (loudly) after 10 attempts.
+    # A STARTED status resets the attempt counter - the counter
+    # only grows across consecutive failures.
     ADV_RESTART_DELAY_S = 1.0
+    ADV_RESTART_MAX_DELAY_S = 15.0
+    ADV_RESTART_MAX_ATTEMPTS = 10
 
     def __init__(self, info_bytes):
         self._value = bytes(info_bytes)
@@ -179,6 +213,7 @@ class WinRTInfoServer:
         self._want_advertising = False
         self._adv_restarts = 0
         self._adv_restart_pending = False
+        self._adv_status_value = None  # last status event seen
         self._adv_token = None
         self._read_token = None
         self._write_token = None
@@ -260,7 +295,8 @@ class WinRTInfoServer:
         adv_parameters.is_connectable = True
         self._adv_parameters = adv_parameters
         self._want_advertising = True
-        self._provider.start_advertising(adv_parameters)
+        self._call_start_advertising()
+        print(f"[emu] {self.status_line()}")
 
     async def stop(self):
         # Clear the flag first: the Stopped status our own
@@ -377,24 +413,87 @@ class WinRTInfoServer:
                 print(f"[emu] write deferral failed: {exc!r}")
 
     # -- advertising self-healing --------------------------------------
-    # Windows fires AdvertisementStatusChanged whenever advertising
-    # stops - including after a connection ends, and (as the first
-    # field run showed, ABORTED with error SUCCESS at startup) for
-    # reasons of its own. Whenever the status lands on Aborted or
-    # Stopped while the server is supposed to be up, start again.
-    # (The local GATT API surfaces no general peer-disconnect event
-    # to the provider; this status watch is what catches the
-    # post-disconnect case.)
+    # The state machine, and the field failure that shaped it:
+    #
+    # Windows fires AdvertisementStatusChanged on every transition,
+    # including a startup sequence of ABORTED (error SUCCESS)
+    # immediately followed by STARTED - the first start "aborts",
+    # then advertising comes up anyway. The Dec 9 self-heal
+    # scheduled a restart on that ABORTED and fired it 1s later
+    # without re-checking state; by then advertising was STARTED,
+    # so the redundant start_advertising() raised
+    # E_ILLEGAL_METHOD_CALL and knocked the working advertisement
+    # off the air. No further status event fired, so nothing ever
+    # healed it, and the pet searched in vain. (Dec 9's first run
+    # worked precisely because it had no restart logic.)
+    #
+    # Rules now:
+    #   * A status event only *schedules* a heal; the decision is
+    #     made at fire time from the provider's LIVE status
+    #     (advertising_needs_restart). STARTED at fire time means
+    #     the pending restart cancels itself, loudly.
+    #   * E_ILLEGAL_METHOD_CALL from start_advertising means
+    #     "already started" - success, not failure.
+    #   * After any attempt the resulting status is logged; if it
+    #     still isn't Started, another heal is scheduled with
+    #     backoff, capped, and giving up is logged too. No silent
+    #     bad states: status_line() is printed periodically while
+    #     waiting, so a retest log alone proves whether the
+    #     advertisement is on air.
+    #   * The local GATT API surfaces no general peer-disconnect
+    #     event; this status watch is also what catches advertising
+    #     stopping after a connection ends.
+
+    def _current_status_value(self):
+        """Live advertisement status as an int, or the last event's
+        value if the provider can't be asked."""
+        if self._provider is not None:
+            try:
+                return int(self._provider.advertisement_status)
+            except Exception:
+                pass
+        return self._adv_status_value
+
+    def _status_label(self, value):
+        names = {ADV_CREATED: "CREATED", ADV_STOPPED: "STOPPED",
+                 ADV_STARTED: "STARTED", ADV_ABORTED: "ABORTED"}
+        return f"{names.get(value, 'UNKNOWN')} ({value})"
+
+    def status_line(self):
+        """One-line proof-of-life for the waiting loop's log."""
+        if self._provider is None:
+            return "advertising: no provider (not started?)"
+        return (f"advertising: "
+                f"{self._status_label(self._current_status_value())}")
+
+    def _call_start_advertising(self):
+        """start_advertising() with the already-started case folded
+        into success. Returns True if the call was accepted (or
+        was redundant), False on a real failure."""
+        try:
+            self._provider.start_advertising(self._adv_parameters)
+            return True
+        except Exception as exc:
+            if is_illegal_method_call(exc):
+                print("[emu] start_advertising: already started "
+                      "(E_ILLEGAL_METHOD_CALL) - treating as success")
+                return True
+            print(f"[emu] start_advertising failed: {exc!r}")
+            return False
 
     def _on_advertisement_status_changed(self, sender, args):
         try:
             print(f"[emu] advertising status: "
                   f"{self._enum_label(args.status)} "
                   f"(error: {self._enum_label(args.error)})")
-            if not self._want_advertising:
-                return
-            if args.status in (self._AdvertisementStatus.ABORTED,
-                               self._AdvertisementStatus.STOPPED):
+            self._adv_status_value = int(args.status)
+            if self._adv_status_value == ADV_STARTED:
+                # Healthy: consecutive-failure count resets. Any
+                # pending restart will see STARTED at fire time
+                # and cancel itself.
+                self._adv_restarts = 0
+            if advertising_needs_restart(self._adv_status_value,
+                                         self._want_advertising):
                 self._schedule_advertising_restart()
         except Exception as exc:
             print(f"[emu] advertising status handler failed: {exc!r}")
@@ -411,19 +510,51 @@ class WinRTInfoServer:
             print(f"[emu] advertising restart dropped: {exc}")
 
     async def _restart_advertising(self):
+        reschedule = False
         try:
-            await asyncio.sleep(self.ADV_RESTART_DELAY_S)
+            delay = min(
+                self.ADV_RESTART_DELAY_S * (2 ** self._adv_restarts),
+                self.ADV_RESTART_MAX_DELAY_S)
+            await asyncio.sleep(delay)
             if not self._want_advertising or self._provider is None:
+                return
+            # Decide from LIVE state, not from the event that
+            # scheduled us - it may be stale (ABORTED then STARTED
+            # is the normal Windows startup sequence).
+            status = self._current_status_value()
+            if not advertising_needs_restart(status,
+                                             self._want_advertising):
+                print(f"[emu] advertising restart not needed - "
+                      f"status is {self._status_label(status)}; "
+                      "leaving it alone")
+                self._adv_restarts = 0
+                return
+            if self._adv_restarts >= self.ADV_RESTART_MAX_ATTEMPTS:
+                print(f"[emu] advertising still "
+                      f"{self._status_label(status)} after "
+                      f"{self._adv_restarts} restart attempts - "
+                      "giving up; the pet will not see this emu. "
+                      "Check the Bluetooth radio / restart the emu.")
                 return
             self._adv_restarts += 1
             print(f"[emu] restarting advertising "
                   f"(attempt {self._adv_restarts})")
-            try:
-                self._provider.start_advertising(self._adv_parameters)
-            except Exception as exc:
-                print(f"[emu] advertising restart failed: {exc!r}")
+            self._call_start_advertising()
+            # Give Windows a beat to land the transition, then
+            # report where we actually ended up.
+            await asyncio.sleep(0.5)
+            status = self._current_status_value()
+            print(f"[emu] after restart attempt "
+                  f"{self._adv_restarts}: {self.status_line()}")
+            if status == ADV_STARTED:
+                self._adv_restarts = 0
+            elif advertising_needs_restart(status,
+                                           self._want_advertising):
+                reschedule = True
         finally:
             self._adv_restart_pending = False
+        if reschedule:
+            self._schedule_advertising_restart()
 
 
 class Emu:
@@ -565,8 +696,15 @@ class Emu:
         print(f"[emu] scanning (give up in {self.timeout}s). "
               "Hold OK on the pet to start her search...")
         deadline = time.monotonic() + self.timeout
+        last_status_log = time.monotonic()
         try:
             while not self.done.is_set():
+                # Proof-of-life: a retest log should settle whether
+                # our advertisement is on air without guesswork.
+                if time.monotonic() - last_status_log >= 15:
+                    last_status_log = time.monotonic()
+                    print(f"[emu] still waiting - "
+                          f"{server.status_line()}")
                 if "device" in found and self.own_address:
                     device = found.pop("device")
                     decider = initiator_for(self.own_address,
@@ -577,7 +715,8 @@ class Emu:
                             break
                     else:
                         print("[emu] her address is lower - she "
-                              "initiates; waiting to be dialled...")
+                              "initiates; waiting to be dialled... "
+                              f"({server.status_line()})")
                         # She should connect within seconds; if she
                         # missed us, rescan after a breather.
                         await asyncio.sleep(12)
@@ -611,6 +750,22 @@ def selftest():
     # Stub rule.
     assert resolve_battle(True, {}, {}) is True
     assert resolve_battle(False, {}, {}) is False
+    # Advertising state machine: restart only from genuinely-down
+    # states while the server should be up. STARTED must never
+    # restart (the Dec 10 E_ILLEGAL_METHOD_CALL failure).
+    assert advertising_needs_restart(ADV_ABORTED, True)
+    assert advertising_needs_restart(ADV_STOPPED, True)
+    assert not advertising_needs_restart(ADV_STARTED, True)
+    assert not advertising_needs_restart(ADV_CREATED, True)
+    assert not advertising_needs_restart(ADV_ABORTED, False)
+    assert not advertising_needs_restart(None, True)
+    # E_ILLEGAL_METHOD_CALL detection, as the winrt projection
+    # surfaces it (HRESULT in args / .winerror).
+    illegal = OSError(22, "A method was called at an unexpected "
+                      "time.", None, -2147483634)
+    assert is_illegal_method_call(illegal)
+    assert not is_illegal_method_call(OSError(22, "other"))
+    assert not is_illegal_method_call(RuntimeError("nope"))
     print("SELFTEST OK")
 
 
