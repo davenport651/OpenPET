@@ -57,7 +57,17 @@ tab — ROM file, pack file, plugin checkboxes.
    provisioning); full image at `0x0` only behind an explicit
    "wipes provisioning" checkbox plus a confirmation, stamped
    DIO/40 MHz; a `--no-stub` toggle for broken distro esptool
-   builds. Also the **device name** field (boot splash subtitle,
+   builds. Before flashing, the selected file is classified
+   (content sniff: partition-table magic at `0x8000` + app
+   header at `0x10000` = merged full image; `0xE9` at offset 0
+   with no partition table = app image; filename `-full`/`-app`
+   as fallback) and checked against the mode radio — a
+   mismatch blocks the flash with an explanation and a
+   one-click mode switch, because a full image written at
+   `0x10000` boot-loops the device ("Factory app partition is
+   not bootable"; happened 2026-12-10). Unidentifiable files
+   warn and need explicit confirmation. Also the **device
+   name** field (boot splash subtitle,
    firmware v3.4.2+; send/read over serial) and the **plugin
    panel**: base features locked on, modules (Battles, Alarm
    clock, Approval token) as checkboxes with size estimates.

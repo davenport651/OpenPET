@@ -416,6 +416,97 @@ def build_flash_command(esptool_argv, port, image_path, full=False,
     return cmd
 
 
+# ---------------------------------------------------------------------
+# ROM image classification - app image vs merged full image.
+#
+# Flashing a merged full image at the app offset (0x10000) puts a
+# bootloader where the app belongs; the on-device bootloader
+# rejects it ("Segment 0 ... overlaps bootloader stack / Factory
+# app partition is not bootable") and the device boot-loops until
+# reflashed correctly. That happened for real on 2026-12-10
+# (manual esptool flash, wrong file), so the configurator checks
+# the selected file against the flash-mode radio before flashing.
+#
+# Content sniff (authoritative when conclusive), verified against
+# the v3.4.2 release artifacts: a merged image is bootloader at
+# 0x0 (0xE9 header), partition table at 0x8000 (magic 0x50AA,
+# bytes AA 50), app image at 0x10000 (0xE9 header). A plain app
+# image starts with 0xE9 at offset 0 and has no partition table
+# at 0x8000. Filename ("-full" / "-app") is the fallback signal.
+# ---------------------------------------------------------------------
+PARTITION_TABLE_MAGIC = b"\xaa\x50"   # 0x50AA at flash offset 0x8000
+IMAGE_MAGIC = 0xE9                    # ESP image header magic
+
+
+def classify_rom_image(path):
+    """Classify a ROM file as "app", "full", or "unknown".
+
+    Returns (kind, source, detail): source is "content",
+    "filename", or "none"; detail is a human-readable reason.
+    Content wins over filename when it is conclusive."""
+    name = Path(path).name.lower()
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x10001)
+    except OSError:
+        head = b""
+    if len(head) > 0x10000 and head[0] == IMAGE_MAGIC \
+            and head[0x8000:0x8002] == PARTITION_TABLE_MAGIC \
+            and head[0x10000] == IMAGE_MAGIC:
+        return ("full", "content",
+                "partition table at 0x8000 and app header at "
+                "0x10000 - this is a merged full image")
+    if head[:1] == bytes([IMAGE_MAGIC]) \
+            and head[0x8000:0x8002] != PARTITION_TABLE_MAGIC:
+        return ("app", "content",
+                "app image header at offset 0, no partition "
+                "table at 0x8000 - this is a plain app image")
+    if "full" in name and "app" not in name:
+        return ("full", "filename",
+                "filename says 'full' (content inconclusive)")
+    if "app" in name and "full" not in name:
+        return ("app", "filename",
+                "filename says 'app' (content inconclusive)")
+    return ("unknown", "none",
+            "neither content nor filename identifies this file")
+
+
+def flash_mismatch(kind, mode):
+    """Consequence text if image kind contradicts flash mode.
+
+    kind/mode are "app" or "full"; returns None when they agree
+    or the kind is unknown (unknown is a warn, not a block)."""
+    if kind == "full" and mode == "app":
+        return ("Flashing a merged full image at the app offset "
+                "0x10000 puts a bootloader where the app "
+                "belongs. The device will boot-loop "
+                "('Factory app partition is not bootable') "
+                "until reflashed with the app image.")
+    if kind == "app" and mode == "full":
+        return ("Flashing a plain app image at 0x0 overwrites "
+                "the bootloader and partition table, wipes "
+                "provisioning, and the device will not boot "
+                "until reflashed correctly.")
+    return None
+
+
+def rom_app_portion_size(path):
+    """Bytes the selected ROM occupies in the app partition.
+
+    A merged full image carries bootloader+table in its first
+    0x10000, so only the rest lands in the app partition. Uses
+    the same classifier as the flash guard so the storage bar
+    and the guard always agree."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return None
+    kind, _source, _detail = classify_rom_image(path)
+    if kind == "full" and size > 0x10000:
+        return size - 0x10000
+    return size
+
+
 def projected_app_size(anchor_size, selected_keys):
     """Estimated app size with the selected modules compiled in.
 
@@ -1241,6 +1332,47 @@ class ConfiguratorApp:
         if not Path(path).exists():
             self.flash_status.config(text="no such file: %s" % path)
             return
+        # Full-vs-app mismatch guard (2026-12-10 boot loop):
+        # never flash a file whose kind contradicts the mode.
+        kind, source, detail = classify_rom_image(path)
+        mode = self.flash_mode.get()
+        consequence = flash_mismatch(kind, mode)
+        if consequence:
+            switch = messagebox.askyesno(
+                "Image / mode mismatch - flash blocked",
+                "%s\n\nSelected file appears to be a %s image "
+                "(%s: %s), but the flash mode is '%s'.\n\n%s\n\n"
+                "Switch the mode to '%s' to match the file and "
+                "continue? (No = cancel, nothing is flashed.)"
+                % (path, kind, source, detail,
+                   "Full image at 0x0" if mode == "full"
+                   else "App image at 0x10000",
+                   consequence,
+                   "Full image at 0x0" if kind == "full"
+                   else "App image at 0x10000"))
+            if not switch:
+                self.flash_status.config(
+                    text="flash blocked: %s image selected but "
+                         "%s mode is ticked" % (kind, mode))
+                return
+            self.flash_mode.set(kind)
+            self._flash_mode_changed()
+            self.update_storage()
+        elif kind == "unknown":
+            if not messagebox.askokcancel(
+                    "Unidentified image",
+                    "%s\n\nThis file could not be identified as "
+                    "an app image or a merged full image (%s). "
+                    "It will be flashed as '%s'.\n\n"
+                    "Flashing the wrong kind at the wrong "
+                    "offset boot-loops the device until "
+                    "reflashed. Proceed anyway?"
+                    % (path, detail,
+                       "Full image at 0x0" if mode == "full"
+                       else "App image at 0x10000")):
+                self.flash_status.config(
+                    text="flash cancelled: unidentified image")
+                return
         full = self.flash_mode.get() == "full"
         if full and not self.wipe_var.get():
             self.flash_status.config(
@@ -1358,16 +1490,14 @@ class ConfiguratorApp:
             self.draw_storage()
             return
 
-        # App used = the ROM selected on the Firmware tab. A full
-        # image carries bootloader+table in its first 0x10000, so
-        # its app portion is the rest.
-        rom_size = self._selected_file_size(self.rom_var)
-        app_used = None
-        if rom_size is not None:
-            app_used = rom_size
-            if (self.flash_mode.get() == "full"
-                    and rom_size > 0x10000):
-                app_used = rom_size - 0x10000
+        # App used = the ROM selected on the Firmware tab. A
+        # merged full image carries bootloader+table in its
+        # first 0x10000, so its app portion is the rest - decided
+        # by the same classifier as the flash guard, not by the
+        # mode radio, so bar and guard always agree.
+        rom_path = self.rom_var.get().strip()
+        app_used = rom_app_portion_size(rom_path) \
+            if rom_path else None
         anchor = app_used if app_used is not None \
             else DEFAULT_APP_ANCHOR
         self.projected_app = projected_app_size(
@@ -1750,6 +1880,63 @@ def run_selftest():
           and parse_device_name_status(
               "[link] device_name: My Pet\n") == "My Pet"
           and parse_device_name_status("nothing here") is None)
+
+    # Full-vs-app classifier (2026-12-10 boot-loop guard):
+    # real artifacts first, then synthetic filename/unknown cases.
+    app_bins = sorted(fw_dir.glob("sera-vice-*-app.bin"))
+    full_bins = sorted(fw_dir.glob("sera-vice-*-full.bin"))
+    if app_bins:
+        kind, source, _d = classify_rom_image(app_bins[-1])
+        check("classifier: real app artifact",
+              (kind, source) == ("app", "content"),
+              "(%s)" % app_bins[-1].name)
+        check("app portion = whole app image",
+              rom_app_portion_size(app_bins[-1])
+              == app_bins[-1].stat().st_size)
+    if full_bins:
+        kind, source, _d = classify_rom_image(full_bins[-1])
+        check("classifier: real full artifact",
+              (kind, source) == ("full", "content"),
+              "(%s)" % full_bins[-1].name)
+        check("app portion strips merged header",
+              rom_app_portion_size(full_bins[-1])
+              == full_bins[-1].stat().st_size - 0x10000)
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        junk = b"\x00" * 4096    # no image magic: content mute
+        for fname, want in [("rom-full.bin", "full"),
+                            ("rom-app.bin", "app"),
+                            ("rom.bin", "unknown"),
+                            ("rom-app-full.bin", "unknown")]:
+            p = Path(td) / fname
+            p.write_bytes(junk)
+            kind, source, _d = classify_rom_image(p)
+            check("classifier filename fallback: %s" % fname,
+                  kind == want
+                  and source == ("filename" if want != "unknown"
+                                 else "none"))
+        # Content beats a lying filename, both directions.
+        if full_bins:
+            p = Path(td) / "sneaky-app.bin"
+            p.write_bytes(full_bins[-1].read_bytes())
+            check("classifier: content beats '-app' name",
+                  classify_rom_image(p)[:2] == ("full", "content"))
+        if app_bins:
+            p = Path(td) / "sneaky-full.bin"
+            p.write_bytes(app_bins[-1].read_bytes())
+            check("classifier: content beats '-full' name",
+                  classify_rom_image(p)[:2] == ("app", "content"))
+    check("mismatch: full file, app mode blocks",
+          flash_mismatch("full", "app") is not None
+          and "boot-loop" in flash_mismatch("full", "app"))
+    check("mismatch: app file, full mode blocks",
+          flash_mismatch("app", "full") is not None
+          and "wipes" in flash_mismatch("app", "full"))
+    check("mismatch: agreeing kinds pass",
+          flash_mismatch("app", "app") is None
+          and flash_mismatch("full", "full") is None
+          and flash_mismatch("unknown", "app") is None
+          and flash_mismatch("unknown", "full") is None)
 
     print("SELFTEST %s (%d failure(s))"
           % ("OK" if not failures else "FAILED", len(failures)))

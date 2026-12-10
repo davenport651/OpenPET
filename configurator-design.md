@@ -149,3 +149,39 @@ the size consequence in real time.
   tab's `>config={...}` line when filled in. Firmware contract
   in firmware v3.4.2: NVS `device_name`, derived from device_id
   when unset.
+
+## Full-vs-app mismatch guard (built 2026-12-10)
+
+Same day the tabs landed, Marcus manually flashed the merged
+`-dio40-full.bin` at the app offset `0x10000` and got a boot
+loop: "Segment 0 ... overlaps bootloader stack / Factory app
+partition is not bootable", repeating. Recovery was reflashing
+the `-app.bin` at `0x10000` (bootloader, partition table,
+provisioning and theme pack were never touched). He asked for
+a check in the configurator so the tool can't do the same.
+
+- **Classifier** (`classify_rom_image`): content first,
+  filename fallback. Merged full image = `0xE9` at 0,
+  partition-table magic `0x50AA` (bytes `AA 50`) at `0x8000`,
+  app header `0xE9` at `0x10000` — verified against the
+  v3.4.2 release artifacts. Plain app image = `0xE9` at 0 and
+  no partition magic at `0x8000`. Filename containing `full`
+  or `app` (not both) decides only when content is mute;
+  content beats a lying filename. Neither signal → `unknown`.
+- **Guard** (`start_flash`, before any esptool run): kind vs
+  mode-radio mismatch blocks the flash with a dialog naming
+  what the file appears to be, the selected mode, and the
+  consequence (boot loop for full-at-`0x10000`; bootloader
+  overwrite + provisioning wipe for app-at-`0x0`), offering a
+  one-click switch of the mode to match the file, or cancel.
+  No silent proceed. `unknown` warns and requires explicit
+  confirmation. Switching into full mode still passes through
+  the existing "wipes provisioning" checkbox + confirmation.
+- **Storage bar** uses the same classifier
+  (`rom_app_portion_size`) instead of guessing from the mode
+  radio, so the app segment shows the true app portion of a
+  merged image regardless of which radio is ticked, and bar
+  and guard always agree.
+- Selftest covers both real artifacts, filename-only cases,
+  the inconclusive case, content-beats-filename both ways,
+  and both mismatch directions.
