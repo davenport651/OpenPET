@@ -67,6 +67,40 @@
 //     and a watchdog that stop/starts the scanner every 10 s of
 //     fruitless search, re-kicking the controller well inside
 //     the 45 s search window.
+//
+//  4. v3.4.6 did NOT fix it (Marcus, same evening: serial stall
+//     squashed, first battle perfect, every later search still
+//     advertised but never dialled). The scanner theory was
+//     wrong, or at least not the wedge that mattered: the real
+//     one was in our own state. g_peerConnected is a bare bool
+//     set/cleared by the GATT server callbacks, and loop()'s
+//     SEARCHING branch treated it as absolute truth: while set,
+//     it stopped the scan and returned BEFORE the connect logic
+//     and BEFORE the v3.4.6 watchdog - so the watchdog could
+//     never fire, which is why 3.4.6 changed nothing. Nothing
+//     ever cleared the flag except the matching onDisconnect,
+//     and nothing cleared it at search start. One lost or
+//     mismatched disconnect event therefore wedged every future
+//     search until reboot, while advertising kept running (the
+//     emu saw her searching; she never dialled). How the flag
+//     gets set without a matching clear is not hardware-proven
+//     yet - leading candidates: Bluedroid delivers
+//     ESP_GATTS_CONNECT_EVT to our server when WE dial out as
+//     client (the link exposes our GATT server too), and the
+//     disconnect event is then lost in the disconnect()+delete
+//     client sequence; or a foreign device (the laptop) connects
+//     to our server and holds it without ever writing info.
+//     Either way the flaw is ours: a single async event was
+//     load-bearing forever. Fix (v3.4.7): the flag carries a
+//     timestamp and goes stale - a connection that produces no
+//     info write within 5 s is not a battle partner, scanning
+//     resumes; the flag is cleared at search start and after our
+//     own dial-out disconnects; the responder path keys on the
+//     info write itself, not on the peer having disconnected;
+//     server connect/disconnect and per-search guard counters
+//     are logged so a failed search self-reports why partners
+//     were rejected. The v3.4.6 scanner hardening stays - it is
+//     sound, it just was not this bug.
 // =====================================================================
 #pragma once
 
@@ -189,7 +223,21 @@ BLEScan* g_scan = nullptr;
 BLEAdvertisedDevice* g_found = nullptr;  // heap copy from the scan callback
 bool g_connectPending = false;
 bool g_peerConnected = false;   // a client is on our server right now
+unsigned long g_peerConnectedAt = 0;  // when that flag was set (staleness)
 bool g_peerInfoIn = false;      // ...and it wrote its info block
+unsigned long g_peerInfoAt = 0;       // when the info write landed
+unsigned long g_foundAt = 0;          // when g_found was captured
+// A server connection that produces no info write within this
+// window is not a battle partner (foreign device, or our own
+// dial-out echoing through the server callbacks - header note,
+// failure 4). It must not pause scanning forever.
+const unsigned long PEER_CONNECT_STALE_MS = 5000UL;
+// Per-search diagnostics: why were partners rejected? Printed at
+// search timeout so a failed search self-reports (v3.4.7).
+unsigned long g_diagServiceAds = 0;
+unsigned long g_diagRejState = 0;
+unsigned long g_diagRejFound = 0;
+unsigned long g_diagRejCooldown = 0;
 unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
 unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
@@ -204,8 +252,19 @@ unsigned long g_lastFailAt = 0;  // ...ignored briefly so we don't hammer it
 const unsigned long FAIL_COOLDOWN_MS = 3000UL;
 
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer*) override { g_peerConnected = true; }
-  void onDisconnect(BLEServer*) override { g_peerConnected = false; }
+  // Logged (v3.4.7): if onConnect fires while WE are dialling out
+  // in runConnect(), that is the failure-4 mechanism caught in
+  // the act - Bluedroid reporting our own client link to our
+  // server callbacks.
+  void onConnect(BLEServer*) override {
+    g_peerConnected = true;
+    g_peerConnectedAt = millis();
+    Serial.println("[battle] server onConnect");
+  }
+  void onDisconnect(BLEServer*) override {
+    g_peerConnected = false;
+    Serial.println("[battle] server onDisconnect");
+  }
 };
 
 class InfoCallbacks : public BLECharacteristicCallbacks {
@@ -213,6 +272,7 @@ class InfoCallbacks : public BLECharacteristicCallbacks {
     String v = c->getValue();
     if (v.length() && parseInfo(v)) {
       g_peerInfoIn = true;
+      g_peerInfoAt = millis();
       Serial.printf("[battle] peer info in: %s\n", v.c_str());
     }
   }
@@ -220,15 +280,20 @@ class InfoCallbacks : public BLECharacteristicCallbacks {
 
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice dev) override {
-    if (g_state != SEARCHING || g_found) return;
     if (!dev.haveServiceUUID() ||
         !dev.isAdvertisingService(BLEUUID(SERVICE_UUID)))
       return;
+    g_diagServiceAds++;
+    if (g_state != SEARCHING) { g_diagRejState++; return; }
+    if (g_found) { g_diagRejFound++; return; }
     if (g_lastFailAddr[0] &&
         dev.getAddress().toString() == g_lastFailAddr &&
-        millis() - g_lastFailAt < FAIL_COOLDOWN_MS)
+        millis() - g_lastFailAt < FAIL_COOLDOWN_MS) {
+      g_diagRejCooldown++;
       return;  // just failed with this peer; give it a breath
+    }
     g_found = new BLEAdvertisedDevice(dev);
+    g_foundAt = millis();
     Serial.printf("[battle] found a partner: %s\n",
                   dev.getAddress().toString().c_str());
   }
@@ -410,6 +475,18 @@ inline void toggleSearch() {
   g_scanRestartAt = 0;    // fresh search; no stale watchdog restart
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
+  if (g_peerConnected) {
+    // Header note, failure 4: this flag wedged every search after
+    // the first battle when its onDisconnect never arrived. A
+    // fresh search does not trust it - if a partner genuinely
+    // connects and writes info, the write itself drives the
+    // responder path.
+    Serial.println("[battle] clearing stale peer-connected flag "
+                   "at search start");
+    g_peerConnected = false;
+  }
+  g_diagServiceAds = g_diagRejState = g_diagRejFound =
+      g_diagRejCooldown = 0;
   g_peerId[0] = '\0';
   g_lastFailAddr[0] = '\0';  // fresh search, fresh chances
   g_infoChar->setValue(infoJson().c_str());
@@ -457,6 +534,12 @@ inline void runConnect() {
   }
   client->disconnect();
   delete client;
+  // Our own link is down. If Bluedroid echoed it through the
+  // server callbacks (failure 4), do not let that flag outlive
+  // the connection it described. A late onConnect arriving after
+  // this is handled by the staleness expiry in loop() and the
+  // clear at search start.
+  g_peerConnected = false;
   delete g_found;
   g_found = nullptr;
   if (ok) {
@@ -486,6 +569,21 @@ inline void loop() {
   if (g_state == SEARCHING) {
     if (now - g_searchStartedAt > SEARCH_TIMEOUT_MS) {
       Serial.println("[battle] nobody found - grumpy, then rest");
+      // Self-report (v3.4.7): service-ads=0 means the scanner
+      // truly never reported a partner; service-ads>0 with
+      // rejections means our own guards ate them, and the
+      // counters say which guard. peerConnected=1 here is the
+      // failure-4 wedge caught red-handed.
+      Serial.printf("[battle] search diag: service-ads=%lu "
+                    "rejected(state/found/cooldown)=%lu/%lu/%lu "
+                    "peerConnected=%d scanRunning=%d "
+                    "libScanning=%d found=%d connectPending=%d\n",
+                    g_diagServiceAds, g_diagRejState, g_diagRejFound,
+                    g_diagRejCooldown, (int)g_peerConnected,
+                    (int)g_scanRunning,
+                    (int)(g_scan && g_scan->isScanning()),
+                    (int)(g_found != nullptr),
+                    (int)g_connectPending);
       allStop();
       if (g_found) { delete g_found; g_found = nullptr; }
       g_connectPending = false;
@@ -495,17 +593,45 @@ inline void loop() {
       return;
     }
     // Responder path: a partner dialled us and left its info.
-    if (g_peerInfoIn && !g_peerConnected) {
+    // Key on the write itself, not on the peer having
+    // disconnected (failure 4): if the disconnect event is the
+    // one that gets lost, waiting for it wedges the encounter.
+    // A short grace lets a well-behaved peer hang up first.
+    if (g_peerInfoIn &&
+        (!g_peerConnected || now - g_peerInfoAt > 2000UL)) {
       allStop();
       g_state = LINKED;
       if (g_moodHook) g_moodHook(MOOD_EXCITED);
       beginBattle(false);
       return;
     }
-    if (g_peerConnected) {
-      // Someone is mid-exchange with us; pause scanning meanwhile.
-      scanStop();
-      return;
+    if (g_peerConnected && !g_peerInfoIn) {
+      if (now - g_peerConnectedAt > PEER_CONNECT_STALE_MS) {
+        // Connected for 5 s with no info write: not a battle
+        // partner. Before v3.4.7 this branch returned early
+        // forever - scan stopped, watchdog unreachable, every
+        // later search dead until reboot (failure 4).
+        Serial.println("[battle] peer connection stale (no info "
+                       "write in 5s) - resuming scan");
+        g_peerConnected = false;
+        scanStart();
+      } else {
+        // Someone may be mid-exchange with us; pause scanning
+        // briefly while we find out.
+        scanStop();
+        return;
+      }
+    }
+    if (g_found && !g_connectPending &&
+        now - g_foundAt > SCAN_WATCHDOG_MS) {
+      // A captured partner that loop() never acted on for 10 s
+      // is stale state, not a partner. Drop it and look again
+      // rather than rejecting every fresh advertisement.
+      Serial.println("[battle] captured partner never dialled - "
+                     "dropping it, resuming scan");
+      delete g_found;
+      g_found = nullptr;
+      scanStart();
     }
     if (g_found && !g_connectPending) {
       // The lower MAC initiates. Both sides see both addresses, so

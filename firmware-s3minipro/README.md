@@ -260,6 +260,54 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.7 — the repeat-battle wedge was our own flag
+
+Built Dec 10, 2026, from Marcus's field report: v3.4.6's serial
+fix confirmed squashed, but the "more than one battle" bug was
+still present — first battle after boot perfect, every later
+search advertised (the emu saw her searching) but never dialled,
+timing out into grumpy.
+
+Honest retraction: the v3.4.6 scanner-wedge theory was wrong, or
+at least not the wedge that mattered. The real one was in our
+own state. `g_peerConnected` — a bare bool set/cleared by the
+GATT server callbacks — was treated as absolute truth in the
+search loop: while set, the loop stopped the scan and returned
+*before* the connect logic and *before* the v3.4.6 watchdog, so
+the watchdog could never fire. Nothing cleared the flag except
+the matching `onDisconnect`, and nothing cleared it at search
+start. One lost or mismatched disconnect event therefore wedged
+every future search until reboot, while advertising kept running
+— exactly the field symptom. (How the flag gets set without a
+matching clear is not hardware-proven yet; leading candidates
+are Bluedroid echoing our own dial-out through the server
+callbacks with the disconnect lost in the disconnect()+delete
+sequence, or a foreign device holding a connection to our server
+without writing info. The new serial logging will say which.)
+Full record: header comment in `src/battle.h`, failure 4.
+
+Fix, all in `src/battle.h`:
+
+- **The flag goes stale**: a server connection that produces no
+  info write within 5 s is not a battle partner — scanning
+  resumes (`[battle] peer connection stale ...`).
+- **Cleared at search start and after our own dial-out
+  disconnects** — a fresh search never trusts it.
+- **Responder path keys on the info write itself**, not on the
+  peer having disconnected.
+- **A captured partner never dialled within 10 s is dropped** and
+  scanning resumes, instead of rejecting fresh advertisements.
+- **Failed searches self-report**: server connect/disconnect are
+  logged, and at timeout a `[battle] search diag:` line prints
+  how many battle-service advertisements the scanner reported
+  and which guard rejected them. `service-ads=0` would mean the
+  scanner truly never reported; rejections mean our own logic
+  ate them, and the counters say which guard.
+
+The v3.4.6 scanner hardening (duplicate advertisements, library
+`isScanning()` self-heal, 10 s watchdog) stays — it is sound, it
+just was not this bug.
+
 ## What's new in v3.4.6 — scanner watchdog, repeat battles hardened
 
 Built Dec 10, 2026, from Marcus's field report: with the serial
@@ -512,13 +560,23 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   watchdog + duplicate advertisements accepted, so repeat
   battles can't wedge on library scan state (see "What's new
   in v3.4.6" above). Includes the v3.4.5 serial fix.
-  **This is the current build.**
   App-only twin: `sera-vice-v3.4.6-st7789-app.bin`
   (1,822,304 bytes) at 0x10000 — prefer that on a provisioned
   unit.
 
+- `sera-vice-v3.4.7-st7789-dio40-full.bin` — **v3.4.7**
+  (1,888,912 bytes, ends 0x1CD290). Built Dec 10, 2026: the
+  repeat-battle wedge was our own peer-connected flag, not the
+  scanner — it now goes stale, clears at search start, and
+  failed searches self-report (see "What's new in v3.4.7"
+  above). Includes the v3.4.5 serial fix and v3.4.6 scanner
+  hardening. **This is the current build.**
+  App-only twin: `sera-vice-v3.4.7-st7789-app.bin`
+  (1,823,376 bytes) at 0x10000 — prefer that on a provisioned
+  unit.
+
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.6-st7789-app.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.7-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at
