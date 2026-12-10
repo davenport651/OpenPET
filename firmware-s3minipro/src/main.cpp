@@ -561,7 +561,7 @@ void onButtonPress(const char* which, int dot) {
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.println("Sera-vice v3.4.0 commands: c=Content h=Happy t=Thinking "
+  Serial.println("Sera-vice v3.4.1 commands: c=Content h=Happy t=Thinking "
                  "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help");
   Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
                  "(left/right cycle, OK activates, idle ~10 s closes).");
@@ -890,7 +890,7 @@ void setup() {
                              nullptr, nullptr};
   Menu::addEntry(battleEntry);
 
-  Serial.println("Sera-vice v3.4.0 booted.");
+  Serial.println("Sera-vice v3.4.1 booted.");
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)

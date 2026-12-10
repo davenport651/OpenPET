@@ -260,6 +260,33 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.1 — battles that repeat
+
+Built Dec 10, 2026, from Marcus's field report: reboot bought
+exactly one battle; after that, searches advertised but never
+connected, and the emulator's log showed the pet's info **read**
+landing while her **write** never arrived. Two bugs, both in
+`src/battle.h` (full record in its header comment):
+
+- **The write never landed.** The initiator wrote its info
+  without response to a characteristic declaring only WRITE (no
+  WRITE_NR), and the ~60-byte JSON exceeds the default ATT
+  payload with no long-write procedure for write-no-response.
+  Firmware ignored the result and battled anyway. Now: write
+  with response, result checked (no landed write, no battle),
+  WRITE_NR declared on our own characteristic, MTU 128. The
+  emulator declares WRITE_WITHOUT_RESPONSE too, so it also
+  accepts pre-3.4.1 firmware.
+- **One battle per reboot.** Scans started with
+  `is_continue=true`; the Arduino BLE library records every seen
+  address and never reports it again, and is_continue keeps that
+  map across scans — a partner seen once was invisible to every
+  later search. Now every scan start clears results. Plus:
+  fresh BLEClient per encounter, advertising payload built
+  once, scan self-heal if a peer connects and leaves without
+  writing, a 3 s cooldown after a failed exchange, and serial
+  logging at each exchange step.
+
 ## What's stubbed, and why
 
 - **Sound**: the board has *no buzzer*. The chart's RTTTL jingles are
@@ -323,13 +350,18 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 - `sera-vice-v3.4.0-st7789-dio40-full.bin` — **v3.4.0** (1,880,768
   bytes). Built Dec 10, 2026: the menu sub-system — hold OK opens
   it, battle search is its first entry (see "What's new in v3.4"
-  above). **This is the current build** (host-built; hardware
-  verification pending Marcus's flash). App-only twin:
-  `sera-vice-v3.4.0-st7789-app.bin` at 0x10000 — prefer that on a
-  provisioned unit, it keeps Wi-Fi/relay config and the pack.
+  above). App-only twin: `sera-vice-v3.4.0-st7789-app.bin` at
+  0x10000. Superseded same day by v3.4.1 before flashing.
+- `sera-vice-v3.4.1-st7789-dio40-full.bin` — **v3.4.1** (1,882,512
+  bytes). Built Dec 10, 2026: menu plus the two battle fixes
+  above (see "What's new in v3.4.1"). **This is the current
+  build** (host-built; hardware verification pending Marcus's
+  flash). App-only twin: `sera-vice-v3.4.1-st7789-app.bin`
+  (1,816,976 bytes) at 0x10000 — prefer that on a provisioned
+  unit, it keeps Wi-Fi/relay config and the pack.
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.4.0-st7789-dio40-full.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.1-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at

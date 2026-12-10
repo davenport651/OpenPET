@@ -171,8 +171,13 @@ class BlessInfoServer:
                      "missing package")
         server = BlessServer(name=self._name)
         server.add_new_service(SERVICE_UUID)
+        # write_without_response too: firmware before v3.4.1 wrote
+        # its info that way, and a characteristic that doesn't
+        # declare the property silently drops such writes (the
+        # Dec 9-10 "write never lands" field failure).
         props = (GATTCharacteristicProperties.read |
-                 GATTCharacteristicProperties.write)
+                 GATTCharacteristicProperties.write |
+                 GATTCharacteristicProperties.write_without_response)
         perms = (GATTAttributePermissions.readable |
                  GATTAttributePermissions.writeable)
         server.add_new_characteristic(SERVICE_UUID, INFO_UUID, props,
@@ -274,9 +279,15 @@ class WinRTInfoServer:
         # No static value: reads are answered dynamically by the
         # read-request handler, exactly as in bless's backend.
         params = GattLocalCharacteristicParameters()
+        # WRITE_WITHOUT_RESPONSE declared too: firmware before
+        # v3.4.1 wrote its info that way, and Windows silently
+        # drops such writes to a characteristic that doesn't
+        # declare the property (the Dec 9-10 field failure where
+        # the read landed and the write never surfaced).
         params.characteristic_properties = (
             GattCharacteristicProperties.READ |
-            GattCharacteristicProperties.WRITE)
+            GattCharacteristicProperties.WRITE |
+            GattCharacteristicProperties.WRITE_WITHOUT_RESPONSE)
         params.read_protection_level = GattProtectionLevel.PLAIN
         params.write_protection_level = GattProtectionLevel.PLAIN
         char_result = await self._provider.service.create_characteristic_async(

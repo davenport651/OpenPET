@@ -32,6 +32,25 @@
 //
 //  The battle RESOLUTION is deliberately a stub - see
 //  resolveBattle() below.
+//
+//  Field failures that shaped this code (Dec 9-10, 2026 - Marcus's
+//  desk, battle emulator as the peer; reboot bought exactly one
+//  battle, then searches advertised but never connected):
+//
+//  1. The initiator wrote its info WITHOUT response to a
+//     characteristic declaring only WRITE (no WRITE_NR), and the
+//     ~60-byte JSON exceeds the default ATT payload anyway, with
+//     no long-write procedure for write-no-response. The write
+//     silently never landed; firmware ignored the result and
+//     battled anyway, so the peer never learned who it fought.
+//     Fix: write WITH response, check the result, declare
+//     WRITE_NR on our own characteristic, ask for a bigger MTU.
+//  2. Scans were started with is_continue=true. The Arduino BLE
+//     library (wantDuplicates=false) records every seen address
+//     in its results map and never reports it again; is_continue
+//     keeps that map across scans. So a partner seen once was
+//     invisible to every later search until reboot. Fix: every
+//     scan start clears results (is_continue=false).
 // =====================================================================
 #pragma once
 
@@ -158,6 +177,11 @@ bool g_peerInfoIn = false;      // ...and it wrote its info block
 unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
 unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
+bool g_scanRunning = false;     // our view of the scanner, for self-heal
+bool g_advConfigured = false;   // advertising payload built exactly once
+char g_lastFailAddr[20] = "";   // peer whose exchange just failed...
+unsigned long g_lastFailAt = 0;  // ...ignored briefly so we don't hammer it
+const unsigned long FAIL_COOLDOWN_MS = 3000UL;
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override { g_peerConnected = true; }
@@ -180,6 +204,10 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     if (!dev.haveServiceUUID() ||
         !dev.isAdvertisingService(BLEUUID(SERVICE_UUID)))
       return;
+    if (g_lastFailAddr[0] &&
+        dev.getAddress().toString() == g_lastFailAddr &&
+        millis() - g_lastFailAt < FAIL_COOLDOWN_MS)
+      return;  // just failed with this peer; give it a breath
     g_found = new BLEAdvertisedDevice(dev);
     Serial.printf("[battle] found a partner: %s\n",
                   dev.getAddress().toString().c_str());
@@ -191,12 +219,15 @@ inline void bleSetup() {
   char name[40];
   snprintf(name, sizeof(name), "OpenPET-%s", g_ourId);
   BLEDevice::init(name);
+  BLEDevice::setMTU(128);  // info JSON is ~60 bytes; default ATT
+                           // payload is 20 (see header note, failure 1)
   g_server = BLEDevice::createServer();
   g_server->setCallbacks(new ServerCallbacks());
   BLEService* svc = g_server->createService(SERVICE_UUID);
   g_infoChar = svc->createCharacteristic(
       INFO_UUID, BLECharacteristic::PROPERTY_READ |
-                     BLECharacteristic::PROPERTY_WRITE);
+                     BLECharacteristic::PROPERTY_WRITE |
+                     BLECharacteristic::PROPERTY_WRITE_NR);
   g_infoChar->setCallbacks(new InfoCallbacks());
   g_infoChar->setValue(infoJson().c_str());
   svc->start();
@@ -210,14 +241,37 @@ inline void bleSetup() {
 
 inline void advertisingStart() {
   BLEAdvertising* adv = g_server->getAdvertising();
-  adv->addServiceUUID(SERVICE_UUID);
-  adv->setScanResponse(true);
+  if (!g_advConfigured) {
+    // addServiceUUID appends to the payload every call; building it
+    // per search would grow the advertisement past the 31-byte
+    // limit within a few searches. Build once, start/stop freely.
+    adv->addServiceUUID(SERVICE_UUID);
+    adv->setScanResponse(true);
+    g_advConfigured = true;
+  }
   adv->start();
+}
+
+// Scan start/stop go through here so g_scanRunning stays truthful
+// and loop() can self-heal a scanner that should be running.
+// is_continue MUST stay false: true keeps the library's seen-address
+// map, and a partner seen once is never reported again (header
+// note, failure 2 - the "one battle per reboot" bug).
+inline void scanStart() {
+  if (g_scanRunning) return;
+  g_scanRunning = g_scan->start(0, nullptr, false);
+  if (!g_scanRunning) Serial.println("[battle] scan start FAILED");
+}
+
+inline void scanStop() {
+  if (!g_scanRunning) return;
+  g_scan->stop();
+  g_scanRunning = false;
 }
 
 inline void allStop() {
   if (!g_bleReady) return;
-  g_scan->stop();
+  scanStop();
   g_server->getAdvertising()->stop();
 }
 
@@ -325,9 +379,10 @@ inline void toggleSearch() {
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
   g_peerId[0] = '\0';
+  g_lastFailAddr[0] = '\0';  // fresh search, fresh chances
   g_infoChar->setValue(infoJson().c_str());
   advertisingStart();
-  g_scan->start(0, nullptr, true);  // continuous, callback-driven
+  scanStart();  // continuous, callback-driven, results cleared
   g_searchStartedAt = millis();
   g_respondWaitAt = 0;
   g_state = SEARCHING;
@@ -339,23 +394,37 @@ inline void toggleSearch() {
 // the scan callback's task).
 inline void runConnect() {
   g_connectPending = false;
-  static BLEClient* client = nullptr;  // one client, reused per encounter
-  if (!client) client = BLEDevice::createClient();
+  // A fresh client per encounter: a reused BLEClient that has been
+  // through one connect/disconnect cycle is a known ESP32 Arduino
+  // BLE wedge (later connect() calls fail silently). Cheap to make,
+  // delete it when done.
+  BLEClient* client = BLEDevice::createClient();
   bool ok = false;
-  if (client->connect(g_found)) {
+  String peerAddr = g_found->getAddress().toString();
+  Serial.printf("[battle] dialling %s\n", peerAddr.c_str());
+  if (!client->connect(g_found)) {
+    Serial.println("[battle] connect failed");
+  } else {
     BLERemoteService* svc = client->getService(SERVICE_UUID);
     BLERemoteCharacteristic* ch =
         svc ? svc->getCharacteristic(INFO_UUID) : nullptr;
-    if (ch) {
-      String theirs = ch->readValue();
-      if (parseInfo(theirs)) {
-        ch->writeValue(infoJson().c_str(), false);
-        ok = true;
-        Serial.printf("[battle] exchanged info with %s\n", g_peerId);
-      }
+    if (!ch) {
+      Serial.println("[battle] peer has no info characteristic");
+    } else if (!parseInfo(ch->readValue())) {
+      Serial.println("[battle] peer info unreadable");
+    } else if (!ch->writeValue(infoJson(), true)) {
+      // WITH response, and the result counts: write-no-response to
+      // a WRITE-only characteristic silently never lands (header
+      // note, failure 1). No landed write, no battle - the peer
+      // would never learn who it fought.
+      Serial.println("[battle] info write FAILED");
+    } else {
+      ok = true;
+      Serial.printf("[battle] exchanged info with %s\n", g_peerId);
     }
   }
   client->disconnect();
+  delete client;
   delete g_found;
   g_found = nullptr;
   if (ok) {
@@ -364,8 +433,11 @@ inline void runConnect() {
     if (g_moodHook) g_moodHook(MOOD_EXCITED);
     beginBattle(true);
   } else {
+    strncpy(g_lastFailAddr, peerAddr.c_str(), sizeof(g_lastFailAddr) - 1);
+    g_lastFailAddr[sizeof(g_lastFailAddr) - 1] = '\0';
+    g_lastFailAt = millis();
     Serial.println("[battle] exchange failed - back to searching");
-    g_scan->start(0, nullptr, true);
+    scanStart();
   }
 }
 
@@ -400,7 +472,7 @@ inline void loop() {
     }
     if (g_peerConnected) {
       // Someone is mid-exchange with us; pause scanning meanwhile.
-      g_scan->stop();
+      scanStop();
       return;
     }
     if (g_found && !g_connectPending) {
@@ -409,12 +481,12 @@ inline void loop() {
       String ours = BLEDevice::getAddress().toString();
       String theirs = g_found->getAddress().toString();
       if (ours < theirs) {
-        g_scan->stop();
+        scanStop();
         g_connectPending = true;  // runConnect() in a moment
       } else {
         // We are the responder: stop scanning and wait to be
         // dialled, but not forever - the partner may have missed us.
-        g_scan->stop();
+        scanStop();
         delete g_found;
         g_found = nullptr;
         g_respondWaitAt = now;
@@ -423,7 +495,16 @@ inline void loop() {
     if (g_respondWaitAt && now - g_respondWaitAt > RESPOND_WAIT_MS &&
         !g_peerConnected) {
       g_respondWaitAt = 0;
-      g_scan->start(0, nullptr, true);
+      scanStart();
+    }
+    // Self-heal: searching, nobody found, nobody connected, not
+    // waiting to be dialled - the scanner should be running. (A
+    // peer that connected to our server and left without writing
+    // used to leave it stopped until the search timed out.)
+    if (!g_found && !g_connectPending && !g_respondWaitAt &&
+        !g_scanRunning) {
+      Serial.println("[battle] scan was stopped - restarting it");
+      scanStart();
     }
     if (g_connectPending) runConnect();
     return;
