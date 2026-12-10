@@ -1,7 +1,8 @@
 # Menu sub-system — design as built (v3.4)
 
 **Status: BUILT in firmware v3.4.0, 2026-12-10, at Marcus's
-direction** ("build that one for real while I'm working"). Host-built
+direction** ("build that one for real while I'm working"). About page
+added v3.4.4 (same day, Marcus's spec). Host-built
 and compile-verified only — hardware verification is Marcus's flash
 session, as with every release. Design proposed by Marcus
 2026-12-10; details below are the as-built record, so the next
@@ -63,6 +64,15 @@ launcher. This is that launcher, built before the uses arrive.
   own screen (battle search's Thinking face) paints over cleanly,
   and one that draws nothing leaves a correct face behind. A held
   OK after activation does not reopen the menu; release first.
+- **About page (v3.4.4):** the list reads Battle! / About /
+  Cancel. About is a *page entry*: activation keeps the menu open
+  and swaps the panel for a card showing the boot splash text
+  (OpenPET / device name / version / panel / IMU) over the same
+  dimmed face. **Any button returns to the list** with the
+  selection still on About; the ~10 s idle timeout closes the
+  whole menu from the page. Chosen over return-to-face because
+  About is a glance-and-go-back screen — the menu is where you
+  came from, and Cancel/idle are right there if you're done.
 
 ## Layer priority
 
@@ -97,6 +107,8 @@ struct Entry {
   void (*action)();            // run on activation (menu already closed)
   const char* iconAsset;       // FUTURE: named-asset manifest name
   bool (*enabled)();           // nullptr = always; disabled = greyed + skipped
+  void (*drawPage)(TFT_eSPI&); // PAGE entry: swap panel for this page
+                               // instead of closing (action ignored)
 };
 bool addEntry(const Entry& e);
 bool addEntry(const char* label, void (*action)());  // common case
@@ -115,12 +127,19 @@ bool addEntry(const char* label, void (*action)());  // common case
   label, falling back to text-only when the pack lacks it — the
   same fallback rule as moods. Registering code written today
   keeps compiling.
-- **Sub-screens:** v1 entries are actions, not apps. The first
-  consumer that needs a sub-screen (the OpenPET-Desk homelab
-  detail pages are the expected one) should design the entry
-  action to take over the screen and hand it back on cancel or
-  timeout; the menu core needs a "screen owner" state at that
-  point. Deliberately not built speculatively.
+- **Sub-screens (built v3.4.4, first consumer: About):** a page
+  entry carries `drawPage` instead of an action. Activation
+  repaints the dimmed background and calls `drawPage(tft)`; the
+  menu stays open underneath (`Menu::pageOpen()`), so painting
+  suppression, badge stand-down, battle `preempt()`, and the idle
+  timeout all apply to the page with no new state machine — a
+  page is a sub-state of menu-open, not a separate screen owner.
+  Any button returns to the list (`Menu::backToList()`, full
+  repaint since a page may paint outside the list panel's
+  footprint). The OpenPET-Desk homelab detail pages are the
+  expected next consumer; if a page ever needs its own button
+  semantics (scrolling, multipage), that is the point to grow
+  this seam — About deliberately doesn't.
 
 ## Implementation notes (for whoever touches this next)
 

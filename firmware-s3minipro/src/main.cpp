@@ -6,6 +6,14 @@
 //  flipped. Mood design lives in ../mood-chart.md; this file is the
 //  engine that runs it.
 //
+//  v3.4.4 adds an "About" menu entry (Marcus, 2026-12-10): the
+//  splash text again - OpenPET / device name / version / panel /
+//  IMU - as a page over the menu's dimmed face. It is the first
+//  PAGE entry (menu.h drawPage): any button returns to the menu
+//  list, the ~10 s idle timeout closes the menu from the page,
+//  and battle/approval/dead preemption behaves exactly as it
+//  does for the list, because a page is a sub-state of menu-open.
+//
 //  v3.4.2 rebrands the boot splash (Marcus, 2026-12-10): "OpenPET"
 //  on top, the device name as subtitle (PetLink::displayName() -
 //  explicit >device_name=, else derived from device_id, else
@@ -842,6 +850,41 @@ void splash() {
   delay(900);
 }
 
+// The About page (v3.4.4, Marcus's spec): the splash text again,
+// over the menu's dimmed character. Menu core repaints the dimmed
+// background, then calls this to draw the card - same dark panel
+// language as the menu list, same content and colours as the boot
+// splash above (keep the two in sync). Any button returns to the
+// menu list; that routing lives in loop(), the page mechanics in
+// menu.h.
+void drawAboutPage(TFT_eSPI& t) {
+  const int panelW = 118, panelH = 110;
+  const int panelX = (128 - panelW) / 2, panelY = (128 - panelH) / 2;
+  const uint16_t panelBg = t.color565(18, 18, 22);
+  t.fillRoundRect(panelX, panelY, panelW, panelH, 6, panelBg);
+  t.drawRoundRect(panelX, panelY, panelW, panelH, 6,
+                  t.color565(80, 80, 92));
+  t.setTextDatum(MC_DATUM);
+  // Title at splash size when it fits the card, else shrink -
+  // same rule the menu list applies to over-wide labels.
+  int titleFont = (t.textWidth("OpenPET", 4) <= panelW - 12) ? 4 : 2;
+  t.setTextColor(TFT_WHITE, panelBg);
+  t.drawString("OpenPET", 64, panelY + 20, titleFont);
+  t.setTextColor(t.color565(140, 200, 255), panelBg);
+  String name = PetLink::displayName();
+  int nameFont = (t.textWidth(name, 2) <= panelW - 12) ? 2 : 1;
+  t.drawString(name, 64, panelY + 42, nameFont);
+  char ver[16];
+  snprintf(ver, sizeof(ver), "v%s", PetLink::FW_VERSION);
+  t.drawString(ver, 64, panelY + 58, 2);
+#ifdef SERA_PANEL_GC9A01
+  t.drawString("panel: GC9A01", 64, panelY + 74, 2);
+#elif defined(SERA_PANEL_ST7789)
+  t.drawString("panel: ST7789", 64, panelY + 74, 2);
+#endif
+  t.drawString(imuOk ? "IMU ok" : "IMU missing!", 64, panelY + 90, 2);
+}
+
 // ---------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
@@ -906,8 +949,14 @@ void setup() {
   Menu::init(tft, drawMenuBackground, []() { drawCurrentFace(); });
   Menu::Entry battleEntry = {nullptr, battleMenuLabel,
                              []() { Battle::toggleSearch(); },
-                             nullptr, nullptr};
+                             nullptr, nullptr, nullptr};
   Menu::addEntry(battleEntry);
+  // About (v3.4.4): a page entry - no action, drawPage instead.
+  // Registered after Battle so the list reads Battle! / About /
+  // Cancel (Cancel is core-owned and always last).
+  Menu::Entry aboutEntry = {"About", nullptr, nullptr,
+                            nullptr, nullptr, drawAboutPage};
+  Menu::addEntry(aboutEntry);
 
   Serial.printf("OpenPET v%s booted (%s).\n", PetLink::FW_VERSION,
                 PetLink::displayName().c_str());
@@ -935,7 +984,15 @@ void loop() {
   bool pressOk = btnOk.poll();
   bool pressR = btnRight.poll();
   static bool okLongFired = false;
-  if (Menu::isOpen()) {
+  if (Menu::pageOpen()) {
+    // About page up: any button returns to the menu list. Still
+    // navigation, not input - no PetLink events, no dots.
+    if (pressL || pressOk || pressR) {
+      noteActivity();
+      Menu::backToList();
+      okLongFired = true;  // a held OK here must not reopen on close
+    }
+  } else if (Menu::isOpen()) {
     if (pressL) { noteActivity(); Menu::move(-1); }
     if (pressR) { noteActivity(); Menu::move(+1); }
     if (pressOk) {

@@ -16,8 +16,15 @@
 //  seam the future plugin system (../plugin-system-design.md) plugs
 //  into: a compiled-in module declares its menu entry the same way
 //  it declares its required theme-pack assets, and the configurator
-//  links the set together. v1 entries: Battle! (registered by
-//  main.cpp) + Cancel (core).
+//  links the set together. Entries: Battle! and About (registered
+//  by main.cpp) + Cancel (core). About is the first PAGE entry
+//  (v3.4.4): instead of an action that runs after the menu closes,
+//  it carries a drawPage callback and the menu swaps its panel for
+//  that page over the same dimmed background - the sub-screen seam
+//  the OpenPET-Desk detail pages will use. Any button returns to
+//  the list; the idle timeout and preempt() close the whole menu
+//  from a page exactly as from the list, because a page is a
+//  sub-state of "menu open", not a separate screen owner.
 //
 //  Layer priority: while the menu is open it is the topmost LOCAL
 //  UI. Navigation presses are consumed here - main.cpp does not
@@ -35,7 +42,7 @@
 //  partner found while the menu is open closes it - see loop() in
 //  main.cpp). preempt() never runs an entry's action.
 //
-//  What the menu does NOT do (v1, deliberately): sub-menus,
+//  What the menu does NOT do (deliberately): nested sub-menus,
 //  auto-repeat on held buttons, icons. Entry carries an iconAsset
 //  field for the named-asset manifest (plugin-system-design.md):
 //  when packs can name assets, an entry may name an icon and the
@@ -75,6 +82,13 @@ struct Entry {
   bool (*enabled)();           // nullptr = always enabled; disabled
                                // entries draw greyed and are skipped
                                // by cycling
+  void (*drawPage)(TFT_eSPI&); // PAGE entry (v3.4.4): when set,
+                               // activation swaps the panel for this
+                               // page over the dimmed background
+                               // instead of closing + running action
+                               // (action is then ignored). Any button
+                               // returns to the list. nullptr = the
+                               // usual close-then-action entry.
 };
 
 // Hooks into main.cpp (the display + mood engine live there).
@@ -86,6 +100,7 @@ TFT_eSPI* g_tft = nullptr;
 Entry g_entries[MAX_ENTRIES];
 int g_count = 0;              // registered plugin entries
 bool g_open = false;
+bool g_page = false;          // a page entry is showing (menu still open)
 int g_sel = 0;                // selection, 0..g_count (g_count = Cancel)
 unsigned long g_lastActivityAt = 0;
 
@@ -109,11 +124,15 @@ inline bool addEntry(const Entry& e) {
 
 // Convenience for the common case: static label + action.
 inline bool addEntry(const char* label, void (*action)()) {
-  Entry e = {label, nullptr, action, nullptr, nullptr};
+  Entry e = {label, nullptr, action, nullptr, nullptr, nullptr};
   return addEntry(e);
 }
 
 inline bool isOpen() { return g_open; }
+
+// True while a page entry (About) is showing. Button routing in
+// main.cpp checks this first: any press returns to the list.
+inline bool pageOpen() { return g_open && g_page; }
 
 inline int totalRows() { return g_count + 1; }  // + Cancel
 
@@ -201,6 +220,7 @@ inline void draw(bool withBackground = true) {
 inline void open() {
   if (g_open) return;
   g_open = true;
+  g_page = false;
   g_sel = 0;
   while (g_sel < g_count && !rowEnabled(g_sel)) g_sel++;
   g_lastActivityAt = millis();
@@ -213,6 +233,7 @@ inline void open() {
 inline void close() {
   if (!g_open) return;
   g_open = false;
+  g_page = false;
   Serial.println("[menu] closed");
   if (g_redrawFace) g_redrawFace();
 }
@@ -230,7 +251,7 @@ inline void preempt() {
 // skipping disabled entries. Cancel is always landable, so this
 // always terminates.
 inline void move(int dir) {
-  if (!g_open) return;
+  if (!g_open || g_page) return;  // pages take any-button-returns instead
   const int total = totalRows();
   int next = g_sel;
   do {
@@ -245,18 +266,43 @@ inline void move(int dir) {
 // face repaints) BEFORE the action runs, so an action that draws
 // its own screen - battle search's Thinking face, say - simply
 // paints over, and an action that draws nothing leaves a correct
-// face behind.
+// face behind. A PAGE entry (drawPage set) is the exception: the
+// menu stays open and swaps its panel for the page, repainting
+// the dimmed background first so the page starts from the same
+// backdrop the list had (one fullscreen repaint on entry, not
+// per press - navigation lag was the v3.4.3 lesson).
 inline void activate() {
-  if (!g_open) return;
+  if (!g_open || g_page) return;
   int row = g_sel;
-  void (*action)() = (row < g_count) ? g_entries[row].action : nullptr;
   Serial.printf("[menu] activate: %s\n", rowLabel(row));
+  if (row < g_count && g_entries[row].drawPage) {
+    g_page = true;
+    g_lastActivityAt = millis();
+    if (g_drawBackground) g_drawBackground();
+    if (g_tft) g_entries[row].drawPage(*g_tft);
+    return;
+  }
+  void (*action)() = (row < g_count) ? g_entries[row].action : nullptr;
   close();
   if (action) action();
 }
 
-// Call every loop(): the idle timeout. (Navigation and activation
-// are fed in from main.cpp's button handling.)
+// Any button while a page shows: back to the list, selection
+// where it was (on the page's entry). Full draw() - the page may
+// have painted outside the list panel's footprint, so the dimmed
+// background repaints too; one repaint per return is fine.
+inline void backToList() {
+  if (!pageOpen()) return;
+  g_page = false;
+  g_lastActivityAt = millis();
+  Serial.println("[menu] page -> list");
+  draw();
+}
+
+// Call every loop(): the idle timeout - closes the whole menu
+// from the list or from a page alike, so a page can never wedge
+// the screen. (Navigation and activation are fed in from
+// main.cpp's button handling.)
 inline void loop() {
   if (g_open && millis() - g_lastActivityAt >= IDLE_TIMEOUT_MS) {
     Serial.println("[menu] idle timeout");

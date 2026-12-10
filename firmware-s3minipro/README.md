@@ -260,6 +260,24 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.4 — About page
+
+Built Dec 10, 2026, at Marcus's direction ("add 'about' to the
+menu list and basically make it show the splash screen text again
+over top of the dimmed character").
+
+- The menu now reads **Battle! / About / Cancel**. About shows
+  the boot splash text — **OpenPET**, device name, version,
+  panel, IMU — on a dark card over the menu's dimmed face.
+- About is the first **page entry** (`drawPage` in `src/menu.h`):
+  instead of closing the menu and running an action, activation
+  swaps the panel for the page. **Any button returns to the menu
+  list** (selection still on About); the ~10 s idle timeout
+  closes the whole menu from the page, and battle preemption /
+  mood-postcard suppression behave exactly as for the list,
+  because a page is a sub-state of menu-open. This is the
+  sub-screen seam the OpenPET-Desk detail pages will use.
+
 ## What's new in v3.4.1 — battles that repeat
 
 Built Dec 10, 2026, from Marcus's field report: reboot bought
@@ -409,13 +427,19 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
 - `sera-vice-v3.4.3-st7789-dio40-full.bin` — **v3.4.3**
   (1,885,936 bytes). Built Dec 10, 2026: menu navigation
   panel-only redraw + division-free dim + scan self-heal rate
-  limit (see "What's new in v3.4.3" above). **This is the
-  current build.** App-only twin:
+  limit (see "What's new in v3.4.3" above). App-only twin:
   `sera-vice-v3.4.3-st7789-app.bin` (1,820,400 bytes) at
   0x10000 — prefer that on a provisioned unit.
 
+- `sera-vice-v3.4.4-st7789-dio40-full.bin` — **v3.4.4**
+  (1,887,360 bytes). Built Dec 10, 2026: About menu page (see
+  "What's new in v3.4.4" above). **This is the current build.**
+  App-only twin: `sera-vice-v3.4.4-st7789-app.bin`
+  (1,821,824 bytes) at 0x10000 — prefer that on a provisioned
+  unit.
+
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.3-st7789-app.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.4-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at
