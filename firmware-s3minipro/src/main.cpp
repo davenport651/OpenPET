@@ -173,6 +173,7 @@ unsigned long lastStepAt = 0;
 bool stepPhase = false;
 
 unsigned long lastMotionAt = 0;    // last IMU/button/serial activity
+bool g_debug = true;  // v3.4.14 (Marcus): serial 'd' toggles; configurator later
 unsigned long lastGrumpAt = 0;
 unsigned long lastExcitedAt = 0;
 
@@ -393,7 +394,12 @@ void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   drawCurrentFace();
   if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen())
     drawWalkingOverlay();
-  Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
+  if (g_debug)
+    Serial.printf("[t=%lums] [mood] %s%s idle=%lums\n", millis(),
+                  moodName(m), moodSticky ? "" : " (transient)",
+                  millis() - lastMotionAt);
+  else
+    Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
 }
 
 // Enter a mood. holdMs = 0 means "sticky" (stays until something else
@@ -636,6 +642,10 @@ void onSerialCommand(char c) {
       Serial.printf("[imu] a=(%.2f, %.2f, %.2f) g=(%.1f, %.1f, %.1f) ok=%d\n",
                     accelData.accelX, accelData.accelY, accelData.accelZ,
                     gyroData.gyroX, gyroData.gyroY, gyroData.gyroZ, imuOk);
+      break;
+    case 'd':
+      g_debug = !g_debug;
+      Serial.printf("[debug] %s (t=%lums)\n", g_debug ? "on" : "off", millis());
       break;
     case '?': printHelp(); break;
     default: break;
@@ -988,6 +998,14 @@ void setup() {
                              []() { Battle::toggleSearch(); },
                              nullptr, nullptr, nullptr};
   Menu::addEntry(battleEntry);
+  // Mute (v3.4.14, Marcus): checkmark label follows state.
+  Menu::Entry muteEntry = {nullptr,
+                           []() { return Jingles::muted ? "Mute [x]" : "Mute [ ]"; },
+                           []() { Jingles::muted = !Jingles::muted;
+                                  Serial.printf("[mute] %s\n",
+                                                Jingles::muted ? "on" : "off"); },
+                           nullptr, nullptr, nullptr};
+  Menu::addEntry(muteEntry);
   // About (v3.4.4): a page entry - no action, drawPage instead.
   // Registered after Battle so the list reads Battle! / About /
   // Cancel (Cancel is core-owned and always last).

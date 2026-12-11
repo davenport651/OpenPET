@@ -20,6 +20,7 @@
 
 // --- The chart's jingles, verbatim from mood-chart.md ---------------
 namespace Jingles {
+inline bool muted = false;  // v3.4.14: menu Mute toggle (RAM only for now)
 static const char GREETING[]     = "Greeting:d=8,o=5,b=140:c,e,g,4c6";
 static const char DONE[]         = "Done:d=8,o=5,b=150:g,4c6";
 static const char EXCITED[]      = "Excited:d=16,o=5,b=160:c,e,g,c6,8g,4c6";
@@ -53,6 +54,7 @@ static float _rtttlNoteFreq(char note, bool sharp, int octave) {
 }
 
 inline void playJingle(const char* rtttl) {
+  if (Jingles::muted) return;
   // Split "Name:settings:notes"
   const char* settings = strchr(rtttl, ':');
   const char* notes = settings ? strchr(settings + 1, ':') : nullptr;
@@ -98,6 +100,7 @@ inline void playJingle(const char* rtttl) {
 }
 
 inline void playTone(unsigned freq, unsigned ms) {
+  if (Jingles::muted) { delay(ms); return; }
   tone(BUZZER_PIN, freq, ms);
   delay(ms);
 }
