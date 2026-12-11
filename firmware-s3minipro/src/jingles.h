@@ -97,7 +97,13 @@ inline void playJingle(const char* rtttl) {
   noTone(BUZZER_PIN);
 }
 
+inline void playTone(unsigned freq, unsigned ms) {
+  tone(BUZZER_PIN, freq, ms);
+  delay(ms);
+}
+
 #else  // no buzzer on this board (yet) - log instead of playing
+inline void playTone(unsigned, unsigned) {}
 inline void playJingle(const char* rtttl) {
   const char* colon = strchr(rtttl, ':');
   Serial.printf("[silent] jingle would play: %.*s\n",

@@ -108,6 +108,7 @@
 #include <ArduinoJson.h>
 #include <BLEAdvertisedDevice.h>
 #include <BLEClient.h>
+#include "jingles.h"
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEServer.h>
@@ -431,6 +432,13 @@ inline void drawPhase(int phase) {
                                : ThemePack::EXTRA_BATTLE_LOSE; break;
     }
     g_drawHook(frame);
+    // v3.4.11 (Marcus): attack = high plink, defend = low bump.
+    // Phase 1 winner attacks; phase 2 loser attacks back.
+    if (phase == 1 || phase == 2) {
+      bool weAttack = (phase == 1) == g_weWon;
+      if (weAttack) playTone(1800, 60);
+      else playTone(180, 90);
+    }
   } else if (phase == 3 && g_moodHook) {
     // No battle art in the pack: the result still lands as a mood.
     g_moodHook(g_weWon ? MOOD_HAPPY : MOOD_GRUMPY);

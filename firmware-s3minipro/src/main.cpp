@@ -383,12 +383,13 @@ void drawWalkingOverlay() {
 
 // Put a mood on the display itself (jingle + redraw + log line).
 void showMood(Mood m, bool sticky, unsigned long expiresAt) {
+  bool changed = (m != mood);
   mood = m;
   moodSticky = sticky;
   moodExpiresAt = expiresAt;
   animTick = 0;
   const char* j = jingleFor(m);
-  if (j) playJingle(j);  // silent stub on this hardware - see jingles.h
+  if (j && changed) playJingle(j);  // v3.4.11: no repeat jingle for same mood
   drawCurrentFace();
   if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen())
     drawWalkingOverlay();
@@ -765,7 +766,9 @@ void pollImu() {
   // motion sustained ~0.5 s: one lively sample is a desk bump, half
   // a second of it is a hand picking her up. Any motion still counts
   // as activity for the sleep timer either way.
-  bool motionNow = (fabsf(mag - 1.0f) > 0.35f || gyroMag > 70.0f);
+  // v3.4.11 (Marcus): 0.35 g / 70 dps was too deaf - she fell
+  // asleep while being gently moved. Gentler gate for activity/wake.
+  bool motionNow = (fabsf(mag - 1.0f) > 0.15f || gyroMag > 30.0f || jerk > 0.12f);
   if (motionNow) {
     noteActivity();
     if (motionSince == 0) motionSince = now;
