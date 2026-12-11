@@ -1170,6 +1170,10 @@ void loop() {
       Battle::state() == Battle::IDLE && !Menu::isOpen() &&
       now - lastMotionAt > SLEEP_AFTER_MS) {
     g_moodReason = "idle-sleep";
+    if (g_debug)
+      Serial.printf("[debug] idle-sleep fired: now=%lu lastMotion=%lu diff=%lu thresh=%lu\n",
+                    now, lastMotionAt, now - lastMotionAt,
+                    (unsigned long)SLEEP_AFTER_MS);
     enterMood(MOOD_SLEEPY, 0);
   }
 
