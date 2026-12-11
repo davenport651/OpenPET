@@ -249,7 +249,13 @@ const unsigned long SCAN_RESTART_GAP_MS = 250UL;  // stop->start settle gap
 bool g_advConfigured = false;   // advertising payload built exactly once
 char g_lastFailAddr[20] = "";   // peer whose exchange just failed...
 unsigned long g_lastFailAt = 0;  // ...ignored briefly so we don't hammer it
-const unsigned long FAIL_COOLDOWN_MS = 3000UL;
+const unsigned long FAIL_COOLDOWN_MS = 5000UL;
+// v3.4.8 (Marcus, Dec 11): v3.4.7 unmasked a retry storm - 14
+// connect attempts in one 45 s search, relay starved, chip hot.
+// Cap dial attempts per search and back off; a failed battle must
+// cost a grumpy face, not the WiFi link.
+const int MAX_DIAL_ATTEMPTS = 3;
+int g_dialAttempts = 0;
 
 class ServerCallbacks : public BLEServerCallbacks {
   // Logged (v3.4.7): if onConnect fires while WE are dialling out
@@ -487,6 +493,7 @@ inline void toggleSearch() {
   }
   g_diagServiceAds = g_diagRejState = g_diagRejFound =
       g_diagRejCooldown = 0;
+  g_dialAttempts = 0;
   g_peerId[0] = '\0';
   g_lastFailAddr[0] = '\0';  // fresh search, fresh chances
   g_infoChar->setValue(infoJson().c_str());
@@ -510,9 +517,14 @@ inline void runConnect() {
   BLEClient* client = BLEDevice::createClient();
   bool ok = false;
   String peerAddr = g_found->getAddress().toString();
-  Serial.printf("[battle] dialling %s\n", peerAddr.c_str());
+  g_dialAttempts++;
+  unsigned long dialStartedAt = millis();
+  Serial.printf("[battle] dialling %s (attempt %d/%d, addrType %d)\n",
+                peerAddr.c_str(), g_dialAttempts, MAX_DIAL_ATTEMPTS,
+                (int)g_found->getAddressType());
   if (!client->connect(g_found)) {
-    Serial.println("[battle] connect failed");
+    Serial.printf("[battle] connect failed after %lu ms\n",
+                  millis() - dialStartedAt);
   } else {
     BLERemoteService* svc = client->getService(SERVICE_UUID);
     BLERemoteCharacteristic* ch =
@@ -551,8 +563,18 @@ inline void runConnect() {
     strncpy(g_lastFailAddr, peerAddr.c_str(), sizeof(g_lastFailAddr) - 1);
     g_lastFailAddr[sizeof(g_lastFailAddr) - 1] = '\0';
     g_lastFailAt = millis();
-    Serial.println("[battle] exchange failed - back to searching");
-    scanStart();
+    if (g_dialAttempts >= MAX_DIAL_ATTEMPTS) {
+      // Give up this search early rather than hammering the radio
+      // (v3.4.8). Grumpy beat, relay gets its radio back.
+      Serial.println("[battle] dial attempt cap reached - giving up search");
+      allStop();
+      g_state = IDLE;
+      g_failGrumpyUntil = millis() + FAIL_GRUMPY_MS;
+      if (g_moodHook) g_moodHook(MOOD_GRUMPY);
+    } else {
+      Serial.println("[battle] exchange failed - back to searching");
+      scanStart();
+    }
   }
 }
 
