@@ -545,7 +545,6 @@ inline void runConnect() {
     g_client->setClientCallbacks(&g_clientCallbacks);
   }
   BLEClient* client = g_client;
-  client->clearServices();  // drop previous peer's service cache
   g_clientDisconnected = false;
   bool ok = false;
   bool wasConnected = false;
