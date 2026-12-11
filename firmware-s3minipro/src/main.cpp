@@ -608,7 +608,14 @@ void printHelp() {
 void onSerialCommand(char c) {
   noteActivity();
   switch (c) {
-    case 'c': enterMood(MOOD_CONTENT, 0); break;
+    case 'c':
+      // v3.4.12 (Marcus): configurator Content showed Smug -
+      // enterMood(CONTENT,0) is the "back to auto" path, which
+      // resurfaces a held agent mood (the smug greet). Serial
+      // Content means Content: force it locally, sticky.
+      localInForce = true;
+      showMood(MOOD_CONTENT, true, 0);
+      break;
     case 'h': enterMood(MOOD_HAPPY, 3500); break;
     case 't': enterMood(MOOD_THINKING, 5000); break;
     case 'e': enterMood(MOOD_EXCITED, 3000); break;
