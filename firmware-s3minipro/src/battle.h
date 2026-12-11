@@ -283,14 +283,21 @@ class ServerCallbacks : public BLEServerCallbacks {
 // before deleting the client.
 volatile bool g_clientDisconnected = false;
 class ClientCallbacks : public BLEClientCallbacks {
-  void onConnect(BLEClient*) override {
-    Serial.println("[battle] client onConnect");
-  }
+  // Flag only, no Serial from Bluedroid's task (v3.4.10: the
+  // v3.4.9 build panicked - stack canary in IDLE0 - after a
+  // failed second-battle dial; keep callback work minimal).
   void onDisconnect(BLEClient*) override {
     g_clientDisconnected = true;
-    Serial.println("[battle] client onDisconnect");
   }
 };
+ClientCallbacks g_clientCallbacks;
+// v3.4.10: ONE persistent client for the life of the device.
+// Create/delete per battle churned GATTC app registration
+// (appId increments every createClient, unregister is async in
+// the destructor) - battle one's teardown was still in flight
+// when battle two dialled, connect() rejected in 0-1 ms, and
+// v3.4.9's wait-then-delete still panicked. Never delete it.
+BLEClient* g_client = nullptr;
 
 class InfoCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
@@ -533,9 +540,13 @@ inline void runConnect() {
   // through one connect/disconnect cycle is a known ESP32 Arduino
   // BLE wedge (later connect() calls fail silently). Cheap to make,
   // delete it when done.
-  BLEClient* client = BLEDevice::createClient();
+  if (!g_client) {
+    g_client = BLEDevice::createClient();
+    g_client->setClientCallbacks(&g_clientCallbacks);
+  }
+  BLEClient* client = g_client;
+  client->clearServices();  // drop previous peer's service cache
   g_clientDisconnected = false;
-  client->setClientCallbacks(new ClientCallbacks());
   bool ok = false;
   bool wasConnected = false;
   String peerAddr = g_found->getAddress().toString();
@@ -582,8 +593,7 @@ inline void runConnect() {
                   millis() - waitStart,
                   g_clientDisconnected ? "seen" : "TIMED OUT");
   }
-  delay(300);  // settle gap before the interface is reused
-  delete client;
+  delay(300);  // settle gap; client itself is never deleted
   // Our own link is down. If Bluedroid echoed it through the
   // server callbacks (failure 4), do not let that flag outlive
   // the connection it described. A late onConnect arriving after
