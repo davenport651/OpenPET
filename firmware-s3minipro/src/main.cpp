@@ -173,7 +173,8 @@ unsigned long lastStepAt = 0;
 bool stepPhase = false;
 
 unsigned long lastMotionAt = 0;    // last IMU/button/serial activity
-bool g_debug = true;  // v3.4.14 (Marcus): serial 'd' toggles; configurator later
+bool g_debug = true;
+const char* g_moodReason = "?";  // v3.4.15: who asked for this mood  // v3.4.14 (Marcus): serial 'd' toggles; configurator later
 unsigned long lastGrumpAt = 0;
 unsigned long lastExcitedAt = 0;
 
@@ -395,9 +396,9 @@ void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen())
     drawWalkingOverlay();
   if (g_debug)
-    Serial.printf("[t=%lums] [mood] %s%s idle=%lums\n", millis(),
+    Serial.printf("[t=%lums] [mood] %s%s idle=%lums via=%s\n", millis(),
                   moodName(m), moodSticky ? "" : " (transient)",
-                  millis() - lastMotionAt);
+                  millis() - lastMotionAt, g_moodReason);
   else
     Serial.printf("[mood] %s%s\n", moodName(m), moodSticky ? "" : " (transient)");
 }
@@ -411,6 +412,7 @@ enum MoodSource { SRC_LOCAL, SRC_AGENT };
 void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
   unsigned long now = millis();
   if (src == SRC_AGENT) {
+    g_moodReason = "agent-push";
     if (m != MOOD_SLEEPY) {
       lastMotionAt = now;  // a push is activity (v3.4.13, Marcus)
       // ...and it bumps her out of local sleep: a pushed face
@@ -446,6 +448,7 @@ void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
 // The displayed local mood has lapsed: hand the display back to the
 // agent layer if a push is still held, else settle at rest.
 void releaseLocal() {
+  g_moodReason = "release-local";
   localInForce = false;
   unsigned long now = millis();
   if (agentActive && (agentSticky || now < agentExpiresAt)) {
@@ -621,6 +624,7 @@ void printHelp() {
 }
 
 void onSerialCommand(char c) {
+  g_moodReason = "serial";
   noteActivity();
   switch (c) {
     case 'c':
@@ -1165,6 +1169,7 @@ void loop() {
       !(localInForce && !moodSticky) &&
       Battle::state() == Battle::IDLE && !Menu::isOpen() &&
       now - lastMotionAt > SLEEP_AFTER_MS) {
+    g_moodReason = "idle-sleep";
     enterMood(MOOD_SLEEPY, 0);
   }
 
