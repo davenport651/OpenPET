@@ -273,6 +273,25 @@ class ServerCallbacks : public BLEServerCallbacks {
   }
 };
 
+// v3.4.9 (Marcus, Dec 11): second-battle connect() failed after
+// 0 ms - the local stack rejecting the dial synchronously, before
+// any radio work. Prime suspect: runConnect() called disconnect()
+// (async in Bluedroid) and immediately deleted the client, so the
+// GATTC interface/connection teardown from battle one had not
+// completed when battle two tried to open a new connection.
+// Track the client disconnect callback and wait for it (bounded)
+// before deleting the client.
+volatile bool g_clientDisconnected = false;
+class ClientCallbacks : public BLEClientCallbacks {
+  void onConnect(BLEClient*) override {
+    Serial.println("[battle] client onConnect");
+  }
+  void onDisconnect(BLEClient*) override {
+    g_clientDisconnected = true;
+    Serial.println("[battle] client onDisconnect");
+  }
+};
+
 class InfoCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
     String v = c->getValue();
@@ -515,7 +534,10 @@ inline void runConnect() {
   // BLE wedge (later connect() calls fail silently). Cheap to make,
   // delete it when done.
   BLEClient* client = BLEDevice::createClient();
+  g_clientDisconnected = false;
+  client->setClientCallbacks(new ClientCallbacks());
   bool ok = false;
+  bool wasConnected = false;
   String peerAddr = g_found->getAddress().toString();
   g_dialAttempts++;
   unsigned long dialStartedAt = millis();
@@ -526,6 +548,7 @@ inline void runConnect() {
     Serial.printf("[battle] connect failed after %lu ms\n",
                   millis() - dialStartedAt);
   } else {
+    wasConnected = true;
     BLERemoteService* svc = client->getService(SERVICE_UUID);
     BLERemoteCharacteristic* ch =
         svc ? svc->getCharacteristic(INFO_UUID) : nullptr;
@@ -545,6 +568,21 @@ inline void runConnect() {
     }
   }
   client->disconnect();
+  if (wasConnected) {
+    // disconnect() is async: wait (bounded) for Bluedroid to
+    // finish tearing the connection down before deleting the
+    // client, or the next battle's connect() can be rejected
+    // synchronously by a stack that still holds battle one's
+    // connection (v3.4.9, see ClientCallbacks note).
+    unsigned long waitStart = millis();
+    while (!g_clientDisconnected && millis() - waitStart < 2000UL) {
+      delay(10);
+    }
+    Serial.printf("[battle] disconnect settled in %lu ms (callback %s)\n",
+                  millis() - waitStart,
+                  g_clientDisconnected ? "seen" : "TIMED OUT");
+  }
+  delay(300);  // settle gap before the interface is reused
   delete client;
   // Our own link is down. If Bluedroid echoed it through the
   // server callbacks (failure 4), do not let that flag outlive
