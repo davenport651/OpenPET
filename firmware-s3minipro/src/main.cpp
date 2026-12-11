@@ -465,7 +465,8 @@ Mood restMood() {
   // v3.4.13: sleep only on real idleness, and never over a held
   // agent mood - if Sera pushed a face, that face is the rest state.
   if (agentActive) return agentMood;
-  return (millis() - lastMotionAt > SLEEP_AFTER_MS) ? MOOD_SLEEPY : MOOD_CONTENT;
+  long idle = (long)(millis() - lastMotionAt);
+  return (idle > (long)SLEEP_AFTER_MS) ? MOOD_SLEEPY : MOOD_CONTENT;
 }
 
 // ---------------------------------------------------------------------
@@ -1165,14 +1166,22 @@ void loop() {
   // v3.4.13 (Marcus): local sleep ONLY on 5 min real idleness -
   // never over a held agent mood, never mid-battle/menu. Agent
   // sleep arrives as a push and needs no help from here.
+  // BUG FOUND Dec 11 (v3.4.16): `now` is captured at loop start,
+  // but pollImu() later in the same iteration stamps lastMotionAt
+  // with a FRESH millis() - a few ms in loop-now's future. Unsigned
+  // now-lastMotionAt underflows to ~49 days > threshold, so MOTION
+  // ITSELF triggered sleep (Marcus: "sensitivity set backwards").
+  // Fix: signed difference, clamped at zero.
+  long idleMs = (long)(millis() - lastMotionAt);
+  if (idleMs < 0) idleMs = 0;
   if (mood != MOOD_SLEEPY && !agentActive &&
       !(localInForce && !moodSticky) &&
       Battle::state() == Battle::IDLE && !Menu::isOpen() &&
-      now - lastMotionAt > SLEEP_AFTER_MS) {
+      idleMs > (long)SLEEP_AFTER_MS) {
     g_moodReason = "idle-sleep";
     if (g_debug)
       Serial.printf("[debug] idle-sleep fired: now=%lu lastMotion=%lu diff=%lu thresh=%lu\n",
-                    now, lastMotionAt, now - lastMotionAt,
+                    now, lastMotionAt, (unsigned long)idleMs,
                     (unsigned long)SLEEP_AFTER_MS);
     enterMood(MOOD_SLEEPY, 0);
   }
