@@ -88,3 +88,8 @@ research.
   hardware both sides. Emulator proves protocol; two Bluedroid
   stacks negotiating roles is the unproven half. Release 1
   prerequisite, not a sidetrack (Marcus 👍 Dec 11).
+- Landed Dec 11: repeat battles fixed (persistent BLE client,
+  v3.4.10a hardware-confirmed), piezo buzzer GPIO13 singing,
+  battle plink/bump, menu Mute, debug timestamps, sleep rules
+  (agent push or 5-min idle; unsigned-underflow backwards-sleep
+  bug fixed v3.4.16).
