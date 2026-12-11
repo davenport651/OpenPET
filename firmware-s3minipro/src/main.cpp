@@ -405,7 +405,12 @@ enum MoodSource { SRC_LOCAL, SRC_AGENT };
 void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
   unsigned long now = millis();
   if (src == SRC_AGENT) {
-    if (m != MOOD_SLEEPY) lastMotionAt = now;  // a push is activity
+    if (m != MOOD_SLEEPY) {
+      lastMotionAt = now;  // a push is activity (v3.4.13, Marcus)
+      // ...and it bumps her out of local sleep: a pushed face
+      // should never sit filed under a local Sleepy.
+      if (mood == MOOD_SLEEPY && localInForce) localInForce = false;
+    }
     agentMood = m;
     agentKind = AGENT_MOOD;      // a mood push replaces any postcard
     postcardActive = false;
