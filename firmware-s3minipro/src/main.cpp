@@ -113,7 +113,7 @@
 // ---------------------------------------------------------------------
 //  Tunables - the knobs Marcus will actually want to turn
 // ---------------------------------------------------------------------
-#define SLEEP_AFTER_MS 600000UL  // still this long -> Sleepy (10 min; v3.2 daily levels - the 3 min of v1-v3.1 was the test cycle)
+#define SLEEP_AFTER_MS 300000UL  // v3.4.13 (Marcus): actually idle 5 min -> Sleepy; agent-pushed sleep is the other path
 #define FLIP_HOLD_MS 600UL       // face-down this long -> Grumpy
 #define GRUMP_COOLDOWN_MS 8000UL
 #define EXCITED_COOLDOWN_MS 4000UL
@@ -405,6 +405,7 @@ enum MoodSource { SRC_LOCAL, SRC_AGENT };
 void enterMood(Mood m, unsigned long holdMs, MoodSource src = SRC_LOCAL) {
   unsigned long now = millis();
   if (src == SRC_AGENT) {
+    if (m != MOOD_SLEEPY) lastMotionAt = now;  // a push is activity
     agentMood = m;
     agentKind = AGENT_MOOD;      // a mood push replaces any postcard
     postcardActive = false;
@@ -447,6 +448,9 @@ void releaseLocal() {
 // Where she settles when a transient mood lapses: asleep if she's been
 // ignored long enough, Content otherwise.
 Mood restMood() {
+  // v3.4.13: sleep only on real idleness, and never over a held
+  // agent mood - if Sera pushed a face, that face is the rest state.
+  if (agentActive) return agentMood;
   return (millis() - lastMotionAt > SLEEP_AFTER_MS) ? MOOD_SLEEPY : MOOD_CONTENT;
 }
 
@@ -1131,7 +1135,12 @@ void loop() {
   // --- long stillness -> Sleepy (checked last; motion resets it).
   // Applies whenever she isn't mid-local-transient: a held push and
   // a sticky local mood both give way to sleep. ---
-  if (mood != MOOD_SLEEPY && !(localInForce && !moodSticky) &&
+  // v3.4.13 (Marcus): local sleep ONLY on 5 min real idleness -
+  // never over a held agent mood, never mid-battle/menu. Agent
+  // sleep arrives as a push and needs no help from here.
+  if (mood != MOOD_SLEEPY && !agentActive &&
+      !(localInForce && !moodSticky) &&
+      Battle::state() == Battle::IDLE && !Menu::isOpen() &&
       now - lastMotionAt > SLEEP_AFTER_MS) {
     enterMood(MOOD_SLEEPY, 0);
   }
