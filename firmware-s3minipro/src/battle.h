@@ -292,6 +292,10 @@ class ClientCallbacks : public BLEClientCallbacks {
 };
 ClientCallbacks g_clientCallbacks;
 // v3.4.10: ONE persistent client for the life of the device.
+// CONFIRMED Dec 11, 2026 (Marcus, hardware): repeat battles work
+// back-to-back on v3.4.10a; piezo buzzer on GPIO13 plays jingles.
+// The repeat-battle saga (v3.4.6-v3.4.9) root cause was the
+// create/delete client churn, not the emulator or teardown timing.
 // Create/delete per battle churned GATTC app registration
 // (appId increments every createClient, unregister is async in
 // the destructor) - battle one's teardown was still in flight
