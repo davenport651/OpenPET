@@ -363,6 +363,9 @@ inline int gapTap(struct ble_gap_event* event, void*) {
   if (event->type == BLE_GAP_EVENT_CONNECT)
     Serial.printf("[battle] GAP connect event: status=%d handle=%u\n",
                   event->connect.status, event->connect.conn_handle);
+  else if (event->type == BLE_GAP_EVENT_MTU)
+    Serial.printf("[battle] GAP MTU event: handle=%u mtu=%u\n",
+                  event->mtu.conn_handle, event->mtu.value);
   else if (event->type == BLE_GAP_EVENT_DISCONNECT)
     Serial.printf("[battle] GAP disconnect event: reason=%d "
                   "handle=%u\n", event->disconnect.reason,
