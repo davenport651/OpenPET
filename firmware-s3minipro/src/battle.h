@@ -385,6 +385,38 @@ inline void bleSetup() {
   g_bleReady = true;
 }
 
+// Kill BLE and start it again (Marcus, Dec 14: "Why do we have
+// to try to detect if something is still running? We don't care.
+// Kill anything BLE related and start again!"). He is right that
+// bluetooth.initialize-per-search is the honest shape: every
+// second-battle wedge so far has been stale stack state from the
+// previous encounter, and detecting each flavour individually is
+// whack-a-mole. BLEDevice::deinit() + bleSetup() rebuilds host,
+// server, service, scanner and advertising from scratch. WiFi /
+// PetLink are a separate stack and are not touched. Cost is a
+// brief re-init at search start; the targeted recoveries in
+// runConnect() stay as belt-and-braces for failures *within* a
+// search (a failed dial can still wedge its own retries).
+inline void bleRestart() {
+  if (g_bleReady) {
+    unsigned long t0 = millis();
+    BLEDevice::deinit(false);
+    g_bleReady = false;
+    g_server = nullptr;
+    g_infoChar = nullptr;
+    g_scan = nullptr;
+    g_client = nullptr;  // owned by the stack we just killed
+    g_advConfigured = false;
+    g_scanRunning = false;
+    g_peerConnected = false;
+    g_connectPending = false;
+    if (g_found) { delete g_found; g_found = nullptr; }
+    Serial.printf("[battle] BLE stack restarted in %lu ms\n",
+                  millis() - t0);
+  }
+  bleSetup();
+}
+
 inline void advertisingStart() {
   BLEAdvertising* adv = g_server->getAdvertising();
   if (!g_advConfigured) {
@@ -533,7 +565,7 @@ inline void toggleSearch() {
     return;
   }
   if (g_state != IDLE) return;
-  bleSetup();
+  bleRestart();  // fresh stack every search - no stale state
   g_scanRestartAt = 0;    // fresh search; no stale watchdog restart
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
@@ -561,6 +593,28 @@ inline void toggleSearch() {
   g_state = SEARCHING;
   Serial.println("[battle] searching for a partner...");
   if (g_moodHook) g_moodHook(MOOD_THINKING);
+}
+
+// Terminate any GAP-level connection to this peer, if one exists.
+// Returns true if there was one. Dec 14 second log: battle one's
+// disconnect settled cleanly (59 ms, callback seen), battle two's
+// first dial failed after 260 ms (a real attempt), and attempts
+// two and three failed after 0 ms with no recovery line - so the
+// wedge that time was not m_isConnected. NimBLE connect() also
+// instant-rejects when a GAP connection to the peer already
+// exists, or the client is busy (conn_id / task data) - state a
+// failed 260 ms attempt can leave behind. This clears the GAP
+// half; the caller logs the client half.
+inline bool terminateGapConn(BLEAdvertisedDevice* dev) {
+  ble_addr_t peer{};
+  memcpy(peer.val, dev->getAddress().getNative(), 6);
+  peer.type = dev->getAddressType();
+  ble_gap_conn_desc desc{};
+  if (ble_gap_conn_find_by_addr(&peer, &desc) != 0) return false;
+  Serial.printf("[battle] GAP connection to peer exists "
+                "(handle %u) - terminating\n", desc.conn_handle);
+  ble_gap_terminate(desc.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+  return true;
 }
 
 // The initiator's half of the exchange, run from loop() (never from
@@ -617,12 +671,22 @@ inline void runConnect() {
   String peerAddr = g_found->getAddress().toString();
   g_dialAttempts++;
   unsigned long dialStartedAt = millis();
+  Serial.printf("[battle] pre-dial client state: connected=%d "
+                "connId=%u\n", (int)client->isConnected(),
+                client->getConnId());
+  if (terminateGapConn(g_found)) delay(300);
   Serial.printf("[battle] dialling %s (attempt %d/%d, addrType %d)\n",
                 peerAddr.c_str(), g_dialAttempts, MAX_DIAL_ATTEMPTS,
                 (int)g_found->getAddressType());
   if (!client->connect(g_found)) {
     Serial.printf("[battle] connect failed after %lu ms\n",
                   millis() - dialStartedAt);
+    // A failed attempt can leave a pending GAP connect or a
+    // half-open connection that instant-rejects the next dial
+    // (Dec 14: 260 ms failure, then 0 ms, 0 ms). Cancel and
+    // terminate so the retry starts from a clean stack.
+    ble_gap_conn_cancel();
+    if (terminateGapConn(g_found)) delay(300);
   } else {
     wasConnected = true;
     BLERemoteService* svc = client->getService(SERVICE_UUID);

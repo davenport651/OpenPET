@@ -1032,6 +1032,7 @@ void setup() {
 // ---------------------------------------------------------------------
 void loop() {
   unsigned long now = millis();
+  jingleUpdate();  // v3.4.18: non-blocking beeper scheduler
 
   // --- inputs. Outside the menu (v3.3 behaviour, unchanged):
   // presses are feedback + PetLink events. HOLD OK ~1 s opens the

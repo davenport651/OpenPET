@@ -796,7 +796,8 @@ def main():
     ap.add_argument("--address", default=None,
                     help="this adapter's Bluetooth address, if the "
                          "emu can't read it from /sys")
-    ap.add_argument("--never-dial", action="store_true",
+    ap.add_argument("--never-dial", "--never-wait", dest="never_dial",
+                    action="store_true",
                     help="never initiate; always wait for the pet to "
                          "dial (Windows advertises a randomized "
                          "address, so the lower-MAC rule can be "

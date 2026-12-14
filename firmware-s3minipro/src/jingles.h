@@ -53,9 +53,37 @@ static float _rtttlNoteFreq(char note, bool sharp, int octave) {
   return 440.0f * powf(2.0f, (midi - 69) / 12.0f);
 }
 
+// Non-blocking player (v3.4.18, Marcus): tone() itself is async
+// (LEDC hardware), the delay()s were the blocker - a mood jingle
+// froze loop() for up to ~2.7 s (Disappointed), stalling buttons,
+// PetLink and the IMU. Now playJingle() pre-parses the tune into
+// a small note queue and returns immediately; jingleUpdate(),
+// called every loop(), advances it. A new jingle/tone preempts
+// whatever is playing.
+struct _QueuedNote { unsigned freq; unsigned ms; };
+static _QueuedNote _queue[24];
+static int _queueLen = 0;
+static int _queuePos = 0;
+static unsigned long _noteEndsAt = 0;
+
+inline void jingleUpdate() {
+  if (_queuePos >= _queueLen) return;
+  unsigned long now = millis();
+  if ((long)(now - _noteEndsAt) < 0) return;
+  if (_queuePos >= _queueLen) { noTone(BUZZER_PIN); return; }
+  _QueuedNote n = _queue[_queuePos++];
+  if (n.freq) tone(BUZZER_PIN, n.freq, (unsigned)(n.ms * 0.9));
+  else noTone(BUZZER_PIN);
+  _noteEndsAt = now + n.ms;
+  if (_queuePos >= _queueLen) {
+    // Last note is sounding via tone()'s own duration; nothing
+    // left to schedule. _noteEndsAt guards re-entry until it ends,
+    // then the early return above leaves the pin to tone().
+  }
+}
+
 inline void playJingle(const char* rtttl) {
   if (Jingles::muted) return;
-  // Split "Name:settings:notes"
   const char* settings = strchr(rtttl, ':');
   const char* notes = settings ? strchr(settings + 1, ':') : nullptr;
   if (!settings || !notes) return;
@@ -67,12 +95,13 @@ inline void playJingle(const char* rtttl) {
     if (*p == 'o' && *(p + 1) == '=') defOctave = atoi(p + 2);
     if (*p == 'b' && *(p + 1) == '=') bpm = atoi(p + 2);
   }
-  const long wholeNoteMs = (60000L / bpm) * 4;  // duration of a whole note
+  const long wholeNoteMs = (60000L / bpm) * 4;
 
+  _queueLen = 0;
   const char* p = notes + 1;
-  while (*p) {
+  while (*p && _queueLen < 24) {
     int duration = defDuration;
-    if (isdigit((uint8_t)*p)) {  // leading duration digits
+    if (isdigit((uint8_t)*p)) {
       duration = atoi(p);
       while (isdigit((uint8_t)*p)) p++;
     }
@@ -83,30 +112,31 @@ inline void playJingle(const char* rtttl) {
     if (isdigit((uint8_t)*p)) octave = *p++ - '0';
     bool dotted = false;
     if (*p == '.') { dotted = true; p++; }
-
     long noteMs = wholeNoteMs / duration;
     if (dotted) noteMs += noteMs / 2;
-
-    if (note == 'p') {
-      delay(noteMs);
-    } else {
+    unsigned freq = 0;
+    if (note != 'p') {
       float f = _rtttlNoteFreq(note, sharp, octave);
-      if (f > 0) tone(BUZZER_PIN, (unsigned)f, (unsigned)(noteMs * 0.9));
-      delay(noteMs);
+      if (f > 0) freq = (unsigned)f;
     }
+    _queue[_queueLen++] = {freq, (unsigned)noteMs};
     if (*p == ',') p++;
   }
-  noTone(BUZZER_PIN);
+  _queuePos = 0;
+  _noteEndsAt = 0;  // first note starts on next jingleUpdate()
 }
 
 inline void playTone(unsigned freq, unsigned ms) {
-  if (Jingles::muted) { delay(ms); return; }
-  tone(BUZZER_PIN, freq, ms);
-  delay(ms);
+  if (Jingles::muted) return;
+  _queue[0] = {freq, ms};
+  _queueLen = 1;
+  _queuePos = 0;
+  _noteEndsAt = 0;
 }
 
 #else  // no buzzer on this board (yet) - log instead of playing
 inline void playTone(unsigned, unsigned) {}
+inline void jingleUpdate() {}
 inline void playJingle(const char* rtttl) {
   const char* colon = strchr(rtttl, ':');
   Serial.printf("[silent] jingle would play: %.*s\n",
