@@ -354,11 +354,28 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   }
 };
 
+// GAP event tap (Dec 14): connect() failing after ~250 ms with a
+// GAP connection left behind means the link comes up and drops,
+// or is refused - the reason code says which. Log connect and
+// disconnect events with their status/reason; return 0 so the
+// library's own handling proceeds untouched.
+inline int gapTap(struct ble_gap_event* event, void*) {
+  if (event->type == BLE_GAP_EVENT_CONNECT)
+    Serial.printf("[battle] GAP connect event: status=%d handle=%u\n",
+                  event->connect.status, event->connect.conn_handle);
+  else if (event->type == BLE_GAP_EVENT_DISCONNECT)
+    Serial.printf("[battle] GAP disconnect event: reason=%d "
+                  "handle=%u\n", event->disconnect.reason,
+                  event->disconnect.conn.conn_handle);
+  return 0;
+}
+
 inline void bleSetup() {
   if (g_bleReady) return;
   char name[40];
   snprintf(name, sizeof(name), "OpenPET-%s", g_ourId);
   BLEDevice::init(name);
+  BLEDevice::setCustomGapHandler(gapTap);
   BLEDevice::setMTU(128);  // info JSON is ~60 bytes; default ATT
                            // payload is 20 (see header note, failure 1)
   g_server = BLEDevice::createServer();
