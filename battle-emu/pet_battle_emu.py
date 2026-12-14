@@ -575,6 +575,7 @@ class Emu:
                       "def": args.defense, "lvl": args.lvl}
         self.timeout = args.timeout
         self.address_override = args.address
+        self.never_dial = args.never_dial
         self.own_address = None
         self.peer = None            # dict: id + stats
         self.peer_address = None
@@ -720,13 +721,15 @@ class Emu:
                     device = found.pop("device")
                     decider = initiator_for(self.own_address,
                                             device.address)
-                    if decider == self.own_address.lower():
+                    if decider == self.own_address.lower() and \
+                            not self.never_dial:
                         await self.try_connect(device)
                         if self.done.is_set():
                             break
                     else:
-                        print("[emu] her address is lower - she "
-                              "initiates; waiting to be dialled... "
+                        print("[emu] waiting to be dialled "
+                              "(her address is lower, or "
+                              "--never-dial)... "
                               f"({server.status_line()})")
                         # She should connect within seconds; if she
                         # missed us, rescan after a breather.
@@ -793,6 +796,11 @@ def main():
     ap.add_argument("--address", default=None,
                     help="this adapter's Bluetooth address, if the "
                          "emu can't read it from /sys")
+    ap.add_argument("--never-dial", action="store_true",
+                    help="never initiate; always wait for the pet to "
+                         "dial (Windows advertises a randomized "
+                         "address, so the lower-MAC rule can be "
+                         "computed on different inputs by each side)")
     ap.add_argument("--selftest", action="store_true",
                     help="check the role/phase logic and exit")
     args = ap.parse_args()

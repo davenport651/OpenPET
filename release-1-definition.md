@@ -85,7 +85,7 @@ research.
 ## Added Dec 11, 2026
 - Second PET (post-holiday): another LOLIN S3 Mini Pro (~$10) + piezo
   to verify two-device battles / dual sprite exchange on real
-  hardware both sides. Emulator proves protocol; two Bluedroid
+  hardware both sides. Emulator proves protocol; two NimBLE
   stacks negotiating roles is the unproven half. Release 1
   prerequisite, not a sidetrack (Marcus 👍 Dec 11).
 - Landed Dec 11: repeat battles fixed (persistent BLE client,

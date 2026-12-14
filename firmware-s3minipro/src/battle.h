@@ -84,7 +84,7 @@
 //     search until reboot, while advertising kept running (the
 //     emu saw her searching; she never dialled). How the flag
 //     gets set without a matching clear is not hardware-proven
-//     yet - leading candidates: Bluedroid delivers
+//     yet - leading candidates: the NimBLE host delivers
 //     ESP_GATTS_CONNECT_EVT to our server when WE dial out as
 //     client (the link exposes our GATT server too), and the
 //     disconnect event is then lost in the disconnect()+delete
@@ -101,6 +101,22 @@
 //     are logged so a failed search self-reports why partners
 //     were rejected. The v3.4.6 scanner hardening stays - it is
 //     sound, it just was not this bug.
+//  5. Role disagreement (Dec 14, via Claude's code read): the
+//     lower-MAC rule only works if both sides compute it on the
+//     same two addresses. A Windows peer advertises a randomized
+//     address while its emulator decides from the public adapter
+//     address, so both sides can conclude "I dial" (collision)
+//     or "you dial" (deadlock). Fix (v3.4.17, Marcus): after a
+//     respond-wait expires with nobody dialling, flip a coin -
+//     heads, dial on the next sighting regardless of MAC order;
+//     tails, wait again and re-flip next expiry. Two PETs in
+//     disagreement re-roll every ~10 s, so they eventually split
+//     dial/wait instead of deadlocking forever. NOTE (Marcus,
+//     same day): in his actual emu runs the emu ALWAYS waits
+//     ("her address is lower"), so roles already agree there and
+//     this flip never triggers - it is a pet-to-pet safety net,
+//     not the fix for his second-battle failure. That one needs
+//     the pet's own serial diag line from a failed search.
 // =====================================================================
 #pragma once
 
@@ -114,6 +130,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <Preferences.h>
+// NimBLE GAP headers come in via BLEDevice.h
 
 #include "faces.h"  // Mood enum
 #include "themepack.h"  // EXTRA_BATTLE_* frame indices
@@ -241,6 +258,7 @@ unsigned long g_diagRejFound = 0;
 unsigned long g_diagRejCooldown = 0;
 unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
+bool g_missedTurn = false;  // coin flip said: dial next sighting
 unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
 bool g_scanRunning = false;     // our view of the scanner, for self-heal
 unsigned long g_scanStartedAt = 0;  // last successful scanStart()
@@ -261,7 +279,7 @@ int g_dialAttempts = 0;
 class ServerCallbacks : public BLEServerCallbacks {
   // Logged (v3.4.7): if onConnect fires while WE are dialling out
   // in runConnect(), that is the failure-4 mechanism caught in
-  // the act - Bluedroid reporting our own client link to our
+  // the act - the NimBLE host reporting our own client link to our
   // server callbacks.
   void onConnect(BLEServer*) override {
     g_peerConnected = true;
@@ -277,14 +295,14 @@ class ServerCallbacks : public BLEServerCallbacks {
 // v3.4.9 (Marcus, Dec 11): second-battle connect() failed after
 // 0 ms - the local stack rejecting the dial synchronously, before
 // any radio work. Prime suspect: runConnect() called disconnect()
-// (async in Bluedroid) and immediately deleted the client, so the
+// (async in the NimBLE host) and immediately deleted the client, so the
 // GATTC interface/connection teardown from battle one had not
 // completed when battle two tried to open a new connection.
 // Track the client disconnect callback and wait for it (bounded)
 // before deleting the client.
 volatile bool g_clientDisconnected = false;
 class ClientCallbacks : public BLEClientCallbacks {
-  // Flag only, no Serial from Bluedroid's task (v3.4.10: the
+  // Flag only, no Serial from the NimBLE host task (v3.4.10: the
   // v3.4.9 build panicked - stack canary in IDLE0 - after a
   // failed second-battle dial; keep callback work minimal).
   void onDisconnect(BLEClient*) override {
@@ -539,6 +557,7 @@ inline void toggleSearch() {
   scanStart();  // continuous, callback-driven, results cleared
   g_searchStartedAt = millis();
   g_respondWaitAt = 0;
+  g_missedTurn = false;
   g_state = SEARCHING;
   Serial.println("[battle] searching for a partner...");
   if (g_moodHook) g_moodHook(MOOD_THINKING);
@@ -557,6 +576,41 @@ inline void runConnect() {
     g_client->setClientCallbacks(&g_clientCallbacks);
   }
   BLEClient* client = g_client;
+  // Wedged-client escape hatch (Dec 14 log: second battle dialled
+  // and connect() failed after 0 ms, three times). A 0 ms failure
+  // is a synchronous local rejection, and the library's first
+  // check is m_isConnected - if battle one's disconnect event was
+  // lost or arrived with a mismatched conn_id (the library breaks
+  // out without clearing the flag), every later connect() returns
+  // false instantly, forever, until reboot. The persistent client
+  // (v3.4.10) made that flag load-bearing for the device's life.
+  // So: if the client still believes it is connected before a
+  // dial, try a clean disconnect first; if it still believes it
+  // after that, the client object itself is the wedge - replace
+  // it. This is the ONLY path that deletes the client, and only
+  // when it is provably stuck.
+  if (client->isConnected()) {
+    Serial.println("[battle] client still thinks it is connected "
+                   "before dial - attempting recovery");
+    g_clientDisconnected = false;
+    client->disconnect();
+    unsigned long waitStart = millis();
+    while (client->isConnected() &&
+           millis() - waitStart < 2000UL) {
+      delay(10);
+    }
+    if (client->isConnected()) {
+      Serial.println("[battle] client wedged connected - "
+                     "replacing it");
+      delete g_client;
+      g_client = BLEDevice::createClient();
+      g_client->setClientCallbacks(&g_clientCallbacks);
+      client = g_client;
+    } else {
+      Serial.printf("[battle] client recovered in %lu ms\n",
+                    millis() - waitStart);
+    }
+  }
   g_clientDisconnected = false;
   bool ok = false;
   bool wasConnected = false;
@@ -591,7 +645,7 @@ inline void runConnect() {
   }
   client->disconnect();
   if (wasConnected) {
-    // disconnect() is async: wait (bounded) for Bluedroid to
+    // disconnect() is async: wait (bounded) for the host to
     // finish tearing the connection down before deleting the
     // client, or the next battle's connect() can be rejected
     // synchronously by a stack that still holds battle one's
@@ -603,9 +657,33 @@ inline void runConnect() {
     Serial.printf("[battle] disconnect settled in %lu ms (callback %s)\n",
                   millis() - waitStart,
                   g_clientDisconnected ? "seen" : "TIMED OUT");
+    if (!g_clientDisconnected) {
+      // client->disconnect() may not drop the whole radio link;
+      // the library clears its connected flag only on the GAP
+      // disconnect event (Dec 14 log). If the
+      // link is still up, force it down at GAP level now, while
+      // we still know the peer address - otherwise the persistent
+      // client's stale flag rejects every later dial in 0 ms.
+      Serial.println("[battle] forcing link down (GAP terminate)");
+      // This build is NimBLE, not Bluedroid: find the GAP
+      // connection by peer address and terminate it directly.
+      ble_addr_t peer{};
+      memcpy(peer.val, g_found->getAddress().getNative(), 6);
+      peer.type = g_found->getAddressType();
+      ble_gap_conn_desc desc{};
+      if (ble_gap_conn_find_by_addr(&peer, &desc) == 0)
+        ble_gap_terminate(desc.conn_handle,
+                          BLE_ERR_REM_USER_CONN_TERM);
+      unsigned long t0 = millis();
+      while (!g_clientDisconnected && millis() - t0 < 2000UL)
+        delay(10);
+      Serial.printf("[battle] force-down %s after %lu ms\n",
+                    g_clientDisconnected ? "settled" : "TIMED OUT",
+                    millis() - t0);
+    }
   }
   delay(300);  // settle gap; client itself is never deleted
-  // Our own link is down. If Bluedroid echoed it through the
+  // Our own link is down. If the host echoed it through the
   // server callbacks (failure 4), do not let that flag outlive
   // the connection it described. A late onConnect arriving after
   // this is handled by the staleness expiry in loop() and the
@@ -719,7 +797,11 @@ inline void loop() {
       // both compute the same roles.
       String ours = BLEDevice::getAddress().toString();
       String theirs = g_found->getAddress().toString();
-      if (ours < theirs) {
+      if (ours < theirs || g_missedTurn) {
+        if (g_missedTurn && !(ours < theirs))
+          Serial.println("[battle] coin flip: dialling despite "
+                         "MAC order");
+        g_missedTurn = false;  // spent, win or lose - re-flip later
         scanStop();
         g_connectPending = true;  // runConnect() in a moment
       } else {
@@ -734,6 +816,12 @@ inline void loop() {
     if (g_respondWaitAt && now - g_respondWaitAt > RESPOND_WAIT_MS &&
         !g_peerConnected) {
       g_respondWaitAt = 0;
+      // Nobody dialled: the role rule may have disagreed (header
+      // note, failure 5). Coin flip for the next sighting.
+      g_missedTurn = (esp_random() & 1) != 0;
+      Serial.printf("[battle] nobody dialled - coin flip: %s\n",
+                    g_missedTurn ? "dial next sighting"
+                                 : "wait again");
       scanStart();
     }
     // Scanner self-heal + watchdog (header note, failure 3):
