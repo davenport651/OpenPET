@@ -122,15 +122,39 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include "jingles.h"
+#include <Preferences.h>
+#include <esp_arduino_version.h>
+
+// Core 4.0 (Dec 15, 2026, Marcus's ruling: prototype on the
+// newest libraries, security updates included) refactored the
+// BLE library: single <BLE.h>, BLEClass singleton `BLE`, value
+// handles, lambda callbacks, BTStatus returns. The old envs
+// (core 3.3.12) keep building through the #if branches below;
+// the encounter logic is shared, only the plumbing differs.
+// The MTU-exchange race that wedged second battles (Windows
+// initiates MTU before the library registers the connect; the
+// library's own request gets BLE_HS_EALREADY and connect()
+// fails with the link left up - hardware-confirmed Dec 15 by
+// GAP MTU-before-connect event order) is fixed upstream in
+// 3.3.13+ / core 4.0. Workarounds for it (per-search stack
+// restart, wedged-client replacement, GAP force-down) stay in
+// for the first core-4.0 hardware test and come out one at a
+// time after it passes (Marcus/Claude plan, Dec 14).
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+#define OPENPET_BLE_CORE4 1
+#include <BLE.h>
+#include <host/ble_gap.h>  // raw NimBLE GAP (tap + terminate)
+#else
+#define OPENPET_BLE_CORE4 0
 #include <BLEAdvertisedDevice.h>
 #include <BLEClient.h>
-#include "jingles.h"
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
-#include <Preferences.h>
 // NimBLE GAP headers come in via BLEDevice.h
+#endif
 
 #include "faces.h"  // Mood enum
 #include "themepack.h"  // EXTRA_BATTLE_* frame indices
@@ -235,9 +259,17 @@ inline bool resolveBattle(bool weInitiated, const Stats& us,
 }
 
 // ---- BLE plumbing -----------------------------------------------------
+// Core 4.0 handles are values (shared ownership, default = null);
+// core 3.x are raw pointers. Same names, per-core types.
+#if OPENPET_BLE_CORE4
+BLEServer g_server;
+BLECharacteristic g_infoChar;
+BLEScan g_scan;
+#else
 BLEServer* g_server = nullptr;
 BLECharacteristic* g_infoChar = nullptr;
 BLEScan* g_scan = nullptr;
+#endif
 BLEAdvertisedDevice* g_found = nullptr;  // heap copy from the scan callback
 bool g_connectPending = false;
 bool g_peerConnected = false;   // a client is on our server right now
@@ -276,21 +308,25 @@ const unsigned long FAIL_COOLDOWN_MS = 5000UL;
 const int MAX_DIAL_ATTEMPTS = 3;
 int g_dialAttempts = 0;
 
+// Logged (v3.4.7): if onConnect fires while WE are dialling out
+// in runConnect(), that is the failure-4 mechanism caught in
+// the act - the NimBLE host reporting our own client link to our
+// server callbacks.
+inline void onServerConnect() {
+  g_peerConnected = true;
+  g_peerConnectedAt = millis();
+  Serial.println("[battle] server onConnect");
+}
+inline void onServerDisconnect() {
+  g_peerConnected = false;
+  Serial.println("[battle] server onDisconnect");
+}
+#if !OPENPET_BLE_CORE4
 class ServerCallbacks : public BLEServerCallbacks {
-  // Logged (v3.4.7): if onConnect fires while WE are dialling out
-  // in runConnect(), that is the failure-4 mechanism caught in
-  // the act - the NimBLE host reporting our own client link to our
-  // server callbacks.
-  void onConnect(BLEServer*) override {
-    g_peerConnected = true;
-    g_peerConnectedAt = millis();
-    Serial.println("[battle] server onConnect");
-  }
-  void onDisconnect(BLEServer*) override {
-    g_peerConnected = false;
-    Serial.println("[battle] server onDisconnect");
-  }
+  void onConnect(BLEServer*) override { onServerConnect(); }
+  void onDisconnect(BLEServer*) override { onServerDisconnect(); }
 };
+#endif
 
 // v3.4.9 (Marcus, Dec 11): second-battle connect() failed after
 // 0 ms - the local stack rejecting the dial synchronously, before
@@ -301,15 +337,16 @@ class ServerCallbacks : public BLEServerCallbacks {
 // Track the client disconnect callback and wait for it (bounded)
 // before deleting the client.
 volatile bool g_clientDisconnected = false;
+// Flag only, no Serial from the NimBLE host task (v3.4.10: the
+// v3.4.9 build panicked - stack canary in IDLE0 - after a
+// failed second-battle dial; keep callback work minimal).
+inline void onClientDisconnect() { g_clientDisconnected = true; }
+#if !OPENPET_BLE_CORE4
 class ClientCallbacks : public BLEClientCallbacks {
-  // Flag only, no Serial from the NimBLE host task (v3.4.10: the
-  // v3.4.9 build panicked - stack canary in IDLE0 - after a
-  // failed second-battle dial; keep callback work minimal).
-  void onDisconnect(BLEClient*) override {
-    g_clientDisconnected = true;
-  }
+  void onDisconnect(BLEClient*) override { onClientDisconnect(); }
 };
 ClientCallbacks g_clientCallbacks;
+#endif
 // v3.4.10: ONE persistent client for the life of the device.
 // CONFIRMED Dec 11, 2026 (Marcus, hardware): repeat battles work
 // back-to-back on v3.4.10a; piezo buzzer on GPIO13 plays jingles.
@@ -320,21 +357,29 @@ ClientCallbacks g_clientCallbacks;
 // the destructor) - battle one's teardown was still in flight
 // when battle two dialled, connect() rejected in 0-1 ms, and
 // v3.4.9's wait-then-delete still panicked. Never delete it.
+#if OPENPET_BLE_CORE4
+BLEClient g_client;
+bool g_clientCreated = false;
+#else
 BLEClient* g_client = nullptr;
+#endif
 
+inline void onInfoWrite(const String& v) {
+  if (v.length() && parseInfo(v)) {
+    g_peerInfoIn = true;
+    g_peerInfoAt = millis();
+    Serial.printf("[battle] peer info in: %s\n", v.c_str());
+  }
+}
+#if !OPENPET_BLE_CORE4
 class InfoCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
-    String v = c->getValue();
-    if (v.length() && parseInfo(v)) {
-      g_peerInfoIn = true;
-      g_peerInfoAt = millis();
-      Serial.printf("[battle] peer info in: %s\n", v.c_str());
-    }
+    onInfoWrite(c->getValue());
   }
 };
+#endif
 
-class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
-  void onResult(BLEAdvertisedDevice dev) override {
+inline void onScanResult(BLEAdvertisedDevice dev) {
     if (!dev.haveServiceUUID() ||
         !dev.isAdvertisingService(BLEUUID(SERVICE_UUID)))
       return;
@@ -351,15 +396,27 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     g_foundAt = millis();
     Serial.printf("[battle] found a partner: %s\n",
                   dev.getAddress().toString().c_str());
+}
+#if !OPENPET_BLE_CORE4
+class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice dev) override {
+    onScanResult(dev);
   }
 };
+#endif
 
 // GAP event tap (Dec 14): connect() failing after ~250 ms with a
 // GAP connection left behind means the link comes up and drops,
 // or is refused - the reason code says which. Log connect and
 // disconnect events with their status/reason; return 0 so the
 // library's own handling proceeds untouched.
+#if OPENPET_BLE_CORE4
+inline int gapTap(void* rawEvent, void*) {
+  struct ble_gap_event* event =
+      static_cast<struct ble_gap_event*>(rawEvent);
+#else
 inline int gapTap(struct ble_gap_event* event, void*) {
+#endif
   if (event->type == BLE_GAP_EVENT_CONNECT)
     Serial.printf("[battle] GAP connect event: status=%d handle=%u\n",
                   event->connect.status, event->connect.conn_handle);
@@ -377,6 +434,49 @@ inline void bleSetup() {
   if (g_bleReady) return;
   char name[40];
   snprintf(name, sizeof(name), "OpenPET-%s", g_ourId);
+#if OPENPET_BLE_CORE4
+  BTStatus status = BLE.begin(name);
+  if (!status) {
+    Serial.printf("[battle] BLE.begin FAILED: %s\n",
+                  status.toString());
+    return;
+  }
+  BLE.setCustomGapHandler(gapTap);
+  BLE.setMTU(128);  // info JSON is ~60 bytes; default ATT
+                    // payload is 20 (see header note, failure 1)
+  g_server = BLE.createServer();
+  g_server.onConnect([](BLEServer&, const BLEConnInfo&) {
+    onServerConnect();
+  });
+  g_server.onDisconnect(
+      [](BLEServer&, const BLEConnInfo&, uint8_t) {
+        onServerDisconnect();
+      });
+  // BLE.end() drops the GATT database; rebuild it every setup.
+  BLEService svc = g_server.createService(BLEUUID(SERVICE_UUID));
+  g_infoChar = svc.createCharacteristic(
+      BLEUUID(INFO_UUID),
+      BLEProperty::Read | BLEProperty::Write | BLEProperty::WriteNR,
+      BLEPermission::ReadWriteOpen);
+  g_infoChar.onWrite([](BLECharacteristic& c, const BLEConnInfo&) {
+    onInfoWrite(c.getStringValue());
+  });
+  g_infoChar.setValue(infoJson());
+  g_server.start();  // core 4.0: commits the GATT database
+  g_scan = BLE.getScan();
+  // Duplicate filtering OFF (v3.4.6, header note failure 3):
+  // our callback already guards on state/g_found/cooldown, so
+  // duplicates cost nothing and no dedup cache gates discovery.
+  g_scan.setFilterDuplicates(false);
+  g_scan.onResult([](const BLEAdvertisedDevice& dev) {
+    onScanResult(dev);
+  });
+  g_scan.setActiveScan(true);
+  // Core 4.0 takes milliseconds (3.x took 0.625 ms units:
+  // 120/60 there = 75/37.5 ms). Same 50% duty as before.
+  g_scan.setInterval(75);
+  g_scan.setWindow(38);
+#else
   BLEDevice::init(name);
   BLEDevice::setCustomGapHandler(gapTap);
   BLEDevice::setMTU(128);  // info JSON is ~60 bytes; default ATT
@@ -402,6 +502,7 @@ inline void bleSetup() {
   g_scan->setActiveScan(true);
   g_scan->setInterval(120);
   g_scan->setWindow(60);  // 50% duty: leaves airtime for advertising
+#endif
   g_bleReady = true;
 }
 
@@ -420,12 +521,22 @@ inline void bleSetup() {
 inline void bleRestart() {
   if (g_bleReady) {
     unsigned long t0 = millis();
+#if OPENPET_BLE_CORE4
+    BLE.end(false);
+    g_bleReady = false;
+    g_server = BLEServer();
+    g_infoChar = BLECharacteristic();
+    g_scan = BLEScan();
+    g_client = BLEClient();  // owned by the stack we just killed
+    g_clientCreated = false;
+#else
     BLEDevice::deinit(false);
     g_bleReady = false;
     g_server = nullptr;
     g_infoChar = nullptr;
     g_scan = nullptr;
     g_client = nullptr;  // owned by the stack we just killed
+#endif
     g_advConfigured = false;
     g_scanRunning = false;
     g_peerConnected = false;
@@ -438,6 +549,21 @@ inline void bleRestart() {
 }
 
 inline void advertisingStart() {
+#if OPENPET_BLE_CORE4
+  BLEAdvertising adv = BLE.getAdvertising();
+  if (!g_advConfigured) {
+    // addServiceUUID appends to the payload every call (and does
+    // not dedupe); building it per search would grow the
+    // advertisement past the 31-byte limit. Build once per stack
+    // life, start/stop freely. reset() first: the advertising
+    // singleton may outlive BLE.end() with the old payload.
+    adv.reset();
+    adv.addServiceUUID(BLEUUID(SERVICE_UUID));
+    adv.setScanResponse(true);
+    g_advConfigured = true;
+  }
+  adv.start();
+#else
   BLEAdvertising* adv = g_server->getAdvertising();
   if (!g_advConfigured) {
     // addServiceUUID appends to the payload every call; building it
@@ -448,6 +574,31 @@ inline void advertisingStart() {
     g_advConfigured = true;
   }
   adv->start();
+#endif
+}
+
+inline void advertisingStop() {
+#if OPENPET_BLE_CORE4
+  BLE.getAdvertising().stop();
+#else
+  g_server->getAdvertising()->stop();
+#endif
+}
+
+inline bool scanIsScanning() {
+#if OPENPET_BLE_CORE4
+  return g_scan && g_scan.isScanning();
+#else
+  return g_scan && g_scan->isScanning();
+#endif
+}
+
+inline void infoSetValue() {
+#if OPENPET_BLE_CORE4
+  g_infoChar.setValue(infoJson());
+#else
+  g_infoChar->setValue(infoJson().c_str());
+#endif
 }
 
 // Scan start/stop go through here so g_scanRunning stays truthful
@@ -457,7 +608,15 @@ inline void advertisingStart() {
 // note, failure 2 - the "one battle per reboot" bug).
 inline void scanStart() {
   if (g_scanRunning) return;
+#if OPENPET_BLE_CORE4
+  // duration 0 = indefinite; append=false clears prior results
+  // (the is_continue=false rule below). Also drop the duplicate
+  // history so a partner seen last search reports again.
+  g_scan.clearDuplicateCache();
+  g_scanRunning = (bool)g_scan.start(0, false);
+#else
   g_scanRunning = g_scan->start(0, nullptr, false);
+#endif
   if (g_scanRunning) {
     g_scanStartedAt = millis();
   } else {
@@ -467,7 +626,11 @@ inline void scanStart() {
 
 inline void scanStop() {
   if (!g_scanRunning) return;
+#if OPENPET_BLE_CORE4
+  g_scan.stop();
+#else
   g_scan->stop();
+#endif
   g_scanRunning = false;
 }
 
@@ -475,7 +638,7 @@ inline void allStop() {
   if (!g_bleReady) return;
   g_scanRestartAt = 0;  // no watchdog restart after we stop on purpose
   scanStop();
-  g_server->getAdvertising()->stop();
+  advertisingStop();
 }
 
 // ---- the battle sprite script -----------------------------------------
@@ -604,7 +767,7 @@ inline void toggleSearch() {
   g_dialAttempts = 0;
   g_peerId[0] = '\0';
   g_lastFailAddr[0] = '\0';  // fresh search, fresh chances
-  g_infoChar->setValue(infoJson().c_str());
+  infoSetValue();
   advertisingStart();
   scanStart();  // continuous, callback-driven, results cleared
   g_searchStartedAt = millis();
@@ -626,6 +789,14 @@ inline void toggleSearch() {
 // failed 260 ms attempt can leave behind. This clears the GAP
 // half; the caller logs the client half.
 inline bool terminateGapConn(BLEAdvertisedDevice* dev) {
+#if OPENPET_BLE_CORE4
+  uint16_t handle = BLE.getConnHandle(dev->getAddress());
+  if (handle == 0xFFFF) return false;
+  Serial.printf("[battle] GAP connection to peer exists "
+                "(handle %u) - terminating\n", handle);
+  ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+  return true;
+#else
   ble_addr_t peer{};
   memcpy(peer.val, dev->getAddress().getNative(), 6);
   peer.type = dev->getAddressType();
@@ -635,6 +806,129 @@ inline bool terminateGapConn(BLEAdvertisedDevice* dev) {
                 "(handle %u) - terminating\n", desc.conn_handle);
   ble_gap_terminate(desc.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
   return true;
+#endif
+}
+
+// Client wrappers: the one place the 3.x pointer API and the
+// 4.0 value-handle API diverge for the dial path.
+inline void ensureClient() {
+#if OPENPET_BLE_CORE4
+  if (!g_clientCreated) {
+    g_client = BLE.createClient();
+    g_client.onDisconnect(
+        [](BLEClient&, const BLEConnInfo&, uint8_t) {
+          onClientDisconnect();
+        });
+    g_clientCreated = true;
+  }
+#else
+  if (!g_client) {
+    g_client = BLEDevice::createClient();
+    g_client->setClientCallbacks(&g_clientCallbacks);
+  }
+#endif
+}
+
+inline void replaceClient() {
+#if OPENPET_BLE_CORE4
+  g_client = BLEClient();  // drop the wedged handle
+  g_clientCreated = false;
+#else
+  delete g_client;
+  g_client = nullptr;
+#endif
+  ensureClient();
+}
+
+inline bool clientIsConnected() {
+#if OPENPET_BLE_CORE4
+  return g_clientCreated && g_client.isConnected();
+#else
+  return g_client && g_client->isConnected();
+#endif
+}
+
+inline void clientDisconnect() {
+#if OPENPET_BLE_CORE4
+  if (g_clientCreated) g_client.disconnect();
+#else
+  if (g_client) g_client->disconnect();
+#endif
+}
+
+inline unsigned clientConnId() {
+#if OPENPET_BLE_CORE4
+  return g_clientCreated ? g_client.getHandle() : 0xFFFF;
+#else
+  return g_client ? g_client->getConnId() : 0xFFFF;
+#endif
+}
+
+inline bool clientConnectFound() {
+#if OPENPET_BLE_CORE4
+  BTStatus status = g_client.connect(*g_found);
+  if (!status)
+    Serial.printf("[battle] connect status: %s\n",
+                  status.toString());
+  return (bool)status;
+#else
+  return g_client->connect(g_found);
+#endif
+}
+
+inline void cancelPendingConnect() {
+#if OPENPET_BLE_CORE4
+  if (g_clientCreated) g_client.cancelConnect();
+#else
+  ble_gap_conn_cancel();
+#endif
+}
+
+// Read the peer's info, write ours. True only if both landed.
+inline bool clientExchangeInfo() {
+#if OPENPET_BLE_CORE4
+  // Core 4.0: getService() reads the discovery cache; discover
+  // explicitly first (3.x getService() discovered implicitly).
+  g_client.discoverServices();
+  BLERemoteService svc = g_client.getService(BLEUUID(SERVICE_UUID));
+  BLERemoteCharacteristic ch =
+      svc ? svc.getCharacteristic(BLEUUID(INFO_UUID))
+          : BLERemoteCharacteristic();
+  if (!ch) {
+    Serial.println("[battle] peer has no info characteristic");
+    return false;
+  }
+  if (!parseInfo(ch.readValue())) {
+    Serial.println("[battle] peer info unreadable");
+    return false;
+  }
+  // WITH response, and the result counts: write-no-response to
+  // a WRITE-only characteristic silently never lands (header
+  // note, failure 1). No landed write, no battle - the peer
+  // would never learn who it fought.
+  if (!ch.writeValue(infoJson(), true)) {
+    Serial.println("[battle] info write FAILED");
+    return false;
+  }
+  return true;
+#else
+  BLERemoteService* svc = g_client->getService(SERVICE_UUID);
+  BLERemoteCharacteristic* ch =
+      svc ? svc->getCharacteristic(INFO_UUID) : nullptr;
+  if (!ch) {
+    Serial.println("[battle] peer has no info characteristic");
+    return false;
+  }
+  if (!parseInfo(ch->readValue())) {
+    Serial.println("[battle] peer info unreadable");
+    return false;
+  }
+  if (!ch->writeValue(infoJson(), true)) {
+    Serial.println("[battle] info write FAILED");
+    return false;
+  }
+  return true;
+#endif
 }
 
 // The initiator's half of the exchange, run from loop() (never from
@@ -645,11 +939,7 @@ inline void runConnect() {
   // through one connect/disconnect cycle is a known ESP32 Arduino
   // BLE wedge (later connect() calls fail silently). Cheap to make,
   // delete it when done.
-  if (!g_client) {
-    g_client = BLEDevice::createClient();
-    g_client->setClientCallbacks(&g_clientCallbacks);
-  }
-  BLEClient* client = g_client;
+  ensureClient();
   // Wedged-client escape hatch (Dec 14 log: second battle dialled
   // and connect() failed after 0 ms, three times). A 0 ms failure
   // is a synchronous local rejection, and the library's first
@@ -663,23 +953,20 @@ inline void runConnect() {
   // after that, the client object itself is the wedge - replace
   // it. This is the ONLY path that deletes the client, and only
   // when it is provably stuck.
-  if (client->isConnected()) {
+  if (clientIsConnected()) {
     Serial.println("[battle] client still thinks it is connected "
                    "before dial - attempting recovery");
     g_clientDisconnected = false;
-    client->disconnect();
+    clientDisconnect();
     unsigned long waitStart = millis();
-    while (client->isConnected() &&
+    while (clientIsConnected() &&
            millis() - waitStart < 2000UL) {
       delay(10);
     }
-    if (client->isConnected()) {
+    if (clientIsConnected()) {
       Serial.println("[battle] client wedged connected - "
                      "replacing it");
-      delete g_client;
-      g_client = BLEDevice::createClient();
-      g_client->setClientCallbacks(&g_clientCallbacks);
-      client = g_client;
+      replaceClient();
     } else {
       Serial.printf("[battle] client recovered in %lu ms\n",
                     millis() - waitStart);
@@ -692,42 +979,28 @@ inline void runConnect() {
   g_dialAttempts++;
   unsigned long dialStartedAt = millis();
   Serial.printf("[battle] pre-dial client state: connected=%d "
-                "connId=%u\n", (int)client->isConnected(),
-                client->getConnId());
+                "connId=%u\n", (int)clientIsConnected(),
+                clientConnId());
   if (terminateGapConn(g_found)) delay(300);
   Serial.printf("[battle] dialling %s (attempt %d/%d, addrType %d)\n",
                 peerAddr.c_str(), g_dialAttempts, MAX_DIAL_ATTEMPTS,
                 (int)g_found->getAddressType());
-  if (!client->connect(g_found)) {
+  if (!clientConnectFound()) {
     Serial.printf("[battle] connect failed after %lu ms\n",
                   millis() - dialStartedAt);
     // A failed attempt can leave a pending GAP connect or a
     // half-open connection that instant-rejects the next dial
     // (Dec 14: 260 ms failure, then 0 ms, 0 ms). Cancel and
     // terminate so the retry starts from a clean stack.
-    ble_gap_conn_cancel();
+    cancelPendingConnect();
     if (terminateGapConn(g_found)) delay(300);
   } else {
     wasConnected = true;
-    BLERemoteService* svc = client->getService(SERVICE_UUID);
-    BLERemoteCharacteristic* ch =
-        svc ? svc->getCharacteristic(INFO_UUID) : nullptr;
-    if (!ch) {
-      Serial.println("[battle] peer has no info characteristic");
-    } else if (!parseInfo(ch->readValue())) {
-      Serial.println("[battle] peer info unreadable");
-    } else if (!ch->writeValue(infoJson(), true)) {
-      // WITH response, and the result counts: write-no-response to
-      // a WRITE-only characteristic silently never lands (header
-      // note, failure 1). No landed write, no battle - the peer
-      // would never learn who it fought.
-      Serial.println("[battle] info write FAILED");
-    } else {
-      ok = true;
+    ok = clientExchangeInfo();
+    if (ok)
       Serial.printf("[battle] exchanged info with %s\n", g_peerId);
-    }
   }
-  client->disconnect();
+  clientDisconnect();
   if (wasConnected) {
     // disconnect() is async: wait (bounded) for the host to
     // finish tearing the connection down before deleting the
@@ -751,13 +1024,7 @@ inline void runConnect() {
       Serial.println("[battle] forcing link down (GAP terminate)");
       // This build is NimBLE, not Bluedroid: find the GAP
       // connection by peer address and terminate it directly.
-      ble_addr_t peer{};
-      memcpy(peer.val, g_found->getAddress().getNative(), 6);
-      peer.type = g_found->getAddressType();
-      ble_gap_conn_desc desc{};
-      if (ble_gap_conn_find_by_addr(&peer, &desc) == 0)
-        ble_gap_terminate(desc.conn_handle,
-                          BLE_ERR_REM_USER_CONN_TERM);
+      terminateGapConn(g_found);
       unsigned long t0 = millis();
       while (!g_clientDisconnected && millis() - t0 < 2000UL)
         delay(10);
@@ -824,7 +1091,7 @@ inline void loop() {
                     g_diagServiceAds, g_diagRejState, g_diagRejFound,
                     g_diagRejCooldown, (int)g_peerConnected,
                     (int)g_scanRunning,
-                    (int)(g_scan && g_scan->isScanning()),
+                    (int)scanIsScanning(),
                     (int)(g_found != nullptr),
                     (int)g_connectPending);
       allStop();
@@ -879,7 +1146,11 @@ inline void loop() {
     if (g_found && !g_connectPending) {
       // The lower MAC initiates. Both sides see both addresses, so
       // both compute the same roles.
+#if OPENPET_BLE_CORE4
+      String ours = BLE.getAddress().toString();
+#else
       String ours = BLEDevice::getAddress().toString();
+#endif
       String theirs = g_found->getAddress().toString();
       if (ours < theirs || g_missedTurn) {
         if (g_missedTurn && !(ours < theirs))
@@ -930,7 +1201,7 @@ inline void loop() {
       g_scanRestartAt = 0;
       scanStart();
     } else if (wantScan && !g_scanRestartAt) {
-      bool libScanning = g_scan->isScanning();
+      bool libScanning = scanIsScanning();
       if (!g_scanRunning && !libScanning) {
         static unsigned long lastHealAt = 0;
         if (now - lastHealAt >= 500) {

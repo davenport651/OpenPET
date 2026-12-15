@@ -89,13 +89,20 @@
 #include <Preferences.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
+#include <esp_arduino_version.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+// Core 4.0 ships mbedTLS 4 / TF-PSA-Crypto: the old
+// mbedtls/sha256.h one-shot is gone, PSA hash API replaces it.
+#include <psa/crypto.h>
+#else
 #include "mbedtls/sha256.h"
+#endif
 
 #include "faces.h"  // Mood enum + MOOD_COUNT
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.22";
+const char* const FW_VERSION = "3.4.23";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -464,7 +471,14 @@ inline void handleImageEnd(JsonDocument& doc) {
     return;
   }
   uint8_t digest[32];
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+  psa_crypto_init();
+  size_t digestLen = 0;
+  psa_hash_compute(PSA_ALG_SHA_256, g_imgBuf, g_imgExpected, digest,
+                   sizeof(digest), &digestLen);
+#else
   mbedtls_sha256(g_imgBuf, g_imgExpected, digest, 0);  // one-shot
+#endif
   char hex[17];
   for (int i = 0; i < 8; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
   if (strncasecmp(sha, hex, 16) != 0) {
