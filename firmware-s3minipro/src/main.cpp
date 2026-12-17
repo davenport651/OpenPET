@@ -584,6 +584,51 @@ void petlinkApproval(const char* id, const char* prompt, const char* cls,
   Authorize::begin(id, prompt, cls, timeoutS);
 }
 
+// Local serial authorize test (v3.4.25): the configurator's
+// provisioning ceremony - generate, upload, then automatically
+// prove the uploaded secret with a local prompt, no relay. The
+// nonce is the configurator's challenge; the signed verdict over
+// serial is the proof of key possession. Physical serial is the
+// gate (that access could reprovision the secret anyway); the
+// prompt still needs a human press, and a battle outranks it
+// exactly as it outranks a relay request.
+bool validTestNonce(const char* nonce) {
+  size_t n = nonce ? strlen(nonce) : 0;
+  if (n < 16 || n > Authorize::MAX_ID_LEN) return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = nonce[i];
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+               (c >= 'A' && c <= 'F');
+    if (!hex) return false;
+  }
+  return true;
+}
+
+void serialApprovalTest(const char* nonce) {
+  if (!validTestNonce(nonce)) {
+    Serial.println("[authorize-test] error reason=bad-nonce");
+    return;
+  }
+  if (!Authorize::secretProvisioned()) {
+    Serial.printf("[authorize-test] error id=%s reason=no-secret\n",
+                  nonce);
+    return;
+  }
+  if (Authorize::active() || Battle::displayActive()) {
+    Authorize::sendLocalTestError(nonce, "busy");
+    return;
+  }
+  if (Menu::isOpen()) Menu::preempt();
+  noteActivity();
+  Authorize::beginLocalTest(nonce, 60);
+}
+
+void serialApprovalTestCancel(const char* nonce) {
+  if (!Authorize::cancelLocalTest(nonce ? nonce : ""))
+    Serial.printf("[authorize-test] error id=%s reason=no-test\n",
+                  nonce ? nonce : "");
+}
+
 // ---------------------------------------------------------------------
 //  Battle glue (v3.3) - battle.h runs the encounter; these hooks are
 //  its hands on the mood engine and the display.
@@ -673,6 +718,7 @@ void printHelp() {
   Serial.println("  >approval_secret=<s>  authorize HMAC secret (never echoed; empty clears)");
   Serial.println("  >config={\"ssid\":..,\"pass\":..,\"relay_url\":..,\"device_id\":..,\"device_key\":..,\"device_name\":..}");
   Serial.println("      one-line setup for a PC configurator (any subset of fields)");
+  Serial.println("  >approval_test=<nonce>   local authorize test prompt (signed verdict on serial)");
   Serial.println("  >reboot   restart her (config kept)      >link_status   show link config/state");
   Serial.println("  >link_reset   forget Wi-Fi + relay config");
 }
@@ -1038,6 +1084,8 @@ void setup() {
   PetLink::onMoodClear(petlinkMoodClear);
   PetLink::onImage(petlinkImage);
   PetLink::onApproval(petlinkApproval);
+  PetLink::onApprovalTest(serialApprovalTest);
+  PetLink::onApprovalTestCancel(serialApprovalTestCancel);
   Authorize::init(tft, authorizeRestoreHook, authorizeChirpHook,
                   authorizeSecretHook, authorizeAnswerHook);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");

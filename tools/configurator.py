@@ -652,6 +652,157 @@ def verify_approval_answer(secret, request_id, answer):
 
 
 # ---------------------------------------------------------------------
+# Local serial authorize test (v3.4.25 firmware; Marcus workflow
+# 2026-12-17): generate -> upload (confirmed) -> AUTOMATICALLY
+# test locally. The configurator sends a nonce challenge over
+# serial, the PET raises a clearly-labelled local prompt (no
+# relay), and the verdict returns over serial signed over a
+# distinct canonical string. Verifying that MAC against the
+# in-memory key proves the device holds the secret just
+# uploaded - the user's introduction to the authorize gesture,
+# before any relay chain exists.
+# ---------------------------------------------------------------------
+LOCAL_TEST_TIMEOUT_S = 60       # prompt lifetime on the PET
+LOCAL_TEST_ACK_WAIT_S = 4       # prompt-ack wait before old-fw call
+
+
+def build_local_test_line(nonce):
+    return ">approval_test=" + nonce
+
+
+def build_local_test_cancel_line(nonce):
+    return ">approval_test_cancel=" + nonce
+
+
+def parse_local_test_line(text):
+    """Parse one [authorize-test] serial line, else None.
+
+    Firmware (v3.4.25) prints exactly:
+      [authorize-test] prompt id=<nonce>
+      [authorize-test] answer id=<nonce> verdict=<v> mac=<hex>
+      [authorize-test] error id=<nonce> reason=<r> mac=<hex>
+      [authorize-test] error reason=bad-nonce   (no id/mac)
+    """
+    import re
+    m = re.search(
+        r"\[authorize-test\] (prompt|answer|error)\b(.*)", text)
+    if not m:
+        return None
+    kind, rest = m.group(1), m.group(2)
+    out = {"kind": kind}
+    for field in ("id", "verdict", "reason", "mac"):
+        fm = re.search(r"\b%s=(\S+)" % field, rest)
+        if fm:
+            out[field] = fm.group(1)
+    return out
+
+
+def local_test_mac(secret, nonce, verdict):
+    """Expected MAC for a local-test verdict (domain-separated
+    from the relay approval.answer canonical string)."""
+    return approval_mac(
+        secret,
+        "approval.local_test.answer\n%s\n%s" % (nonce, verdict))
+
+
+def verify_local_test_answer(secret, nonce, parsed):
+    """Verdict if parsed is the HMAC-valid local-test answer to
+    nonce, else None. A relay approval.answer MAC does NOT
+    verify here, and vice versa - that is the point."""
+    if not parsed or parsed.get("kind") != "answer":
+        return None
+    if parsed.get("id") != nonce:
+        return None
+    verdict = parsed.get("verdict", "")
+    expect = local_test_mac(secret, nonce, verdict)
+    if not hmac.compare_digest(expect, parsed.get("mac", "")):
+        return None
+    return verdict
+
+
+class LocalTestWorkflow:
+    """State machine for one local authorize test.
+
+    States: idle -> waiting_ack -> waiting_answer -> done.
+    feed_line() consumes one serial line and returns an outcome
+    tuple (state, detail) when something changes, else None.
+    Outcomes in detail: prompt / approve / deny / timeout /
+    cancel / busy / no-secret / bad-nonce / bad-mac /
+    old-firmware / ack-timeout / answer-timeout. The secret is
+    held only for MAC verification, in memory, for the life of
+    the test - same never-save rule as every other key here.
+    """
+
+    def __init__(self, secret, nonce=None):
+        self.secret = secret
+        self.nonce = nonce or secrets.token_hex(16)
+        self.state = "idle"
+        self.outcome = None
+
+    def start(self):
+        self.state = "waiting_ack"
+        return build_local_test_line(self.nonce)
+
+    def cancel_line(self):
+        return build_local_test_cancel_line(self.nonce)
+
+    def _done(self, outcome):
+        self.state = "done"
+        self.outcome = outcome
+        return (self.state, outcome)
+
+    def feed_line(self, text):
+        if self.state in ("idle", "done"):
+            return None
+        parsed = parse_local_test_line(text)
+        if parsed is None:
+            # Pre-v3.4.25 firmware answers the unknown command
+            # with its valid-commands list - that IS the answer:
+            # local test needs newer firmware.
+            if "[link] unknown provisioning command" in text:
+                return self._done("old-firmware")
+            return None
+        if parsed.get("id") not in (None, self.nonce):
+            return None        # someone else's test; ignore
+        if parsed["kind"] == "prompt":
+            if self.state == "waiting_ack":
+                self.state = "waiting_answer"
+                return (self.state, "prompt")
+            return None
+        if parsed["kind"] == "error":
+            reason = parsed.get("reason", "error")
+            # Signed errors (busy) must verify before we trust
+            # the reason; unsigned structural errors (bad-nonce,
+            # no-secret - the device cannot sign without the
+            # secret) are reported as-is.
+            if parsed.get("mac"):
+                expect = local_test_mac(self.secret, self.nonce,
+                                        reason)
+                if not hmac.compare_digest(expect, parsed["mac"]):
+                    return self._done("bad-mac")
+            return self._done(reason)
+        if parsed["kind"] == "answer":
+            verdict = verify_local_test_answer(
+                self.secret, self.nonce, parsed)
+            if verdict is None:
+                return self._done("bad-mac")
+            return self._done(verdict)
+        return None
+
+    def ack_timed_out(self):
+        """No prompt ack in time: almost certainly firmware
+        older than v3.4.25 (or the serial link is not the PET)."""
+        if self.state == "waiting_ack":
+            return self._done("old-firmware")
+        return None
+
+    def answer_timed_out(self):
+        if self.state == "waiting_answer":
+            return self._done("answer-timeout")
+        return None
+
+
+# ---------------------------------------------------------------------
 # esptool - found, not bundled. Returns an argv prefix or None.
 # ---------------------------------------------------------------------
 def find_esptool():
@@ -1066,6 +1217,10 @@ class ConfiguratorApp:
         self._want_link_status = False  # parse next status reply
         self._status_tail = ""
         self._security_test_running = False
+        self._local_test = None      # LocalTestWorkflow or None
+        self._local_test_popup = None
+        self._local_test_serial_tail = ""
+        self._local_test_timers = []
         self._device_key_on_pet = None  # True/False from link_status
         self._pulled_ssids = []      # SSIDs last read from the PET
         self.security_sections = {}  # key -> collapsible section
@@ -1501,21 +1656,27 @@ class ConfiguratorApp:
             section["body"].pack_forget()
 
     def _build_security_panel(self, parent):
-        # Collapsible sections so the tab fits a small screen:
-        # authorize intro open by default, the rest retracted.
-        intro = self._collapsible_section(
-            parent, "authorize",
-            "Authorize - keys: generate, copy, upload "
-            "(in that order)", open_default=True)
+        # Instructions stay STATIC on screen (Marcus,
+        # 2026-12-17): they cover every subsection below, so
+        # they are not a dropdown. Only Approval / Device /
+        # Agent / Test collapse to fit a small screen.
+        intro = ttk.LabelFrame(
+            parent, text="Instructions - keys: generate, copy, "
+                         "upload (in that order)")
+        intro.pack(fill="x", padx=8, pady=(8, 2))
+        self.security_intro = intro
         ttk.Label(
             intro, wraplength=920, justify="left",
             text="Generate makes a fresh 32-byte key in memory only "
                  "and does NOT touch the device. Copy it where it "
                  "belongs (agent config / relay provisioning), "
                  "then Upload sends it to the PET over serial. "
-                 "Keys are never saved by this tool - no settings "
-                 "file, no disk, no log. Close the configurator "
-                 "and they are gone, so copy before you close."
+                 "Uploading the approval secret then runs a local "
+                 "authorize test automatically - confirm on the "
+                 "device to prove the new key works. Keys are "
+                 "never saved by this tool - no settings file, "
+                 "no disk, no log. Close the configurator and "
+                 "they are gone, so copy before you close."
             ).pack(anchor="w", padx=6, pady=6)
 
         self.key_vars = {}
@@ -1577,37 +1738,47 @@ class ConfiguratorApp:
                             "the device never shows key values."
                   ).pack(side="left", padx=6)
 
-        # Test: fire a real authorize prompt through the relay and
-        # report the verdict. Needs the approval secret + agent
-        # key above (in memory), Relay URL + Device ID from the
-        # Configure tab, the agent key's hash registered on the
-        # relay, and the PET online. websockets is optional (the
-        # configurator's one real dependency stays pyserial);
-        # without it the button falls back to a status readback.
+        # Test: two different proofs, labelled for what they
+        # actually prove (Marcus, 2026-12-17). LOCAL (serial):
+        # the provisioning ceremony - prompt on the PET, signed
+        # verdict back over serial, no relay. Runs automatically
+        # after an approval-secret upload; the button re-runs it.
+        # RELAY: end-to-end through the relay, needs the whole
+        # chain deployed first. websockets is optional (the
+        # configurator's one real dependency stays pyserial).
         frame = self._collapsible_section(
-            parent, "test", "Test authorize prompt")
+            parent, "test", "Test authorize")
         ttk.Label(
             frame, wraplength=920, justify="left",
-            text="Sends 'Configurator test - press YES' through the "
-                 "relay (Relay URL + Device ID from the Configure "
-                 "tab) using the approval secret and agent key "
-                 "above, and reports approve / deny / timeout. "
-                 "The PET must be online, the approval secret "
-                 "uploaded, and the agent key registered on the "
-                 "relay first." + (
+            text="Test locally (serial) raises a test prompt on "
+                 "the PET over the USB cable and checks the "
+                 "signed answer against the approval secret "
+                 "above - no relay needed (firmware v3.4.25+). "
+                 "It runs automatically after you upload the "
+                 "approval secret. Test through relay sends "
+                 "'Configurator test - press YES' through the "
+                 "relay (Relay URL + Device ID from the "
+                 "Configure tab) using the approval secret and "
+                 "agent key above; the PET must be online, the "
+                 "secret uploaded, and the agent key registered "
+                 "on the relay first." + (
                      "" if HAVE_WEBSOCKETS else
                      " The 'websockets' package is not installed, "
-                     "so Test can only read device key status back "
-                     "over serial - install it (pip install "
-                     "websockets) or use petlink_agent.py approve "
-                     "for the full prompt test.")
+                     "so the relay test can only read device key "
+                     "status back over serial - install it (pip "
+                     "install websockets) or use "
+                     "petlink_agent.py approve for that proof.")
             ).pack(anchor="w", padx=6, pady=(4, 2))
         row = ttk.Frame(frame)
         row.pack(fill="x", padx=6, pady=4)
+        self.local_test_btn = ttk.Button(
+            row, text="Test authorize locally (serial)",
+            command=self.start_local_test)
+        self.local_test_btn.pack(side="left")
         self.security_test_btn = ttk.Button(
-            row, text="Test prompt on PET",
+            row, text="Test through relay",
             command=self.start_security_test)
-        self.security_test_btn.pack(side="left")
+        self.security_test_btn.pack(side="left", padx=6)
         self.security_test_status = ttk.Label(row, text="")
         self.security_test_status.pack(side="left", padx=8)
         self.refresh_config_device_key()
@@ -1669,11 +1840,189 @@ class ConfiguratorApp:
             return
         # send_text does not log what it sends, and the firmware
         # never echoes key values - the secret stays out of the
-        # monitor log. Then read status back to prove it landed.
+        # monitor log.
         self.send_text(line, newline=True)
-        self.key_status[kind].config(
-            text="uploaded - reading device status back...")
-        self.root.after(600, self.check_key_status)
+        if kind == "approval_secret":
+            # Marcus workflow: upload (confirmed) AUTOMATICALLY
+            # runs the local authorize test - the user's
+            # introduction to the gesture, proving the uploaded
+            # secret before any relay exists. Status readback
+            # happens when the test concludes.
+            self.key_status[kind].config(
+                text="uploaded - starting local authorize test...")
+            self.root.after(600, self.start_local_test)
+        else:
+            self.key_status[kind].config(
+                text="uploaded - reading device status back...")
+            self.root.after(600, self.check_key_status)
+
+    # -----------------------------------------------------------------
+    # Local serial authorize test: popup + workflow driver.
+    # The popup says "Confirm on the device"; Cancel dismisses
+    # the prompt on the PET too (signed cancel verdict). A
+    # verified approve clears the popup - that signature, made
+    # with the key just uploaded, is the whole proof.
+    # -----------------------------------------------------------------
+    def start_local_test(self):
+        if self._local_test is not None:
+            return
+        secret = self.key_vars["approval_secret"].get().strip()
+        if not valid_generated_key(secret):
+            self.security_test_status.config(
+                text="generate + upload the approval secret first "
+                     "- the local test verifies against it")
+            self.set_security_section_open("approval_secret", True)
+            return
+        if not self.serial_mgr.is_open:
+            self.security_test_status.config(
+                text="not connected - connect the monitor on the "
+                     "Connect tab first")
+            return
+        self.set_security_section_open("test", True)
+        self._local_test = LocalTestWorkflow(secret)
+        self._local_test_serial_tail = ""
+        self._show_local_test_popup()
+        self.send_text(self._local_test.start(), newline=True)
+        self.security_test_status.config(
+            text="local test sent - confirm on the device...")
+        self._local_test_timers = [
+            self.root.after(
+                LOCAL_TEST_ACK_WAIT_S * 1000,
+                self._local_test_ack_timeout),
+            self.root.after(
+                (LOCAL_TEST_TIMEOUT_S + 10) * 1000,
+                self._local_test_answer_timeout),
+        ]
+
+    def _show_local_test_popup(self):
+        popup = tk.Toplevel(self.root)
+        popup.title("Test authorize locally")
+        popup.transient(self.root)
+        popup.resizable(False, False)
+        ttk.Label(
+            popup, wraplength=360, justify="left",
+            text="Confirm on the device.\n\n"
+                 "Your PET is showing a test authorize prompt. "
+                 "Press YES (right button) on the PET to prove "
+                 "the new approval secret works, or NO (left) "
+                 "to deny. This window closes by itself when "
+                 "the signed answer comes back."
+            ).pack(padx=14, pady=(12, 6))
+        self._local_test_popup_status = ttk.Label(
+            popup, text="waiting for the prompt...")
+        self._local_test_popup_status.pack(padx=14, pady=2)
+        ttk.Button(popup, text="Cancel",
+                   command=self.cancel_local_test
+                   ).pack(pady=(6, 12))
+        popup.protocol("WM_DELETE_WINDOW", self.cancel_local_test)
+        popup.grab_set()
+        self._local_test_popup = popup
+
+    def _close_local_test_popup(self):
+        for timer in self._local_test_timers:
+            self.root.after_cancel(timer)
+        self._local_test_timers = []
+        if self._local_test_popup is not None:
+            try:
+                self._local_test_popup.grab_release()
+                self._local_test_popup.destroy()
+            except tk.TclError:
+                pass
+            self._local_test_popup = None
+
+    def cancel_local_test(self):
+        # Popup Cancel: ask the PET to dismiss its prompt too.
+        # The signed cancel verdict concludes the workflow; if
+        # it never arrives (old firmware), close anyway shortly.
+        if self._local_test is None:
+            self._close_local_test_popup()
+            return
+        self.send_text(self._local_test.cancel_line(),
+                       newline=True)
+        self._local_test_popup_status.config(
+            text="cancelling on the device...")
+        self._local_test_timers.append(
+            self.root.after(3000, self._local_test_force_close))
+
+    def _local_test_force_close(self):
+        if self._local_test is not None:
+            self._finish_local_test("cancel")
+
+    def _local_test_ack_timeout(self):
+        if self._local_test is None:
+            return
+        result = self._local_test.ack_timed_out()
+        if result:
+            self._finish_local_test(result[1])
+
+    def _local_test_answer_timeout(self):
+        if self._local_test is None:
+            return
+        result = self._local_test.answer_timed_out()
+        if result:
+            self._finish_local_test(result[1])
+
+    def _feed_local_test_serial(self, text):
+        """Route incoming serial text into the workflow, line
+        by line (chunks may split lines)."""
+        if self._local_test is None:
+            return
+        self._local_test_serial_tail += text
+        while "\n" in self._local_test_serial_tail:
+            line, self._local_test_serial_tail = \
+                self._local_test_serial_tail.split("\n", 1)
+            if self._local_test is None:
+                return
+            result = self._local_test.feed_line(line)
+            if not result:
+                continue
+            state, detail = result
+            if detail == "prompt":
+                self._local_test_popup_status.config(
+                    text="prompt is up - press YES (right) or "
+                         "NO (left) on the PET")
+            else:
+                self._finish_local_test(detail)
+                return
+
+    def _finish_local_test(self, outcome):
+        self._local_test = None
+        self._close_local_test_popup()
+        messages = {
+            "approve": "local test PASSED - acceptance signed "
+                       "with the new key (HMAC verified)",
+            "deny": "local test: denied on the device (signed, "
+                    "HMAC verified) - the key works, you said no",
+            "timeout": "local test: prompt timed out on the "
+                       "device (signed) - silence never approves",
+            "cancel": "local test cancelled",
+            "busy": "local test: device busy (battle or another "
+                    "prompt up) - try again in a moment",
+            "no-secret": "local test: no approval secret on the "
+                         "device - upload it first",
+            "bad-nonce": "local test: device rejected the "
+                         "challenge nonce",
+            "bad-mac": "local test FAILED: answer signature did "
+                       "not verify against the key above - the "
+                       "device holds a different secret",
+            "old-firmware": "local test needs firmware v3.4.25+ "
+                            "on the PET - flash it, then upload "
+                            "again (the secret upload itself "
+                            "still landed)",
+            "answer-timeout": "local test: no signed answer "
+                              "came back - check the serial "
+                              "connection",
+        }
+        self.security_test_status.config(
+            text=messages.get(outcome, "local test: " + outcome))
+        if outcome == "approve":
+            self.key_status["approval_secret"].config(
+                text="uploaded + local test passed (HMAC "
+                     "verified) - copy the secret to the agent "
+                     "config")
+        # Prove set/not-set state after the ceremony either way.
+        if self.serial_mgr.is_open:
+            self.root.after(400, self.check_key_status)
 
     def check_key_status(self):
         if not self.serial_mgr.is_open:
@@ -1696,6 +2045,8 @@ class ConfiguratorApp:
             self.refresh_config_device_key()
 
     def clear_keys(self):
+        if self._local_test is not None:
+            self.cancel_local_test()
         for var in self.key_vars.values():
             var.set("")
         for entry in self.key_entries.values():
@@ -2404,6 +2755,7 @@ class ConfiguratorApp:
                 kind = event[0]
                 if kind == "log":
                     self._log(event[1])
+                    self._feed_local_test_serial(event[1])
                     if self._want_link_status:
                         self._status_tail += event[1]
                         st = parse_link_status(self._status_tail)
@@ -2702,6 +3054,90 @@ def run_selftest():
                "verdict": "offline"}) is None
           and verify_approval_answer(k1, "other-id",
                                      good_answer) is None)
+
+    # Local serial authorize test (v3.4.25): challenge line,
+    # signed-answer verify, domain separation, workflow states,
+    # old-firmware handling. Mock serial lines, firmware format.
+    wf = LocalTestWorkflow(k1)
+    check("local test challenge line",
+          wf.start() == ">approval_test=" + wf.nonce
+          and wf.state == "waiting_ack")
+    check("local test prompt ack transitions",
+          wf.feed_line("[authorize-test] prompt id=" + wf.nonce)
+          == ("waiting_answer", "prompt"))
+    check("local test unrelated lines ignored",
+          wf.feed_line("[mood] Content") is None
+          and wf.feed_line(
+              "[authorize-test] answer id=deadbeef "
+              "verdict=approve mac=" + "00" * 32) is None)
+    good_local = ("[authorize-test] answer id=%s "
+                  "verdict=approve mac=%s"
+                  % (wf.nonce, local_test_mac(k1, wf.nonce,
+                                               "approve")))
+    check("local test signed approve verifies + finishes",
+          wf.feed_line(good_local) == ("done", "approve"))
+    # Domain separation: a relay approval.answer MAC must not
+    # verify as a local-test answer, nor the reverse.
+    relay_mac = approval_mac(
+        k1, "approval.answer\n%s\napprove" % wf.nonce)
+    check("relay MAC rejected as local-test answer",
+          verify_local_test_answer(
+              k1, wf.nonce,
+              parse_local_test_line(
+                  "[authorize-test] answer id=%s "
+                  "verdict=approve mac=%s"
+                  % (wf.nonce, relay_mac))) is None)
+    check("local MAC rejected as relay answer",
+          verify_approval_answer(
+              k1, wf.nonce,
+              {"type": "approval.answer", "id": wf.nonce,
+               "verdict": "approve",
+               "mac": local_test_mac(k1, wf.nonce,
+                                     "approve")}) is None)
+    wf2 = LocalTestWorkflow(k1)
+    wf2.start()
+    check("local test forged answer is bad-mac",
+          wf2.feed_line(
+              "[authorize-test] answer id=%s verdict=approve "
+              "mac=%s" % (wf2.nonce, "00" * 32))
+          == ("done", "bad-mac"))
+    wf3 = LocalTestWorkflow(k1)
+    wf3.start()
+    check("local test old firmware: unknown command",
+          wf3.feed_line("[link] unknown provisioning command. "
+                        "Valid: >wifi_add= ...")
+          == ("done", "old-firmware"))
+    wf4 = LocalTestWorkflow(k1)
+    wf4.start()
+    check("local test old firmware: ack timeout",
+          wf4.ack_timed_out() == ("done", "old-firmware"))
+    wf5 = LocalTestWorkflow(k1)
+    wf5.start()
+    wf5.feed_line("[authorize-test] prompt id=" + wf5.nonce)
+    check("local test signed deny + cancel lines",
+          wf5.cancel_line()
+          == ">approval_test_cancel=" + wf5.nonce
+          and wf5.feed_line(
+              "[authorize-test] answer id=%s verdict=cancel "
+              "mac=%s" % (wf5.nonce,
+                          local_test_mac(k1, wf5.nonce,
+                                         "cancel")))
+          == ("done", "cancel"))
+    wf6 = LocalTestWorkflow(k1)
+    wf6.start()
+    check("local test signed busy error verifies",
+          wf6.feed_line(
+              "[authorize-test] error id=%s reason=busy mac=%s"
+              % (wf6.nonce, local_test_mac(k1, wf6.nonce,
+                                            "busy")))
+          == ("done", "busy"))
+    wf7 = LocalTestWorkflow(k1)
+    wf7.start()
+    check("local test unsigned no-secret error reported",
+          wf7.feed_line(
+              "[authorize-test] error id=%s reason=no-secret"
+              % wf7.nonce) == ("done", "no-secret"))
+
     # Configure/Security link + Wi-Fi read-back (2026-12-17).
     check("wifi status parse: two networks",
           parse_wifi_status(
@@ -2802,13 +3238,47 @@ def run_smoke():
     assert generated not in json.dumps(app.settings)
     app.clear_keys()
     assert all(not v.get() for v in app.key_vars.values())
-    # Collapsible Security sections: authorize open by default,
-    # the rest retracted; toggling pulls a section open/closed.
+    # Instructions intro is STATIC (Marcus): a LabelFrame,
+    # always packed, not a collapsible section. Only Approval /
+    # Device / Agent / Test collapse.
     assert set(app.security_sections) == {
-        "authorize", "approval_secret", "device_key",
+        "approval_secret", "device_key",
         "agent_key", "test"}, app.security_sections.keys()
-    assert app.security_sections["authorize"]["open"]
+    assert app.security_intro.cget("text").startswith(
+        "Instructions")
+    assert app.security_intro.winfo_manager() == "pack"
     assert not app.security_sections["device_key"]["open"]
+    assert app.local_test_btn.cget("text") == \
+        "Test authorize locally (serial)"
+    assert app.security_test_btn.cget("text") == \
+        "Test through relay"
+    # Local test workflow driven by mock serial: generate,
+    # start (serial stubbed open), prompt ack, signed approve
+    # clears the popup with a PASSED status.
+    app.key_vars["approval_secret"].set(generate_key())
+    secret = app.key_vars["approval_secret"].get()
+    sent = []
+    app.serial_mgr._ser = object()  # mock: is_open True
+    app.send_text = lambda text, newline=False: sent.append(text)
+    app.start_local_test()
+    root.update_idletasks()
+    assert app._local_test is not None
+    assert app._local_test_popup is not None
+    assert sent and sent[-1].startswith(">approval_test=")
+    nonce = app._local_test.nonce
+    app._feed_local_test_serial(
+        "[authorize-test] prompt id=%s\n" % nonce)
+    assert "prompt is up" in \
+        app._local_test_popup_status.cget("text")
+    app._feed_local_test_serial(
+        "[authorize-test] answer id=%s verdict=approve mac=%s\n"
+        % (nonce, local_test_mac(secret, nonce, "approve")))
+    root.update_idletasks()
+    assert app._local_test is None
+    assert app._local_test_popup is None
+    assert "PASSED" in app.security_test_status.cget("text")
+    app.serial_mgr._ser = None
+    del app.send_text
     app.set_security_section_open("device_key", True)
     root.update_idletasks()
     assert app.security_sections["device_key"]["body"] \

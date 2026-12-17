@@ -218,22 +218,44 @@ generates and uploads keys so nobody types
 - **Status readback:** after upload (and on demand) the tab
   sends `>link_status` and parses set/not-set for device_key
   and approval_secret. Values are never shown by the device.
-- **Test button** (Sera's addition, Marcus agreed): fires a
-  real signed authorize prompt ("Configurator test - press
-  YES") through the relay using the in-memory approval secret
-  + agent key and the Configure tab's Relay URL / Device ID,
-  and reports the HMAC-verified verdict. `websockets` is an
-  optional dependency for this button only (bare-minimum rule:
-  pyserial stays the one real dependency); without it, Test
-  falls back to the serial status readback and says so.
+- **Two tests, labelled for what they prove** (Marcus,
+  2026-12-17, after the relay-only test failed on a bench with
+  no relay deployed yet):
+  - **Test authorize locally (serial)** — the provisioning
+    ceremony. Uploading the approval secret AUTOMATICALLY
+    starts it: popup says "Confirm on the device", the PET
+    shows a local test prompt (firmware v3.4.25+
+    `>approval_test=<nonce>`), and the signed verdict returns
+    over serial. The configurator verifies the HMAC against
+    the in-memory key — acceptance signed with the new key
+    clears the popup with a PASSED status. Popup Cancel
+    dismisses the prompt on the device too (signed `cancel`
+    verdict). Deny/timeout/busy/no-secret/bad-MAC each report
+    distinctly; pre-v3.4.25 firmware (unknown command, or no
+    prompt ack) reports that the local test needs v3.4.25+ and
+    that the secret upload itself still landed. Protocol:
+    `petlink/authorize-primitive.md`.
+  - **Test through relay** — end-to-end proof: fires a real
+    signed authorize prompt ("Configurator test - press YES")
+    through the relay using the in-memory approval secret +
+    agent key and the Configure tab's Relay URL / Device ID,
+    and reports the HMAC-verified verdict. Prerequisites
+    (PET online, secret uploaded, agent hash registered,
+    relay allow-list deployed) are stated in the section.
+    `websockets` is an optional dependency for this button
+    only (bare-minimum rule: pyserial stays the one real
+    dependency); without it, it falls back to the serial
+    status readback and says so.
 
 ### Security tab layout + Configure link (2026-12-17, same day)
 
-Marcus's VM screen could not fit the tab, so its five sections
-(authorize intro, approval secret, device key, agent key, test)
-are collapsible with dropdown-arrow headers; only the intro
-starts open, collapse state is session-only, and the window
-height now caps to the display. The Configure tab's Device key
+Marcus's VM screen could not fit the tab, so its four key/test
+sections (approval secret, device key, agent key, test) are
+collapsible with dropdown-arrow headers, collapse state is
+session-only, and the window height now caps to the display.
+The intro is NOT a dropdown (Marcus correction, same day): it
+covers every subsection, so it stays static on screen under a
+generic "Instructions" header. The Configure tab's Device key
 field is a read-only mirror of the Security tab (single source
 of truth): a generated-but-not-uploaded key shows masked and
 labelled "pending", otherwise a placeholder reports set/not-set

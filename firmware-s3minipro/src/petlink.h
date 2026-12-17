@@ -62,6 +62,10 @@
 //                              saved, never echoed; empty clears
 //      >link_reset             forget ALL of the above (NVS wipe)
 //      >link_status            show config state (secrets: set/not set)
+//      >approval_test=<nonce>  local authorize test prompt (v3.4.25,
+//                              configurator ceremony; no relay - the
+//                              signed verdict returns over serial)
+//      >approval_test_cancel=<nonce>  dismiss that local test prompt
 //      >config={...}           one-line JSON with any subset of
 //                              ssid/pass/relay_url/device_id/device_key/
 //                              device_name
@@ -105,7 +109,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.24";
+const char* const FW_VERSION = "3.4.25";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -149,12 +153,19 @@ typedef bool (*ImageHandler)(const char* id, int frames,
 typedef void (*ApprovalHandler)(const char* id, const char* prompt,
                                 const char* cls, unsigned long timeoutS,
                                 const char* macHex);
+// Local serial authorize test (v3.4.25): provisioning lines ask
+// main.cpp glue to raise/dismiss the test prompt; petlink.h only
+// parses the line, authorize.h owns the prompt + signing.
+typedef void (*ApprovalTestHandler)(const char* nonce);
+typedef void (*ApprovalTestCancelHandler)(const char* nonce);
 
 MoodProvider g_moodProvider = nullptr;
 MoodSetHandler g_moodSetHandler = nullptr;
 MoodClearHandler g_moodClearHandler = nullptr;
 ImageHandler g_imageHandler = nullptr;
 ApprovalHandler g_approvalHandler = nullptr;
+ApprovalTestHandler g_approvalTestHandler = nullptr;
+ApprovalTestCancelHandler g_approvalTestCancelHandler = nullptr;
 char g_packName[27] = "";
 
 inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
@@ -162,6 +173,12 @@ inline void onMoodSet(MoodSetHandler fn) { g_moodSetHandler = fn; }
 inline void onMoodClear(MoodClearHandler fn) { g_moodClearHandler = fn; }
 inline void onImage(ImageHandler fn) { g_imageHandler = fn; }
 inline void onApproval(ApprovalHandler fn) { g_approvalHandler = fn; }
+inline void onApprovalTest(ApprovalTestHandler fn) {
+  g_approvalTestHandler = fn;
+}
+inline void onApprovalTestCancel(ApprovalTestCancelHandler fn) {
+  g_approvalTestCancelHandler = fn;
+}
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
   g_packName[sizeof(g_packName) - 1] = '\0';
@@ -947,6 +964,22 @@ inline bool handleProvisionLine(const char* line) {
                       : "cleared - authorize requests will be dropped");
     return true;
   }
+  if (s.startsWith("approval_test_cancel=")) {
+    String nonce = s.substring(21);
+    nonce.trim();
+    if (g_approvalTestCancelHandler)
+      g_approvalTestCancelHandler(nonce.c_str());
+    return true;
+  }
+  if (s.startsWith("approval_test=")) {
+    String nonce = s.substring(14);
+    nonce.trim();
+    if (g_approvalTestHandler)
+      g_approvalTestHandler(nonce.c_str());
+    else
+      Serial.println("[authorize-test] error reason=unsupported");
+    return true;
+  }
   if (s == "reboot") {
     // Deliberate restart after configuring - provisioning is in NVS
     // and survives; she comes back up and joins on her own.
@@ -977,7 +1010,9 @@ inline bool handleProvisionLine(const char* line) {
                  ">wifi_add= >wifi_pass= >relay_url= >device_id= "
                  ">device_name= >device_key= >approval_secret= "
                  ">config={json} >reboot "
-                 ">link_reset >link_status");
+                 ">link_reset >link_status "
+                 ">approval_test=<nonce> "
+                 ">approval_test_cancel=<nonce>");
   return false;
 }
 

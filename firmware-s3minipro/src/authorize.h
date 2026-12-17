@@ -42,6 +42,18 @@
 //   * The relay can drop/delay (fails safe into timeout) but
 //     cannot forge a yes: it has never seen the secret.
 //
+//  LOCAL SERIAL TEST (v3.4.25): the configurator provisioning
+//  ceremony. >approval_test=<nonce> over USB serial raises a
+//  clearly-labelled local prompt with NO relay involved; the
+//  verdict returns over serial signed over a DISTINCT canonical
+//  string (approval.local_test.answer) so a local-test answer
+//  can never be replayed as a relay approval.answer, or the
+//  reverse. Physical serial access is the gate - anyone who can
+//  send this line could already reprovision the secret - and
+//  the prompt still needs a human button press. This proves
+//  the uploaded secret matches the configurator's in-memory
+//  copy before the relay chain exists.
+//
 //  DISPLAY / PREEMPTION: while a prompt is up this module owns the
 //  screen. main.cpp checks Authorize::active() in drawCurrentFace()
 //  (mood/postcard draws stand down), routes Left/Right here
@@ -89,6 +101,7 @@ TFT_eSPI* g_tft = nullptr;
 
 // Outstanding request state. Exactly one at a time, by design.
 bool g_active = false;
+bool g_localTest = false;  // outstanding prompt is a serial test
 char g_id[MAX_ID_LEN + 1] = "";
 char g_prompt[MAX_PROMPT_LEN + 1] = "";
 char g_class[MAX_CLASS_LEN + 1] = "";
@@ -177,6 +190,16 @@ inline String canonicalAnswer(const char* id, const char* verdict) {
   return s;
 }
 
+// Local serial test answers sign a different direction tag:
+// domain separation between the provisioning ceremony and the
+// real relay path (see header note).
+inline String canonicalLocalTestAnswer(const char* id,
+                                       const char* verdict) {
+  String s = "approval.local_test.answer\n";
+  s += id; s += "\n"; s += verdict;
+  return s;
+}
+
 // Verify an incoming request MAC against the provisioned secret.
 inline bool verifyRequest(const char* id, const char* prompt,
                           const char* cls, unsigned long timeoutS,
@@ -195,6 +218,31 @@ inline void sendSignedAnswer(const char* id, const char* verdict) {
   if (secretProvisioned())
     hmacSha256Hex(g_secret(), canonicalAnswer(id, verdict), mac);
   if (g_sendAnswer) g_sendAnswer(id, verdict, mac);
+}
+
+// Local test verdict over serial, signed with the approval
+// secret. The configurator verifies this MAC against its
+// in-memory key: a match proves the device holds the same
+// secret that was just uploaded. Format is a stable parse
+// target for the configurator - keep field order/spelling.
+inline void sendLocalTestAnswer(const char* id, const char* verdict) {
+  char mac[65] = "";
+  if (secretProvisioned())
+    hmacSha256Hex(g_secret(), canonicalLocalTestAnswer(id, verdict),
+                  mac);
+  Serial.printf("[authorize-test] answer id=%s verdict=%s mac=%s\n",
+                id, verdict, mac);
+}
+
+// Signed local-test error (busy): same canonical string, the
+// reason rides in the verdict slot so it is covered by the MAC.
+inline void sendLocalTestError(const char* id, const char* reason) {
+  char mac[65] = "";
+  if (secretProvisioned())
+    hmacSha256Hex(g_secret(), canonicalLocalTestAnswer(id, reason),
+                  mac);
+  Serial.printf("[authorize-test] error id=%s reason=%s mac=%s\n",
+                id, reason, mac);
 }
 
 // ---- prompt UI ----------------------------------------------------------
@@ -249,8 +297,9 @@ inline void drawPrompt() {
 // Raise a prompt. Caller (main.cpp glue) has already verified the
 // MAC and checked preemption policy (menu/battle). Returns false
 // if a prompt is already up - caller answers "busy".
-inline bool begin(const char* id, const char* prompt, const char* cls,
-                  unsigned long timeoutS) {
+inline bool beginInternal(const char* id, const char* prompt,
+                          const char* cls, unsigned long timeoutS,
+                          bool localTest) {
   if (g_active) return false;
   if (timeoutS < MIN_TIMEOUT_S) timeoutS = MIN_TIMEOUT_S;
   if (timeoutS > MAX_TIMEOUT_S) timeoutS = MAX_TIMEOUT_S;
@@ -260,6 +309,7 @@ inline bool begin(const char* id, const char* prompt, const char* cls,
   g_timeoutMs = timeoutS * 1000UL;
   g_deadlineAt = millis() + g_timeoutMs;
   g_lastShownSecs = -1;
+  g_localTest = localTest;
   g_active = true;
   Serial.printf("[authorize] prompt up id=%s class=%s timeout=%lus: %s\n",
                 g_id, g_class, timeoutS, g_prompt);
@@ -268,13 +318,36 @@ inline bool begin(const char* id, const char* prompt, const char* cls,
   return true;
 }
 
+inline bool begin(const char* id, const char* prompt, const char* cls,
+                  unsigned long timeoutS) {
+  return beginInternal(id, prompt, cls, timeoutS, false);
+}
+
+// Raise the local serial test prompt. Caller (main.cpp glue) has
+// checked secret/battle policy. The prompt text says what it is:
+// this is the user's introduction to the authorize gesture, and
+// it must never be mistaken for a real agent request.
+inline bool beginLocalTest(const char* id, unsigned long timeoutS) {
+  if (!beginInternal(id, "Test - confirm on device", "local test",
+                     timeoutS, true))
+    return false;
+  Serial.printf("[authorize-test] prompt id=%s\n", g_id);
+  return true;
+}
+
+inline bool localTestActive() { return g_active && g_localTest; }
+
 // Answer the outstanding request exactly once, then restore the
 // display that was underneath. Verdicts: approve / deny / timeout.
 inline void finish(const char* verdict) {
   if (!g_active) return;
   g_active = false;
   Serial.printf("[authorize] answer id=%s verdict=%s\n", g_id, verdict);
-  sendSignedAnswer(g_id, verdict);
+  if (g_localTest)
+    sendLocalTestAnswer(g_id, verdict);  // serial, never the relay
+  else
+    sendSignedAnswer(g_id, verdict);
+  g_localTest = false;
   g_id[0] = g_prompt[0] = g_class[0] = '\0';
   if (g_restore) g_restore();
 }
@@ -286,6 +359,16 @@ inline void onButton(bool left, bool right) {
   if (!g_active) return;
   if (left) finish("deny");
   else if (right) finish("approve");
+}
+
+// Configurator popup Cancel: dismiss a local test prompt by
+// nonce. Only the local test can be cancelled this way - a real
+// relay request is answered by button or timeout, never by a
+// serial line. Returns false if no matching test is up.
+inline bool cancelLocalTest(const char* id) {
+  if (!localTestActive() || strcmp(g_id, id) != 0) return false;
+  finish("cancel");
+  return true;
 }
 
 // Drive the countdown + timeout=deny from main loop().

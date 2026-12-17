@@ -64,14 +64,19 @@ tab — ROM file, pack file, plugin checkboxes.
    disk, no log) — copy each where it belongs (agent config;
    relay hashes via `petlink_provision.py`) before closing.
    The agent key has no upload button: it never goes on the
-   PET. A status readback shows set/not-set from the device,
-   and a **Test** button fires a real signed authorize prompt
-   ("Configurator test - press YES") through the relay and
-   reports the HMAC-verified verdict (needs the optional
-   `websockets` package; without it, Test falls back to the
-   serial status readback). Sections (authorize / approval /
-   device / agent / test) collapse with dropdown arrows so the
-   tab fits small screens.
+   PET. A status readback shows set/not-set from the device.
+   Uploading the approval secret **automatically runs a local
+   authorize test** over serial (firmware v3.4.25+): a popup
+   says "Confirm on the device", the PET shows a test prompt,
+   and the signed answer is verified against the new key —
+   no relay needed; popup Cancel dismisses the device prompt
+   too. **Test through relay** is the separate end-to-end
+   proof (real signed prompt via the relay, HMAC-verified
+   verdict; needs the optional `websockets` package, the PET
+   online, and the agent key registered on the relay). The
+   Instructions intro stays static at the top; the approval /
+   device / agent / test sections collapse with dropdown
+   arrows so the tab fits small screens.
 4. **Theme Packs** — pick an SRPK `.pack.bin`; it is validated on
    the PC first (header + payload CRC, exactly as the firmware
    checks it), then streamed over the port with a progress bar

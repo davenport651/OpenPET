@@ -1,4 +1,4 @@
-# Authorize primitive — protocol reference (v3.4.24)
+# Authorize primitive — protocol reference (v3.4.24; local test v3.4.25)
 
 Release 1 pillar #1. The PET asks "may I?", a human answers with
 the buttons, and the answer is unforgeable. Base-app plumbing:
@@ -65,7 +65,46 @@ forged answer fails verification and the request expires into
 deny. The relay has never seen the secret: it can drop or delay
 (fails safe) but cannot manufacture a yes.
 
-## Test it
+## Local serial test (v3.4.25, configurator ceremony)
+
+The provisioning introduction to the authorize gesture — no
+relay required. The configurator's Security tab runs this
+automatically after an approval-secret upload (generate →
+upload with confirmation → test), and can re-run it from the
+Test section:
+
+```
+configurator -> device (serial):  >approval_test=<nonce hex>
+device -> configurator (serial):  [authorize-test] prompt id=<nonce>
+   ... PET shows "local test / Test - confirm on device";
+       Right = approve, Left = deny, 60 s timeout = timeout ...
+device -> configurator (serial):
+   [authorize-test] answer id=<nonce> verdict=approve|deny|timeout|cancel mac=<hex>
+configurator -> device (serial):  >approval_test_cancel=<nonce>
+   (popup Cancel; signed verdict=cancel answer, as above)
+errors: [authorize-test] error id=<nonce> reason=busy mac=<hex>
+        [authorize-test] error id=<nonce> reason=no-secret
+        [authorize-test] error reason=bad-nonce
+```
+
+The verdict MAC is HMAC-SHA256 over a **domain-separated**
+canonical string, so a local-test answer can never be replayed
+as a relay `approval.answer` or the reverse:
+
+```
+local test: "approval.local_test.answer\n<id>\n<verdict>"
+```
+
+Verifying it against the in-memory key proves the device holds
+the secret just uploaded (challenge-response, not just a button
+press). Physical serial access is the gate — that access could
+reprovision the secret anyway — the prompt is clearly labelled
+a local test, a battle outranks it (`busy`), and only a human
+press approves. Firmware older than v3.4.25 answers
+"unknown provisioning command"; the configurator reports that
+the local test needs v3.4.25+ (the secret upload still landed).
+
+## Test it (relay path)
 
 ```sh
 # 1. Generate a secret, provision the device over serial, export it:
@@ -91,4 +130,5 @@ python3 petlink_agent.py approve "Forged?" --bad-mac --timeout 10
   2026-12-17: the configurator's Security tab generates/uploads
   the approval secret and relay device/agent keys (separate
   Generate/Upload buttons, memory-only, overwrite warnings,
-  test prompt). See `../configurator-design.md`.
+  test prompt). See `../configurator-design.md`. Extended
+  same day: upload auto-runs the local serial test above.
