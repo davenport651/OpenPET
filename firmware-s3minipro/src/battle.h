@@ -137,10 +137,12 @@
 // library's own request gets BLE_HS_EALREADY and connect()
 // fails with the link left up - hardware-confirmed Dec 15 by
 // GAP MTU-before-connect event order) is fixed upstream in
-// 3.3.13+ / core 4.0. Workarounds for it (per-search stack
-// restart, wedged-client replacement, GAP force-down) stay in
-// for the first core-4.0 hardware test and come out one at a
-// time after it passes (Marcus/Claude plan, Dec 14).
+// 3.3.13+ / core 4.0. Workarounds for it come out one at a
+// time now that the first core-4.0 hardware test passed
+// (Dec 17: 7/7 searches, connect-before-MTU every time).
+// v3.4.23R1 removed the per-search stack restart (R1); the
+// rest (wedged-client replacement, GAP force-down, scan
+// watchdog, attempt cap, coin-flip fallback) stay for now.
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define OPENPET_BLE_CORE4 1
 #include <BLE.h>
@@ -506,48 +508,6 @@ inline void bleSetup() {
   g_bleReady = true;
 }
 
-// Kill BLE and start it again (Marcus, Dec 14: "Why do we have
-// to try to detect if something is still running? We don't care.
-// Kill anything BLE related and start again!"). He is right that
-// bluetooth.initialize-per-search is the honest shape: every
-// second-battle wedge so far has been stale stack state from the
-// previous encounter, and detecting each flavour individually is
-// whack-a-mole. BLEDevice::deinit() + bleSetup() rebuilds host,
-// server, service, scanner and advertising from scratch. WiFi /
-// PetLink are a separate stack and are not touched. Cost is a
-// brief re-init at search start; the targeted recoveries in
-// runConnect() stay as belt-and-braces for failures *within* a
-// search (a failed dial can still wedge its own retries).
-inline void bleRestart() {
-  if (g_bleReady) {
-    unsigned long t0 = millis();
-#if OPENPET_BLE_CORE4
-    BLE.end(false);
-    g_bleReady = false;
-    g_server = BLEServer();
-    g_infoChar = BLECharacteristic();
-    g_scan = BLEScan();
-    g_client = BLEClient();  // owned by the stack we just killed
-    g_clientCreated = false;
-#else
-    BLEDevice::deinit(false);
-    g_bleReady = false;
-    g_server = nullptr;
-    g_infoChar = nullptr;
-    g_scan = nullptr;
-    g_client = nullptr;  // owned by the stack we just killed
-#endif
-    g_advConfigured = false;
-    g_scanRunning = false;
-    g_peerConnected = false;
-    g_connectPending = false;
-    if (g_found) { delete g_found; g_found = nullptr; }
-    Serial.printf("[battle] BLE stack restarted in %lu ms\n",
-                  millis() - t0);
-  }
-  bleSetup();
-}
-
 inline void advertisingStart() {
 #if OPENPET_BLE_CORE4
   BLEAdvertising adv = BLE.getAdvertising();
@@ -748,7 +708,11 @@ inline void toggleSearch() {
     return;
   }
   if (g_state != IDLE) return;
-  bleRestart();  // fresh stack every search - no stale state
+  // v3.4.23R1: per-search BLE stack restart removed (first
+  // workaround out after core 4.0 passed hardware test).
+  // bleSetup() is a no-op once the stack is up; the stack,
+  // server, scanner and client now persist across searches.
+  bleSetup();
   g_scanRestartAt = 0;    // fresh search; no stale watchdog restart
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
