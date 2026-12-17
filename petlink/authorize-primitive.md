@@ -87,4 +87,8 @@ python3 petlink_agent.py approve "Forged?" --bad-mac --timeout 10
 - Long-press friction for the riskiest class (v1: single press).
 - Local cancel gesture distinct from deny (v1: none; timeout and
   deny both fail safe, verdicts distinguish them agent-side).
-- Configurator provisioning UI for the secret (v1: serial only).
+- ~~Configurator provisioning UI for the secret~~ — built
+  2026-12-17: the configurator's Security tab generates/uploads
+  the approval secret and relay device/agent keys (separate
+  Generate/Upload buttons, memory-only, overwrite warnings,
+  test prompt). See `../configurator-design.md`.

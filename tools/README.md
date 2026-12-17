@@ -31,7 +31,7 @@ machine and run it.
 
 ### Tabs
 
-Four tabs, with the storage bar pinned at the bottom of the
+Five tabs, with the storage bar pinned at the bottom of the
 window, visible on every tab (it is needed on each page: pack
 size vs the themepack partition, firmware/plugins vs the app
 partition). The bar updates **live** as selections change on any
@@ -46,13 +46,28 @@ tab — ROM file, pack file, plugin checkboxes.
    the v3.1+ firmware speaks (extra networks go as
    `>wifi_add=` / `>wifi_pass=` pairs). Also Link status, Reboot,
    and Forget config (`>link_reset`, with a confirmation).
-3. **Theme Packs** — pick an SRPK `.pack.bin`; it is validated on
+3. **Security** — generate/upload the three keys (approval
+   secret, relay device key, relay agent key) in one ceremony.
+   **Generate** and **Upload** are separate buttons: generating
+   makes a 32-byte key in memory only and never touches the
+   device; uploading warns about the overwrite consequence
+   first. Keys are **never saved** by the tool (no settings, no
+   disk, no log) — copy each where it belongs (agent config;
+   relay hashes via `petlink_provision.py`) before closing.
+   The agent key has no upload button: it never goes on the
+   PET. A status readback shows set/not-set from the device,
+   and a **Test** button fires a real signed authorize prompt
+   ("Configurator test - press YES") through the relay and
+   reports the HMAC-verified verdict (needs the optional
+   `websockets` package; without it, Test falls back to the
+   serial status readback).
+4. **Theme Packs** — pick an SRPK `.pack.bin`; it is validated on
    the PC first (header + payload CRC, exactly as the firmware
    checks it), then streamed over the port with a progress bar
    while the tool watches for `PACK OK` / `PACK FAIL`. (Pack
    viewer/editor are future work — see
    `../configurator-design.md` v2 notes.)
-4. **Firmware** — esptool flashing with the board rules baked
+5. **Firmware** — esptool flashing with the board rules baked
    in: chip `esp32s3`; app image at `0x10000` by default (keeps
    provisioning); full image at `0x0` only behind an explicit
    "wipes provisioning" checkbox plus a confirmation, stamped
@@ -95,7 +110,8 @@ afterwards (stated in the UI).
 
 Settings (last port, file paths, flash size, device name,
 plugin selection) persist in
-`~/.openpet-configurator.json`. Nothing device-specific is
+`~/.openpet-configurator.json`. **Keys never do** — Security tab
+values exist in memory only. Nothing device-specific is
 hard-coded — ids, URLs and paths are form fields or defaults.
 
 ### Headless checks

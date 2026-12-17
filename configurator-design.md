@@ -185,3 +185,44 @@ a check in the configurator so the tool can't do the same.
 - Selftest covers both real artifacts, filename-only cases,
   the inconclusive case, content-beats-filename both ways,
   and both mismatch directions.
+
+## Security tab (built 2026-12-17, Marcus: "secure but easy")
+
+Marcus's design, after the v3.4.24 authorize primitive landed
+with serial-only secret provisioning: a Security tab that
+generates and uploads keys so nobody types
+`>approval_secret=...` by hand.
+
+- **Generate and Upload are separate buttons.** Generate makes a
+  32-byte hex key (OS CSPRNG) in memory and shows it for copying;
+  it never touches the device. Upload is the destructive act and
+  warns first, naming the consequence (approval secret: agent
+  cannot ask until its config matches; device key: PET cannot
+  authenticate until the relay registers the new hash).
+  Re-generating over a shown key also confirms, since the old
+  value becomes unrecoverable in the tool.
+- **Never saved.** Keys live in memory only - no settings file,
+  no disk, no serial log (upload lines are not echoed by the
+  tool or the firmware). Closing the configurator forgets them;
+  the UI says so. Copy is user-initiated only, with a clipboard
+  -history caveat in the status line. A Clear button wipes all
+  three from memory.
+- **Three keys, one ceremony:** approval secret (upload to PET +
+  copy to agent `PETLINK_APPROVAL_SECRET`), device key (upload
+  to PET + hash registered via `petlink_provision.py`), agent
+  key (never on the PET; copy to agent `PETLINK_AGENT_KEY` +
+  hash registered alongside the device key). Relay registration
+  stays on the relay host by design - the configurator shows
+  the values to paste into its no-echo prompts, it does not
+  reach into the relay.
+- **Status readback:** after upload (and on demand) the tab
+  sends `>link_status` and parses set/not-set for device_key
+  and approval_secret. Values are never shown by the device.
+- **Test button** (Sera's addition, Marcus agreed): fires a
+  real signed authorize prompt ("Configurator test - press
+  YES") through the relay using the in-memory approval secret
+  + agent key and the Configure tab's Relay URL / Device ID,
+  and reports the HMAC-verified verdict. `websockets` is an
+  optional dependency for this button only (bare-minimum rule:
+  pyserial stays the one real dependency); without it, Test
+  falls back to the serial status readback and says so.

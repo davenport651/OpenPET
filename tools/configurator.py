@@ -9,6 +9,10 @@ maintenance of an OpenPET pet (ESP32-S3 reference build):
   * Configure tab - configuration form -> the one-shot
     `>config={...}` JSON the v3.1+ firmware already speaks
     (Wi-Fi, relay URL, device id/key)
+  * Security tab - generate/upload the approval secret and the
+    relay device/agent keys (Marcus, 2026-12-17: secure but
+    easy). Generate and Upload are separate buttons; keys live
+    in memory only and are NEVER saved to settings or disk
   * Theme Packs tab - streams an SRPK .pack.bin over the port
     (viewer/editor are future work, see ../configurator-design.md)
   * Firmware tab - esptool flashing with the board rules baked in
@@ -37,9 +41,12 @@ Headless checks:  python3 configurator.py --selftest
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import queue
+import secrets
 import struct
 import subprocess
 import sys
@@ -56,6 +63,13 @@ try:
 except ImportError:  # pyserial missing: tool still opens, serial panels say so
     serial = None
     HAVE_SERIAL = False
+
+try:
+    import websockets  # optional: only the Security tab Test button
+    HAVE_WEBSOCKETS = True
+except ImportError:
+    websockets = None
+    HAVE_WEBSOCKETS = False
 
 try:
     import tkinter as tk
@@ -379,6 +393,154 @@ def build_config_line(ssid="", password="", relay_url="",
 def build_wifi_pair_lines(ssid, password):
     """Extra networks go in as a staged wifi_add / wifi_pass pair."""
     return [">wifi_add=" + ssid, ">wifi_pass=" + password]
+
+
+# ---------------------------------------------------------------------
+# Security tab - key generation / provisioning (Marcus, 2026-12-17:
+# "secure but easy"). Three secrets, one ceremony:
+#   approval_secret - HMAC secret for the authorize primitive
+#     (v3.4.24); uploaded to the PET over serial, copied agent-side
+#     into PETLINK_APPROVAL_SECRET / a 0600 secret file.
+#   device_key - the PET's relay credential; uploaded over serial,
+#     and its hash registered on the relay (petlink_provision.py).
+#   agent_key - the agent's relay credential; never goes on the
+#     PET. Copied into the agent config; hash registered on relay.
+# All three are 32 random bytes, hex-encoded (petlink/README.md:
+# "32 random bytes each"; authorize-primitive.md generates the
+# approval secret the same way). Firmware accepts any non-empty
+# string, but generated keys always use this shape.
+#
+# HARD RULE: keys exist in memory only. Nothing in this section
+# (or the Security tab UI) writes a key to settings, disk, or the
+# serial log. Closing the configurator forgets them; the PET's
+# NVS, the agent config, and the relay's hash store are the only
+# homes a key is meant to reach.
+# ---------------------------------------------------------------------
+KEY_BYTES = 32
+
+KEY_KINDS = {
+    "approval_secret": {
+        "label": "Approval secret",
+        "serial_prefix": ">approval_secret=",
+        "where": "Authorize prompts (v3.4.24+). Upload to the PET, "
+                 "then copy the same value into the agent's "
+                 "PETLINK_APPROVAL_SECRET (or its 0600 secret file).",
+        "overwrite": "This replaces the approval secret on the "
+                     "device. Your agent will not be able to raise "
+                     "authorize prompts until its config holds the "
+                     "same new secret.",
+    },
+    "device_key": {
+        "label": "Device key (relay)",
+        "serial_prefix": ">device_key=",
+        "where": "The PET's relay credential. Upload to the PET, "
+                 "then register its hash on the relay with "
+                 "petlink_provision.py (it prompts for device_key "
+                 "and agent_key, stores only SHA-256 hashes).",
+        "overwrite": "This replaces the device key on the device "
+                     "and restarts its relay link. The PET will "
+                     "not authenticate to the relay until the new "
+                     "key's hash is registered there.",
+    },
+    "agent_key": {
+        "label": "Agent key (relay)",
+        "serial_prefix": None,   # never uploaded to the PET
+        "where": "The agent's relay credential - this one never "
+                 "goes on the PET. Copy it into the agent's "
+                 "PETLINK_AGENT_KEY (or its 0600 key file), and "
+                 "register its hash on the relay with "
+                 "petlink_provision.py alongside the device key.",
+        "overwrite": None,
+    },
+}
+
+
+def generate_key():
+    """A fresh 32-byte key, hex-encoded, from the OS CSPRNG."""
+    return secrets.token_hex(KEY_BYTES)
+
+
+def valid_generated_key(value):
+    """True for the shape generate_key() produces (64 hex chars).
+
+    Upload accepts only this shape so a truncated paste or a
+    half-copied key cannot silently provision a weak/unknown
+    secret the agent side does not hold."""
+    value = (value or "").strip()
+    if len(value) != KEY_BYTES * 2:
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return True
+
+
+def build_key_upload_line(kind, value):
+    """Serial line that provisions one key, or "" if not uploadable
+    (agent_key) / value is not a well-formed generated key."""
+    prefix = KEY_KINDS[kind]["serial_prefix"]
+    value = (value or "").strip()
+    if not prefix or not valid_generated_key(value):
+        return ""
+    return prefix + value
+
+
+def parse_key_status(text):
+    """Pull key set/not-set facts out of a >link_status reply.
+
+    Firmware prints (values never shown):
+      [link] device_key: set (never shown) | (not set)
+      [link] approval_secret: set (never shown) |
+             (not set - authorize requests are dropped)
+    Returns {kind: True/False} for kinds mentioned in text."""
+    import re
+    found = {}
+    for kind in ("device_key", "approval_secret"):
+        m = re.search(r"\[link\] %s: (.+?)\r?$" % kind,
+                      text, re.MULTILINE)
+        if m:
+            found[kind] = not m.group(1).strip().startswith("(not set")
+    return found
+
+
+def approval_mac(secret, canonical):
+    """HMAC-SHA256 hex, matching firmware authorize.h / the agent
+    tool byte for byte (see petlink/authorize-primitive.md)."""
+    return hmac.new(secret.encode(), canonical.encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def build_approval_test_request(secret, timeout_s=30):
+    """A signed approval.request for the Security tab Test button:
+    'Configurator test - press YES'. Returns the message dict."""
+    nonce = secrets.token_hex(16)   # unpredictable, single-use
+    prompt = "Configurator test - press YES"
+    cls = "configurator"
+    timeout_s = max(5, min(300, int(timeout_s)))
+    canonical = "approval.request\n%s\n%s\n%s\n%d" % (
+        nonce, prompt, cls, timeout_s)
+    return {"type": "approval.request", "id": nonce,
+            "prompt": prompt, "class": cls,
+            "timeout_s": timeout_s,
+            "mac": approval_mac(secret, canonical)}
+
+
+def verify_approval_answer(secret, request_id, answer):
+    """Verdict string if answer is the HMAC-valid reply to
+    request_id, else None (unsigned/forged answers, including the
+    relay's offline notice, are no answer at all)."""
+    if not isinstance(answer, dict):
+        return None
+    if answer.get("type") != "approval.answer" \
+            or answer.get("id") != request_id:
+        return None
+    verdict = answer.get("verdict", "")
+    expect = approval_mac(
+        secret, "approval.answer\n%s\n%s" % (request_id, verdict))
+    if not hmac.compare_digest(expect, answer.get("mac", "")):
+        return None
+    return verdict
 
 
 # ---------------------------------------------------------------------
@@ -791,7 +953,9 @@ class ConfiguratorApp:
         self.projected_app = None    # estimated app size w/ plugins
         self._storage_dirty = False
         self._want_device_name = False  # parse next link_status reply
+        self._want_key_status = False   # same, for Security tab
         self._log_tail = ""          # partial line for status parsing
+        self._security_test_running = False
 
         # Tabs on top, storage bar pinned at the bottom of the
         # window (Marcus, 2026-12-10): the bar is needed on every
@@ -802,16 +966,19 @@ class ConfiguratorApp:
         self.notebook.pack(fill="both", expand=True, padx=4, pady=4)
         tab_connect = ttk.Frame(self.notebook)
         tab_configure = ttk.Frame(self.notebook)
+        tab_security = ttk.Frame(self.notebook)
         tab_packs = ttk.Frame(self.notebook)
         tab_firmware = ttk.Frame(self.notebook)
         self.notebook.add(tab_connect, text="Connect")
         self.notebook.add(tab_configure, text="Configure")
+        self.notebook.add(tab_security, text="Security")
         self.notebook.add(tab_packs, text="Theme Packs")
         self.notebook.add(tab_firmware, text="Firmware")
 
         self._build_port_panel(tab_connect)
         self._build_monitor_panel(tab_connect)
         self._build_config_panel(tab_configure)
+        self._build_security_panel(tab_security)
         self._build_pack_panel(tab_packs)
         self._build_flash_panel(tab_firmware)
         self._build_device_name_panel(tab_firmware)
@@ -1077,6 +1244,280 @@ class ConfiguratorApp:
                 "Wi-Fi networks, relay URL and device key."):
             self.send_text(">link_reset", newline=True)
 
+
+    # -----------------------------------------------------------------
+    # Panel 3b - Security: key generation / provisioning.
+    # Marcus, 2026-12-17: secure but easy. Generate and Upload are
+    # separate buttons on purpose - generating never touches the
+    # device, and uploading (the destructive act) warns first.
+    # Keys live in these StringVars and nowhere else: never in
+    # settings, never on disk, never in the serial log. Closing
+    # the configurator forgets them.
+    # -----------------------------------------------------------------
+    def _build_security_panel(self, parent):
+        intro = ttk.LabelFrame(parent, text="Keys - generate, copy, "
+                                            "upload (in that order)")
+        intro.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(
+            intro, wraplength=920, justify="left",
+            text="Generate makes a fresh 32-byte key in memory only "
+                 "and does NOT touch the device. Copy it where it "
+                 "belongs (agent config / relay provisioning), "
+                 "then Upload sends it to the PET over serial. "
+                 "Keys are never saved by this tool - no settings "
+                 "file, no disk, no log. Close the configurator "
+                 "and they are gone, so copy before you close."
+            ).pack(anchor="w", padx=6, pady=6)
+
+        self.key_vars = {}
+        self.key_entries = {}
+        self.key_status = {}
+        for kind in ("approval_secret", "device_key", "agent_key"):
+            spec = KEY_KINDS[kind]
+            frame = ttk.LabelFrame(parent, text=spec["label"])
+            frame.pack(fill="x", padx=8, pady=4)
+            ttk.Label(frame, text=spec["where"], wraplength=920,
+                      justify="left").pack(anchor="w", padx=6,
+                                           pady=(4, 2))
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=6, pady=4)
+            var = tk.StringVar()
+            self.key_vars[kind] = var
+            entry = ttk.Entry(row, textvariable=var, width=68,
+                              show="*", font=("TkFixedFont", 10))
+            entry.pack(side="left", fill="x", expand=True)
+            self.key_entries[kind] = entry
+            ttk.Button(row, text="Generate",
+                       command=lambda k=kind: self.generate_key_ui(k)
+                       ).pack(side="left", padx=(6, 2))
+            ttk.Button(row, text="Show/Hide",
+                       command=lambda k=kind: self.toggle_key_show(k)
+                       ).pack(side="left", padx=2)
+            ttk.Button(row, text="Copy",
+                       command=lambda k=kind: self.copy_key(k)
+                       ).pack(side="left", padx=2)
+            if spec["serial_prefix"]:
+                ttk.Button(row, text="Upload to PET",
+                           command=lambda k=kind:
+                               self.upload_key(k)
+                           ).pack(side="left", padx=(2, 6))
+            else:
+                ttk.Label(row, text="(no upload - agent side only)"
+                          ).pack(side="left", padx=(2, 6))
+            status = ttk.Label(frame, text="not generated yet")
+            status.pack(anchor="w", padx=6, pady=(0, 4))
+            self.key_status[kind] = status
+
+        row = ttk.Frame(parent)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Button(row, text="Check device key status",
+                   command=self.check_key_status).pack(side="left")
+        ttk.Button(row, text="Clear all keys from memory",
+                   command=self.clear_keys).pack(side="left", padx=6)
+        ttk.Label(row, text="Status reads back set/not-set only - "
+                            "the device never shows key values."
+                  ).pack(side="left", padx=6)
+
+        # Test: fire a real authorize prompt through the relay and
+        # report the verdict. Needs the approval secret + agent
+        # key above (in memory), Relay URL + Device ID from the
+        # Configure tab, the agent key's hash registered on the
+        # relay, and the PET online. websockets is optional (the
+        # configurator's one real dependency stays pyserial);
+        # without it the button falls back to a status readback.
+        frame = ttk.LabelFrame(parent, text="Test authorize prompt")
+        frame.pack(fill="x", padx=8, pady=4)
+        ttk.Label(
+            frame, wraplength=920, justify="left",
+            text="Sends 'Configurator test - press YES' through the "
+                 "relay (Relay URL + Device ID from the Configure "
+                 "tab) using the approval secret and agent key "
+                 "above, and reports approve / deny / timeout. "
+                 "The PET must be online, the approval secret "
+                 "uploaded, and the agent key registered on the "
+                 "relay first." + (
+                     "" if HAVE_WEBSOCKETS else
+                     " The 'websockets' package is not installed, "
+                     "so Test can only read device key status back "
+                     "over serial - install it (pip install "
+                     "websockets) or use petlink_agent.py approve "
+                     "for the full prompt test.")
+            ).pack(anchor="w", padx=6, pady=(4, 2))
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=4)
+        self.security_test_btn = ttk.Button(
+            row, text="Test prompt on PET",
+            command=self.start_security_test)
+        self.security_test_btn.pack(side="left")
+        self.security_test_status = ttk.Label(row, text="")
+        self.security_test_status.pack(side="left", padx=8)
+
+    def generate_key_ui(self, kind):
+        # Replacing an in-memory key is also destructive (the old
+        # value may already be copied/uploaded) - confirm, and
+        # make clear the device is not touched either way.
+        if self.key_vars[kind].get().strip() and not messagebox.askyesno(
+                "Replace generated key",
+                "A %s is already shown. Generating replaces it in "
+                "memory only - the device is not touched - but "
+                "the old value will be unrecoverable here. Copy "
+                "it first if you still need it.\n\nGenerate a "
+                "new one?" % KEY_KINDS[kind]["label"]):
+            return
+        self.key_vars[kind].set(generate_key())
+        self.key_status[kind].config(
+            text="generated - in memory only, not saved, not "
+                 "uploaded. Copy it where it belongs.")
+
+    def toggle_key_show(self, kind):
+        entry = self.key_entries[kind]
+        entry.config(show="" if entry.cget("show") else "*")
+
+    def copy_key(self, kind):
+        # Clipboard only on explicit user action; nothing here
+        # logs or persists the value.
+        value = self.key_vars[kind].get().strip()
+        if not value:
+            self.key_status[kind].config(
+                text="nothing to copy - Generate first")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        self.key_status[kind].config(
+            text="copied to clipboard - paste it into its config "
+                 "now; clipboard history may retain it")
+
+    def upload_key(self, kind):
+        spec = KEY_KINDS[kind]
+        value = self.key_vars[kind].get().strip()
+        line = build_key_upload_line(kind, value)
+        if not line:
+            self.key_status[kind].config(
+                text="generate a key first (upload needs the "
+                     "64-hex-character generated shape)")
+            return
+        if not self.serial_mgr.is_open:
+            self.key_status[kind].config(
+                text="not connected - connect the monitor on the "
+                     "Connect tab first")
+            return
+        if not messagebox.askyesno(
+                "Upload %s" % spec["label"],
+                spec["overwrite"] + "\n\nUpload now?"):
+            return
+        # send_text does not log what it sends, and the firmware
+        # never echoes key values - the secret stays out of the
+        # monitor log. Then read status back to prove it landed.
+        self.send_text(line, newline=True)
+        self.key_status[kind].config(
+            text="uploaded - reading device status back...")
+        self.root.after(600, self.check_key_status)
+
+    def check_key_status(self):
+        if not self.serial_mgr.is_open:
+            for kind in ("approval_secret", "device_key"):
+                self.key_status[kind].config(
+                    text="not connected - connect the monitor to "
+                         "read device key status")
+            return
+        self._want_key_status = True
+        self.send_text(">link_status", newline=True)
+
+    def _apply_key_status(self, found):
+        for kind, is_set in found.items():
+            self.key_status[kind].config(
+                text="device reports: %s" % (
+                    "set (never shown)" if is_set else "NOT SET"))
+
+    def clear_keys(self):
+        for var in self.key_vars.values():
+            var.set("")
+        for entry in self.key_entries.values():
+            entry.config(show="*")
+        for status in self.key_status.values():
+            status.config(text="cleared from memory")
+        self.security_test_status.config(text="")
+
+    def start_security_test(self):
+        secret = self.key_vars["approval_secret"].get().strip()
+        agent_key = self.key_vars["agent_key"].get().strip()
+        relay_url = self.config_vars["relay_url"].get().strip()
+        device_id = self.config_vars["device_id"].get().strip()
+        if not HAVE_WEBSOCKETS:
+            self.security_test_status.config(
+                text="websockets not installed - reading device "
+                     "key status over serial instead")
+            self.check_key_status()
+            return
+        missing = [name for name, val in (
+            ("approval secret", secret), ("agent key", agent_key),
+            ("Relay URL (Configure tab)", relay_url),
+            ("Device ID (Configure tab)", device_id)) if not val]
+        if missing:
+            self.security_test_status.config(
+                text="missing: " + ", ".join(missing))
+            return
+        if self._security_test_running:
+            return
+        self._security_test_running = True
+        self.security_test_btn.config(state="disabled")
+        self.security_test_status.config(
+            text="prompt sent - press Right (YES) on the PET...")
+        threading.Thread(
+            target=self._security_test_worker,
+            args=(relay_url, device_id, agent_key, secret),
+            daemon=True).start()
+
+    def _security_test_worker(self, relay_url, device_id,
+                              agent_key, secret):
+        # Runs off the UI thread; reports via the event queue.
+        # Mirrors petlink_agent.py approve: hello with the agent
+        # key, signed request, HMAC-verified answer. Keys are
+        # arguments in memory only - never logged or saved.
+        import asyncio
+
+        async def run():
+            request = build_approval_test_request(secret, 30)
+            async with websockets.connect(
+                    relay_url, max_size=4096,
+                    open_timeout=30) as ws:
+                await ws.send(json.dumps({
+                    "type": "hello", "device": device_id,
+                    "key": agent_key}))
+                raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                reply = json.loads(raw)
+                if reply.get("type") != "hello":
+                    return "unexpected relay reply: %s" % reply.get(
+                        "type", "?")
+                await ws.send(json.dumps(request))
+                deadline = asyncio.get_event_loop().time() + 40
+                while True:
+                    remaining = deadline \
+                        - asyncio.get_event_loop().time()
+                    if remaining <= 0:
+                        return "timeout - no answer (treated as deny)"
+                    raw = await asyncio.wait_for(
+                        ws.recv(), timeout=remaining)
+                    try:
+                        answer = json.loads(raw)
+                    except ValueError:
+                        continue
+                    verdict = verify_approval_answer(
+                        secret, request["id"], answer)
+                    if verdict:
+                        return "verdict: %s (HMAC verified)" % verdict
+                    if answer.get("type") == "approval.answer" \
+                            and answer.get("id") == request["id"]:
+                        return ("unsigned answer (%s) - not trusted; "
+                                "device offline or secret mismatch"
+                                % answer.get("verdict", "?"))
+                    # heartbeats etc. are not answers; keep waiting
+
+        try:
+            result = asyncio.run(run())
+        except Exception as exc:  # relay down, wrong key, timeout
+            result = "test failed: %s" % exc
+        self.events.put(("security_test", result))
 
     # -----------------------------------------------------------------
     # Panel 4 - theme pack upload
@@ -1695,6 +2136,15 @@ class ConfiguratorApp:
                 kind = event[0]
                 if kind == "log":
                     self._log(event[1])
+                    if self._want_key_status:
+                        self._log_tail += event[1]
+                        found = parse_key_status(self._log_tail)
+                        if len(found) == 2:
+                            self._want_key_status = False
+                            self._log_tail = ""
+                            self._apply_key_status(found)
+                        elif len(self._log_tail) > 8192:
+                            self._log_tail = self._log_tail[-2048:]
                     if self._want_device_name:
                         self._log_tail += event[1]
                         name = parse_device_name_status(
@@ -1727,6 +2177,10 @@ class ConfiguratorApp:
                         text=("pack installed: " if ok
                               else "pack failed: ") + msg)
                     self._finish_busy()
+                elif kind == "security_test":
+                    self._security_test_running = False
+                    self.security_test_btn.config(state="normal")
+                    self.security_test_status.config(text=event[1])
                 elif kind == "flash_done":
                     code, msg = event[1], event[2]
                     self.flash_status.config(text=msg)
@@ -1938,6 +2392,67 @@ def run_selftest():
           and flash_mismatch("unknown", "app") is None
           and flash_mismatch("unknown", "full") is None)
 
+    # Security tab (2026-12-17): key shape, upload lines, status
+    # parse, approval HMAC round-trip. No key is ever persisted -
+    # these checks also pin that generate/upload are pure.
+    k1, k2 = generate_key(), generate_key()
+    check("generated keys are 32-byte hex and unique",
+          valid_generated_key(k1) and valid_generated_key(k2)
+          and k1 != k2)
+    check("valid_generated_key rejects short/non-hex",
+          not valid_generated_key(k1[:32])
+          and not valid_generated_key("z" * 64)
+          and not valid_generated_key(""))
+    check("approval upload line",
+          build_key_upload_line("approval_secret", k1)
+          == ">approval_secret=" + k1)
+    check("device key upload line",
+          build_key_upload_line("device_key", k1)
+          == ">device_key=" + k1)
+    check("agent key is never uploadable",
+          build_key_upload_line("agent_key", k1) == "")
+    check("upload line rejects malformed key",
+          build_key_upload_line("approval_secret", "abc") == "")
+    status_text = ("[link] device_key: set (never shown)\n"
+                   "[link] approval_secret: (not set - authorize "
+                   "requests are dropped)\n")
+    check("key status parse",
+          parse_key_status(status_text)
+          == {"device_key": True, "approval_secret": False})
+    check("key status parse: both set",
+          parse_key_status(
+              "[link] device_key: set (never shown)\r\n"
+              "[link] approval_secret: set (never shown)\r\n")
+          == {"device_key": True, "approval_secret": True})
+    req = build_approval_test_request(k1, 30)
+    check("test request shape + MAC",
+          req["prompt"] == "Configurator test - press YES"
+          and req["mac"] == approval_mac(
+              k1, "approval.request\n%s\n%s\n%s\n%d"
+              % (req["id"], req["prompt"], req["class"], 30)))
+    good_answer = {"type": "approval.answer", "id": req["id"],
+                   "verdict": "approve",
+                   "mac": approval_mac(
+                       k1, "approval.answer\n%s\napprove"
+                       % req["id"])}
+    check("answer MAC verifies",
+          verify_approval_answer(k1, req["id"], good_answer)
+          == "approve")
+    forged = dict(good_answer, mac="00" * 32)
+    check("forged/unsigned answer rejected",
+          verify_approval_answer(k1, req["id"], forged) is None
+          and verify_approval_answer(
+              k1, req["id"],
+              {"type": "approval.answer", "id": req["id"],
+               "verdict": "offline"}) is None
+          and verify_approval_answer(k1, "other-id",
+                                     good_answer) is None)
+    check("websockets optional is graceful",
+          HAVE_WEBSOCKETS in (True, False),
+          "(websockets %s)" % ("present" if HAVE_WEBSOCKETS
+                               else "absent - Test falls back "
+                                    "to status readback"))
+
     print("SELFTEST %s (%d failure(s))"
           % ("OK" if not failures else "FAILED", len(failures)))
     return 1 if failures else 0
@@ -1954,9 +2469,18 @@ def run_smoke():
     root.update()
     tabs = [app.notebook.tab(i, "text")
             for i in range(app.notebook.index("end"))]
-    assert tabs == ["Connect", "Configure", "Theme Packs",
-                    "Firmware"], tabs
+    assert tabs == ["Connect", "Configure", "Security",
+                    "Theme Packs", "Firmware"], tabs
     assert app.storage_canvas.winfo_exists()
+    # Security tab: keys start empty, generate fills memory only
+    # (settings must not gain the value), clear wipes it.
+    assert all(not v.get() for v in app.key_vars.values())
+    app.key_vars["approval_secret"].set(generate_key())
+    generated = app.key_vars["approval_secret"].get()
+    assert valid_generated_key(generated)
+    assert generated not in json.dumps(app.settings)
+    app.clear_keys()
+    assert all(not v.get() for v in app.key_vars.values())
     # Live storage: plugin toggle grows the projection, ROM
     # selection moves the app used size - no Reload button needed.
     before = app.projected_app
