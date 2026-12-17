@@ -240,10 +240,20 @@ labelled "pending", otherwise a placeholder reports set/not-set
 from the last `>link_status`; a "Security tab" button beside it
 switches tabs, pulls the device section open, and focuses the
 field. Send configuration transmits only a pending key, never
-placeholder text. Configure also gained "Read Wi-Fi from PET":
+placeholder text. Configure also gained one "Read from PET" button (unified
+2026-12-17 after hardware feedback - separate Read Wi-Fi /
+Link status buttons were redundant, and an unguarded
+`>link_status` sent mid-line leaked s/t/t/s into the mood
+parser; provisioning sends are now newline-prefixed):
 firmware already lists saved SSIDs in `>link_status` (passwords
 are never shown), so read-back fills SSIDs with a placeholder
 password sentinel that send logic withholds - an unchanged
 network is skipped, an edited SSID with the placeholder still
 in place is an error demanding the real password. No firmware
 change was needed.
+
+2026-12-17 follow-up: Read from PET fills Wi-Fi, relay URL,
+device id, device name, and the device-key field (`******`
+when set, like the Wi-Fi password placeholder); the reply is
+parsed atomically on the trailing relay line and tolerates
+pre-v3.4.24 firmware with no approval_secret line.

@@ -47,10 +47,14 @@ tab — ROM file, pack file, plugin checkboxes.
    `>wifi_pass=` pairs). The Device key field is a read-only
    mirror of the Security tab (pending generated key, or a
    set/not-set placeholder) with a jump button into that tab.
-   **Read Wi-Fi from PET** pulls the saved SSIDs back via
-   `>link_status`; passwords are never shown, so they appear as
-   a placeholder that is never sent back. Also Link status,
-   Reboot, and Forget config (`>link_reset`, confirmed).
+   **Read from PET** (one button) pulls the whole
+   `>link_status` reply back: saved SSIDs (passwords never
+   shown - placeholder, never sent back), relay URL, device
+   id, device name, and device key shown as `******` when set.
+   Also Reboot and Forget config (`>link_reset`, confirmed).
+   Provisioning lines are sent newline-prefixed: firmware only
+   recognises `>` at line start, otherwise command letters
+   leak into the single-letter mood parser.
 3. **Security** — generate/upload the three keys (approval
    secret, relay device key, relay agent key) in one ceremony.
    **Generate** and **Upload** are separate buttons: generating

@@ -425,6 +425,45 @@ def parse_wifi_status(text):
     return ssids[:count]
 
 
+def parse_link_status(text):
+    """Parse a full >link_status reply into a dict (only fields
+    present). Handles pre-v3.4.24 firmware (no approval_secret
+    line). 'complete' is True once the trailing relay line has
+    arrived, so callers apply one reply atomically."""
+    import re
+    out = {}
+    ssids = parse_wifi_status(text)
+    if ssids is not None:
+        out["wifi_ssids"] = ssids
+    for key in ("relay_url", "device_id"):
+        m = re.search(r"\[link\] %s: (.+?)\r?$" % key,
+                      text, re.MULTILINE)
+        if m:
+            val = m.group(1).strip()
+            out[key] = "" if val == "(not set)" else val
+    name = parse_device_name_status(text) \
+        if "parse_device_name_status" in globals() else None
+    if name is not None:
+        out["device_name"] = name
+    out.update({"key_" + k: v
+                for k, v in parse_key_status(text).items()})
+    out["complete"] = bool(re.search(
+        r"\[link\] relay: .+\r?$", text, re.MULTILINE))
+    return out
+
+
+def serial_payload(text, newline=False):
+    """Exact bytes send_text puts on the wire. Provisioning
+    ('>') lines are prefixed with a newline: firmware only
+    recognises '>' at line start, and bare mood-letter sends
+    leave it mid-line - without the prefix, '>link_status'
+    leaks s/t/t/s into the mood parser (Smug/Thinking spam,
+    Marcus 2026-12-17)."""
+    if text.startswith(">"):
+        return "\n" + text + "\n"
+    return text + ("\n" if newline else "")
+
+
 def wifi_rows_to_send(rows, pulled_ssids):
     """Decide which (ssid, password) rows Send configuration may
     transmit. A row whose password is still the read-back
@@ -458,10 +497,10 @@ def config_device_key_display(pending_key, on_pet):
     if pending_key:
         return pending_key, "pending (generated, not uploaded)", True
     if on_pet is True:
-        return "(key set on PET - never shown)", "on PET", False
+        return "******", "set on PET (never shown)", False
     if on_pet is False:
         return "(no device key on PET)", "not set", False
-    return "(unknown - use Link status / Security tab)", "", False
+    return "(unknown - use Read from PET / Security tab)", "", False
 
 
 # ---------------------------------------------------------------------
@@ -1024,10 +1063,8 @@ class ConfiguratorApp:
         self.segments = []
         self.projected_app = None    # estimated app size w/ plugins
         self._storage_dirty = False
-        self._want_device_name = False  # parse next link_status reply
-        self._want_key_status = False   # same, for Security tab
-        self._want_wifi_status = False  # same, Configure Wi-Fi read
-        self._status_tails = {"key": "", "name": "", "wifi": ""}
+        self._want_link_status = False  # parse next status reply
+        self._status_tail = ""
         self._security_test_running = False
         self._device_key_on_pet = None  # True/False from link_status
         self._pulled_ssids = []      # SSIDs last read from the PET
@@ -1213,7 +1250,7 @@ class ConfiguratorApp:
             self._log("\n[not connected - connect the monitor first]\n")
             return
         try:
-            self.serial_mgr.write(text + ("\n" if newline else ""))
+            self.serial_mgr.write(serial_payload(text, newline))
         except Exception as exc:
             self._log("\n[send failed: %s]\n" % exc)
 
@@ -1282,12 +1319,9 @@ class ConfiguratorApp:
         btn_row.pack(fill="x", padx=6, pady=4)
         ttk.Button(btn_row, text="Send configuration",
                    command=self.send_config).pack(side="left")
-        ttk.Button(btn_row, text="Read Wi-Fi from PET",
-                   command=self.read_wifi_from_pet).pack(
+        ttk.Button(btn_row, text="Read from PET",
+                   command=self.read_from_pet).pack(
                        side="left", padx=4)
-        ttk.Button(btn_row, text="Link status",
-                   command=self._link_status_and_key_state
-                   ).pack(side="left", padx=4)
         ttk.Button(btn_row, text="Reboot",
                    command=lambda: self.send_text(">reboot",
                                                   newline=True)
@@ -1374,22 +1408,38 @@ class ConfiguratorApp:
         entry.focus_set()
         entry.icursor("end")
 
-    def _link_status_and_key_state(self):
-        # Also refresh the Configure device-key placeholder.
-        if self.serial_mgr.is_open:
-            self._want_key_status = True
-            self._status_tails["key"] = ""
-        self.send_text(">link_status", newline=True)
-
-    def read_wifi_from_pet(self):
+    def read_from_pet(self):
+        """ONE status read fills everything (Marcus 2026-12-17):
+        Wi-Fi SSIDs + password placeholders, relay URL, device
+        ID, device name, device-key placeholder, key states."""
         if not self.serial_mgr.is_open:
             self.config_status.config(
                 text="not connected - connect the monitor first")
             return
-        self._want_wifi_status = True
-        self._status_tails["wifi"] = ""
-        self.config_status.config(text="reading Wi-Fi from PET...")
+        self._want_link_status = True
+        self._status_tail = ""
+        self.config_status.config(text="reading from PET...")
         self.send_text(">link_status", newline=True)
+
+    def _apply_link_status(self, st):
+        if "wifi_ssids" in st:
+            self._apply_wifi_status(st["wifi_ssids"])
+        for key in ("relay_url", "device_id"):
+            if key in st:
+                self.config_vars[key].set(st[key])
+        if "device_name" in st:
+            self.device_name_var.set(st["device_name"])
+            self.settings["device_name"] = st["device_name"]
+            save_settings(self.settings)
+            self.device_name_status.config(
+                text="device reports: %s" % st["device_name"])
+        found = {k[4:]: v for k, v in st.items()
+                 if k.startswith("key_")}
+        if found:
+            self._apply_key_status(found)
+        self.config_status.config(
+            text="read from PET - fields updated "
+                 "(secrets stay on the device)")
 
     def _apply_wifi_status(self, ssids):
         """Fill Wi-Fi rows from read-back SSIDs. Passwords are
@@ -1632,7 +1682,8 @@ class ConfiguratorApp:
                     text="not connected - connect the monitor to "
                          "read device key status")
             return
-        self._want_key_status = True
+        self._want_link_status = True
+        self._status_tail = ""
         self.send_text(">link_status", newline=True)
 
     def _apply_key_status(self, found):
@@ -1901,7 +1952,8 @@ class ConfiguratorApp:
             self._log("\n[not connected - connect the monitor "
                       "first]\n")
             return
-        self._want_device_name = True
+        self._want_link_status = True
+        self._status_tail = ""
         self.send_text(">link_status", newline=True)
         self.device_name_status.config(text="asking the device...")
 
@@ -2352,46 +2404,16 @@ class ConfiguratorApp:
                 kind = event[0]
                 if kind == "log":
                     self._log(event[1])
-                    # Each status reader keeps its own tail so a
-                    # shared >link_status reply can satisfy key,
-                    # name, and Wi-Fi parsing independently.
-                    if self._want_key_status:
-                        self._status_tails["key"] += event[1]
-                        found = parse_key_status(
-                            self._status_tails["key"])
-                        if len(found) == 2:
-                            self._want_key_status = False
-                            self._status_tails["key"] = ""
-                            self._apply_key_status(found)
-                        elif len(self._status_tails["key"]) > 8192:
-                            self._status_tails["key"] = \
-                                self._status_tails["key"][-2048:]
-                    if self._want_device_name:
-                        self._status_tails["name"] += event[1]
-                        name = parse_device_name_status(
-                            self._status_tails["name"])
-                        if name is not None:
-                            self._want_device_name = False
-                            self._status_tails["name"] = ""
-                            self.device_name_var.set(name)
-                            self.settings["device_name"] = name
-                            save_settings(self.settings)
-                            self.device_name_status.config(
-                                text="device reports: %s" % name)
-                        elif len(self._status_tails["name"]) > 8192:
-                            self._status_tails["name"] = \
-                                self._status_tails["name"][-2048:]
-                    if self._want_wifi_status:
-                        self._status_tails["wifi"] += event[1]
-                        ssids = parse_wifi_status(
-                            self._status_tails["wifi"])
-                        if ssids is not None:
-                            self._want_wifi_status = False
-                            self._status_tails["wifi"] = ""
-                            self._apply_wifi_status(ssids)
-                        elif len(self._status_tails["wifi"]) > 8192:
-                            self._status_tails["wifi"] = \
-                                self._status_tails["wifi"][-2048:]
+                    if self._want_link_status:
+                        self._status_tail += event[1]
+                        st = parse_link_status(self._status_tail)
+                        if st.get("complete"):
+                            self._want_link_status = False
+                            self._status_tail = ""
+                            self._apply_link_status(st)
+                        elif len(self._status_tail) > 8192:
+                            self._status_tail = \
+                                self._status_tail[-2048:]
                 elif kind == "port":
                     if event[1] == "open":
                         self.connect_btn.config(text="Disconnect")
@@ -2708,13 +2730,44 @@ def run_selftest():
           text == k1 and pending and "pending" in state)
     text, state, pending = config_device_key_display("", True)
     check("config device key: on-PET placeholder",
-          not pending and "set on PET" in text)
+          not pending and text == "******"
+          and "set on PET" in state)
     text, state, pending = config_device_key_display("", False)
     check("config device key: not-set placeholder",
           not pending and "no device key" in text)
     text, state, pending = config_device_key_display("", None)
     check("config device key: unknown placeholder",
           not pending and "unknown" in text)
+
+    # Marcus's exact R3 status reply (2026-12-17): no
+    # approval_secret line on pre-v3.4.24 firmware.
+    marcus_status = (
+        "[link] ---- PetLink status ----\n"
+        "[link] firmware v3.4.23R3, pack \"chibi-sera-winter\"\n"
+        "[link] wifi networks saved: 2 "
+        "(Linksys02125, BacksideMillett)\n"
+        "[link] relay_url: "
+        "wss://home.woodchuckhunters.com/seralink/\n"
+        "[link] device_id: seravice\n"
+        "[link] device_name: Sera\n"
+        "[link] device_key: set (never shown)\n"
+        "[link] wifi UP: Linksys02125, IP 192.168.1.107, "
+        "RSSI -49 dBm\n"
+        "[link] relay: AUTHENTICATED - link is UP\n")
+    st = parse_link_status(marcus_status)
+    check("R3 status fixture parses whole reply",
+          st.get("complete") and st.get("wifi_ssids") ==
+          ["Linksys02125", "BacksideMillett"]
+          and st.get("relay_url") ==
+          "wss://home.woodchuckhunters.com/seralink/"
+          and st.get("device_id") == "seravice"
+          and st.get("device_name") == "Sera"
+          and st.get("key_device_key") is True
+          and "key_approval_secret" not in st, str(st))
+    check("status command bytes: newline-guarded provisioning",
+          serial_payload(">link_status", newline=True)
+          == "\n>link_status\n"
+          and serial_payload("s") == "s")
     check("websockets optional is graceful",
           HAVE_WEBSOCKETS in (True, False),
           "(websockets %s)" % ("present" if HAVE_WEBSOCKETS
@@ -2769,7 +2822,7 @@ def run_smoke():
     # Configure device key mirrors Security: placeholder, then
     # pending after generate, placeholder again after clear.
     app._apply_key_status({"device_key": True})
-    assert "set on PET" in app.config_device_key_var.get()
+    assert app.config_device_key_var.get() == "******"
     app.key_vars["device_key"].set(generate_key())
     root.update_idletasks()
     assert app.config_device_key_var.get() == \
@@ -2785,7 +2838,7 @@ def run_smoke():
     assert app.security_sections["device_key"]["open"]
     assert root.focus_get() == app.key_entries["device_key"]
     app.clear_keys()
-    assert "set on PET" in app.config_device_key_var.get()
+    assert app.config_device_key_var.get() == "******"
     # Wi-Fi read-back fills SSIDs + placeholder passwords, and
     # unchanged rows are withheld from sending.
     app._apply_wifi_status(["HomeNet", "Cafe"])
@@ -2795,6 +2848,23 @@ def run_smoke():
     rows = [(s.get(), p.get()) for s, p in app.wifi_vars]
     send, err = wifi_rows_to_send(rows, app._pulled_ssids)
     assert send == [] and err is None, (send, err)
+
+    # Unified read: Marcus R3 fixture fills every field.
+    app._apply_link_status(parse_link_status(
+        "[link] wifi networks saved: 2 "
+        "(Linksys02125, BacksideMillett)\n"
+        "[link] relay_url: "
+        "wss://home.woodchuckhunters.com/seralink/\n"
+        "[link] device_id: seravice\n"
+        "[link] device_name: Sera\n"
+        "[link] device_key: set (never shown)\n"
+        "[link] relay: AUTHENTICATED - link is UP\n"))
+    assert app.wifi_vars[0][0].get() == "Linksys02125"
+    assert app.wifi_vars[0][1].get() == WIFI_PASS_PLACEHOLDER
+    assert app.config_vars["relay_url"].get().endswith("/seralink/")
+    assert app.config_vars["device_id"].get() == "seravice"
+    assert app.device_name_var.get() == "Sera"
+    assert app.config_device_key_var.get() == "******"
     # Live storage: plugin toggle grows the projection, ROM
     # selection moves the app used size - no Reload button needed.
     before = app.projected_app
