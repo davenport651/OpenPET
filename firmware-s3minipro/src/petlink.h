@@ -23,12 +23,13 @@
 //     We keep server_time as our clock (design: the board gains a
 //     clock from the relay, no NTP work).
 //   * Device -> agent allow-list is ONLY: heartbeat, event, mood.ack,
-//     image.ack (v3.3). In particular there is no "status" message
+//     image.ack (v3.3), approval.answer (v3.4.24). In particular there is no "status" message
 //     from the device: a forwarded "status.get" is answered with a
 //     fresh heartbeat (the relay caches the latest heartbeat for
 //     offline answers).
 //   * Agent -> device (forwarded by the relay): mood.set, mood.clear,
-//     status.get, and (v3.3) image.begin / image.chunk / image.end -
+//     status.get, approval.request (v3.4.24, authorize.h), and
+//     (v3.3) image.begin / image.chunk / image.end -
 //     the postcard push: 1-2 raw RGB565 frames (32768 B each, the
 //     theme-pack frame format) arrive base64-chunked, are verified
 //     (byte count + SHA-256) and land in the pack's postcard slots.
@@ -57,6 +58,8 @@
 //                              device_id, capitalized; no id either:
 //                              "OpenPET-mini". Empty value clears it.
 //      >device_key=<key>       saved, never echoed back
+//      >approval_secret=<s>    authorize HMAC secret (v3.4.24),
+//                              saved, never echoed; empty clears
 //      >link_reset             forget ALL of the above (NVS wipe)
 //      >link_status            show config state (secrets: set/not set)
 //      >config={...}           one-line JSON with any subset of
@@ -102,7 +105,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.23R3";
+const char* const FW_VERSION = "3.4.24";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -140,17 +143,25 @@ typedef Mood (*MoodClearHandler)(const char* id);
 typedef bool (*ImageHandler)(const char* id, int frames,
                              const uint8_t* data, size_t len,
                              unsigned long holdMs);
+// Authorize primitive (v3.4.24, authorize.h): an approval.request
+// arrived. main.cpp glue verifies the HMAC + preemption policy and
+// raises the prompt; petlink.h only carries the bytes.
+typedef void (*ApprovalHandler)(const char* id, const char* prompt,
+                                const char* cls, unsigned long timeoutS,
+                                const char* macHex);
 
 MoodProvider g_moodProvider = nullptr;
 MoodSetHandler g_moodSetHandler = nullptr;
 MoodClearHandler g_moodClearHandler = nullptr;
 ImageHandler g_imageHandler = nullptr;
+ApprovalHandler g_approvalHandler = nullptr;
 char g_packName[27] = "";
 
 inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
 inline void onMoodSet(MoodSetHandler fn) { g_moodSetHandler = fn; }
 inline void onMoodClear(MoodClearHandler fn) { g_moodClearHandler = fn; }
 inline void onImage(ImageHandler fn) { g_imageHandler = fn; }
+inline void onApproval(ApprovalHandler fn) { g_approvalHandler = fn; }
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
   g_packName[sizeof(g_packName) - 1] = '\0';
@@ -169,6 +180,7 @@ struct Config {
   String deviceId;
   String deviceKey;
   String deviceName;  // splash subtitle (v3.4.2); "" = derive
+  String approvalSecret;  // authorize HMAC secret (v3.4.24); serial-only
 };
 Config g_cfg;
 String g_pendingSsid;  // staged by >wifi_add=, committed by >wifi_pass=
@@ -191,6 +203,7 @@ inline void loadConfig() {
   g_cfg.deviceId = prefs.getString("device_id", "");
   g_cfg.deviceKey = prefs.getString("device_key", "");
   g_cfg.deviceName = prefs.getString("device_name", "");
+  g_cfg.approvalSecret = prefs.getString("approval_secret", "");
   prefs.end();
 }
 
@@ -318,6 +331,19 @@ inline void sendAck(const char* id, Mood applied, uint32_t heldUntil) {
   doc["id"] = id;
   doc["mood"] = moodWireName(applied);
   doc["held_until"] = heldUntil;
+  sendJson(doc);
+}
+
+// Authorize answer (v3.4.24): verdict + HMAC over the nonce, signed
+// in authorize.h. The relay forwards; verification is agent-side.
+inline void sendApprovalAnswer(const char* id, const char* verdict,
+                               const char* macHex) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "approval.answer";
+  doc["id"] = id;
+  doc["verdict"] = verdict;
+  doc["mac"] = macHex;
   sendJson(doc);
 }
 
@@ -577,6 +603,18 @@ inline void handleText(uint8_t* payload, size_t length) {
     return;
   }
 
+  if (strcmp(type, "approval.request") == 0) {
+    const char* id = doc["id"];
+    const char* prompt = doc["prompt"];
+    const char* cls = doc["class"];
+    const char* mac = doc["mac"];
+    unsigned long timeoutS = doc["timeout_s"].as<unsigned long>();
+    if (g_approvalHandler)
+      g_approvalHandler(id ? id : "", prompt ? prompt : "",
+                        cls ? cls : "", timeoutS, mac ? mac : "");
+    return;
+  }
+
   if (strcmp(type, "image.begin") == 0) { handleImageBegin(doc); return; }
   if (strcmp(type, "image.chunk") == 0) { handleImageChunk(doc); return; }
   if (strcmp(type, "image.end") == 0) { handleImageEnd(doc); return; }
@@ -707,6 +745,10 @@ inline void printStatus() {
                 g_cfg.deviceName.length() ? "" : " (derived)");
   Serial.printf("[link] device_key: %s\n",
                 g_cfg.deviceKey.length() ? "set (never shown)" : "(not set)");
+  Serial.printf("[link] approval_secret: %s\n",
+                g_cfg.approvalSecret.length()
+                    ? "set (never shown)"
+                    : "(not set - authorize requests are dropped)");
   if (g_wifiState == WIFI_UP) {
     Serial.printf("[link] wifi UP: %s, IP %s, RSSI %ld dBm\n",
                   WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
@@ -826,6 +868,13 @@ inline bool handleProvisionLine(const char* line) {
       applied++;
       restartNeeded = true;
     }
+    const char* asec = doc["approval_secret"];
+    if (asec && asec[0]) {
+      g_cfg.approvalSecret = asec;
+      saveString("approval_secret", g_cfg.approvalSecret);
+      Serial.println("[link] config: approval_secret saved (not echoed)");
+      applied++;
+    }
     if (doc["device_name"].is<const char*>()) {
       // Present-but-empty clears the explicit name (back to derived).
       g_cfg.deviceName = doc["device_name"].as<const char*>();
@@ -885,6 +934,19 @@ inline bool handleProvisionLine(const char* line) {
     scheduleRestart();
     return true;
   }
+  if (s.startsWith("approval_secret=")) {
+    // Authorize HMAC secret (v3.4.24): serial-provisioned only,
+    // never sent over the relay, never echoed. Empty value clears
+    // it (authorize then fails closed). No link restart needed.
+    g_cfg.approvalSecret = s.substring(16);
+    g_cfg.approvalSecret.trim();
+    saveString("approval_secret", g_cfg.approvalSecret);
+    Serial.printf("[link] approval_secret %s\n",
+                  g_cfg.approvalSecret.length()
+                      ? "saved (not echoed)"
+                      : "cleared - authorize requests will be dropped");
+    return true;
+  }
   if (s == "reboot") {
     // Deliberate restart after configuring - provisioning is in NVS
     // and survives; she comes back up and joins on her own.
@@ -913,7 +975,8 @@ inline bool handleProvisionLine(const char* line) {
   }
   Serial.println("[link] unknown provisioning command. Valid: "
                  ">wifi_add= >wifi_pass= >relay_url= >device_id= "
-                 ">device_name= >device_key= >config={json} >reboot "
+                 ">device_name= >device_key= >approval_secret= "
+                 ">config={json} >reboot "
                  ">link_reset >link_status");
   return false;
 }

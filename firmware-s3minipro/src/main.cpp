@@ -1,5 +1,12 @@
 // =====================================================================
 //  Sera-vice firmware v3.4 - LOLIN S3 Mini Pro
+//
+//  v3.4.24 adds the authorize primitive (authorize.h, Release 1
+//  pillar #1): an HMAC-signed approval.request over PetLink
+//  preempts the display, Left denies / Right approves, timeout
+//  denies, and the signed answer returns to the agent. Base-app
+//  plumbing the naming ceremony, battle queue, and approval-token
+//  module stand on.
 // ---------------------------------------------------------------------
 //  A tiny desk-pet Sera: a face on the 128x128 TFT, a mood-colored
 //  RGB LED, and an IMU so she reacts to being picked up, shaken and
@@ -102,6 +109,7 @@
 #include <TFT_eSPI.h>
 #include <FastIMU.h>
 
+#include "authorize.h"
 #include "battle.h"
 #include "board_pins.h"
 #include "faces.h"
@@ -268,6 +276,7 @@ void drawButtonDot() {
 // battle runs; a walking pet with pack walk frames shows those;
 // a postcard in the agent layer shows when no local mood is up.
 void drawCurrentFace(bool blink = false) {
+  if (Authorize::active()) return;  // approval prompt owns the screen
   if (Menu::isOpen()) return;  // menu owns the screen (menu.h)
   if (Battle::displayActive()) return;  // battle draws its own frames
   if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
@@ -533,6 +542,49 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
 }
 
 // ---------------------------------------------------------------------
+//  Authorize glue (v3.4.24) - Release 1 pillar #1. petlink.h carries
+//  the bytes, authorize.h owns state/crypto/UI; this glue is the
+//  preemption policy: verify first (invalid MAC = silent drop, no
+//  prompt - a leaked agent key alone cannot phish a press), a
+//  battle in progress outranks a prompt (signed "busy"), the menu
+//  is preempted, and mood/postcard draws stand down via the
+//  Authorize::active() guard in drawCurrentFace(). Restore simply
+//  repaints the current face - mood layering was never touched, so
+//  whatever was underneath resumes exactly as it was.
+// ---------------------------------------------------------------------
+void noteActivity();  // defined with the button code below
+void authorizeRestoreHook() { drawCurrentFace(); }
+void authorizeChirpHook() { playJingle(Jingles::ALERT); }
+const char* authorizeSecretHook() {
+  return PetLink::g_cfg.approvalSecret.c_str();
+}
+void authorizeAnswerHook(const char* id, const char* verdict,
+                         const char* macHex) {
+  PetLink::sendApprovalAnswer(id, verdict, macHex);
+}
+
+void petlinkApproval(const char* id, const char* prompt, const char* cls,
+                     unsigned long timeoutS, const char* macHex) {
+  if (!Authorize::secretProvisioned()) {
+    Serial.println("[authorize] request dropped: no approval_secret "
+                   "provisioned (fail closed)");
+    return;
+  }
+  if (!Authorize::verifyRequest(id, prompt, cls, timeoutS, macHex)) {
+    Serial.println("[authorize] request dropped: bad HMAC");
+    return;  // silent: an attacker learns nothing
+  }
+  if (Authorize::active() || Battle::displayActive()) {
+    Serial.println("[authorize] busy - answering busy, agent queues");
+    Authorize::sendSignedAnswer(id, "busy");
+    return;
+  }
+  if (Menu::isOpen()) Menu::preempt();
+  noteActivity();  // a prompt is activity; don't sleep under it
+  Authorize::begin(id, prompt, cls, timeoutS);
+}
+
+// ---------------------------------------------------------------------
 //  Battle glue (v3.3) - battle.h runs the encounter; these hooks are
 //  its hands on the mood engine and the display.
 // ---------------------------------------------------------------------
@@ -618,6 +670,7 @@ void printHelp() {
   Serial.println("  >wifi_add=<ssid>  then  >wifi_pass=<password>   (repeat to save more networks)");
   Serial.println("  >relay_url=wss://<host>/petlink   >device_id=<id>   >device_key=<key>");
   Serial.println("  >device_name=<name>   (splash subtitle; empty clears back to derived)");
+  Serial.println("  >approval_secret=<s>  authorize HMAC secret (never echoed; empty clears)");
   Serial.println("  >config={\"ssid\":..,\"pass\":..,\"relay_url\":..,\"device_id\":..,\"device_key\":..,\"device_name\":..}");
   Serial.println("      one-line setup for a PC configurator (any subset of fields)");
   Serial.println("  >reboot   restart her (config kept)      >link_status   show link config/state");
@@ -984,6 +1037,9 @@ void setup() {
   PetLink::onMoodSet(petlinkMoodSet);
   PetLink::onMoodClear(petlinkMoodClear);
   PetLink::onImage(petlinkImage);
+  PetLink::onApproval(petlinkApproval);
+  Authorize::init(tft, authorizeRestoreHook, authorizeChirpHook,
+                  authorizeSecretHook, authorizeAnswerHook);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
   PetLink::init();
 
@@ -1045,7 +1101,15 @@ void loop() {
   bool pressOk = btnOk.poll();
   bool pressR = btnRight.poll();
   static bool okLongFired = false;
-  if (Menu::pageOpen()) {
+  if (Authorize::active()) {
+    // Prompt up: Left denies, Right approves, OK is a no-op.
+    // No PetLink button events - the signed answer is the record,
+    // a bare button event must never read as an approval.
+    if (pressL || pressR) {
+      noteActivity();
+      Authorize::onButton(pressL, pressR);
+    }
+  } else if (Menu::pageOpen()) {
     // About page up: any button returns to the menu list. Still
     // navigation, not input - no PetLink events, no dots.
     if (pressL || pressOk || pressR) {
@@ -1068,11 +1132,12 @@ void loop() {
   }
   if (btnOk.stable == HIGH) okLongFired = false;
   if (!okLongFired && !Menu::isOpen() && btnOk.heldFor(1000) &&
-      !Battle::displayActive()) {
+      !Battle::displayActive() && !Authorize::active()) {
     okLongFired = true;
     noteActivity();
     Menu::open();
   }
+  Authorize::loop();  // countdown + timeout=deny
   Battle::loop();
   if (Menu::isOpen() && Battle::displayActive()) Menu::preempt();
   Menu::loop();  // idle timeout
@@ -1178,6 +1243,7 @@ void loop() {
   if (mood != MOOD_SLEEPY && !agentActive &&
       !(localInForce && !moodSticky) &&
       Battle::state() == Battle::IDLE && !Menu::isOpen() &&
+      !Authorize::active() &&
       idleMs > (long)SLEEP_AFTER_MS) {
     g_moodReason = "idle-sleep";
     if (g_debug)

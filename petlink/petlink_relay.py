@@ -35,9 +35,11 @@ HELLO_TIMEOUT = float(os.environ.get("PETLINK_HELLO_TIMEOUT", "10"))
 MAX_MSG_BYTES = 4096
 
 # Directional allow-lists. "hello" is handled during the handshake.
-DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack", "image.ack"}
+DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack", "image.ack",
+                   "approval.answer"}
 AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get",
-                   "image.begin", "image.chunk", "image.end"}
+                   "image.begin", "image.chunk", "image.end",
+                   "approval.request"}
 
 # Postcard discipline (v3.3): a postcard is 1-2 raw RGB565 frames of
 # 32768 B, base64-chunked at <= 3072 chars per chunk (which keeps
@@ -121,7 +123,8 @@ class Relay:
         if mtype == "heartbeat":
             self.heartbeats[device_id] = {"ts": now_ts(), "msg": obj}
             await self.forward_to_agent(device_id, obj)
-        elif mtype in ("event", "mood.ack", "image.ack"):
+        elif mtype in ("event", "mood.ack", "image.ack",
+                       "approval.answer"):
             await self.forward_to_agent(device_id, obj)
         # anything else: dropped
 
@@ -177,6 +180,29 @@ class Relay:
                     "reason": "device offline",
                 })
             # chunks/end for an offline device: dropped
+        elif mtype == "approval.request":
+            # Authorize primitive (v3.4.24): live-only, like postcards.
+            # An approval prompt must never ride the pending slot and
+            # pop up stale; offline gets an unsigned "offline" notice
+            # (not a verdict - the relay never decides, and only the
+            # device can sign an answer; agents must treat unsigned
+            # answers as no answer). Bounds keep junk off the screen;
+            # HMAC verification is the device's job.
+            prompt = obj.get("prompt")
+            if (not isinstance(obj.get("id"), str)
+                    or not 1 <= len(obj["id"]) <= 64
+                    or not isinstance(prompt, str) or len(prompt) > 96
+                    or not isinstance(obj.get("mac"), str)):
+                return  # malformed request: dropped
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            else:
+                await self.send(self.agents[device_id], {
+                    "type": "approval.answer",
+                    "id": obj.get("id"),
+                    "verdict": "offline",
+                    "mac": "",
+                })
         # anything else: dropped
 
     async def flush_pending(self, device_id):

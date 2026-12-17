@@ -1,0 +1,90 @@
+# Authorize primitive — protocol reference (v3.4.24)
+
+Release 1 pillar #1. The PET asks "may I?", a human answers with
+the buttons, and the answer is unforgeable. Base-app plumbing:
+the naming ceremony, battle queue, and approval-token module all
+stand on this. Design rationale: `../approval-token-design.md`.
+Firmware: `../firmware-s3minipro/src/authorize.h` (state, crypto,
+prompt UI) + glue in `main.cpp` (preemption policy) + transport in
+`petlink.h`. Agent tool: `petlink_agent.py approve`.
+
+## Messages (PetLink JSON, relay forwards, relay never decides)
+
+Agent → device:
+
+```json
+{"type":"approval.request","id":"<nonce hex>","prompt":"Run the build?",
+ "class":"shell","timeout_s":60,"mac":"<hex hmac-sha256>"}
+```
+
+Device → agent:
+
+```json
+{"type":"approval.answer","id":"<same nonce>",
+ "verdict":"approve|deny|timeout|busy","mac":"<hex hmac-sha256>"}
+```
+
+- `id` is an unpredictable, single-use nonce chosen by the agent.
+  Each id is answered exactly once. A bare button press outside an
+  outstanding request is not an approval.
+- `prompt` ≤ 96 chars (detail lives agent-side; the screen shows
+  class + short prompt). `class` ≤ 24 chars (shell/send/spend/…).
+- `timeout_s` is clamped device-side to 5–300. **Timeout = deny.**
+- One outstanding request at a time. A second request — or one
+  arriving mid-battle — gets a signed `busy` answer; queue
+  agent-side. The menu is preempted; mood/postcard state
+  underneath is untouched and resumes after the answer.
+- Left button denies, Right approves, OK is a deliberate no-op.
+- Requests are live-only at the relay (never ride the pending
+  slot). Offline device → relay sends an **unsigned**
+  `verdict:"offline"` notice; agents must treat any unsigned or
+  bad-MAC answer as no answer at all.
+
+## HMAC hardening
+
+A separate **approval secret** — not the device key, not the agent
+key — is provisioned on the device over serial
+(`>approval_secret=<secret>`, stored in NVS, never echoed, never
+sent over the relay; empty value clears it) and held agent-side in
+`PETLINK_APPROVAL_SECRET` or a 0600 `--secret-file`. No secret
+provisioned = fail closed: requests are silently dropped.
+
+Both directions are HMAC-SHA256 over canonical strings (the
+request signing goes beyond the original design doc, which only
+required the answer — it means a leaked agent key alone cannot
+even raise a prompt or phish a press):
+
+```
+request: "approval.request\n<id>\n<prompt>\n<class>\n<timeout_s>"
+answer:  "approval.answer\n<id>\n<verdict>"
+```
+
+Invalid request MAC = silent drop (no prompt, no answer). The
+agent verifies the answer MAC before honoring any verdict; a
+forged answer fails verification and the request expires into
+deny. The relay has never seen the secret: it can drop or delay
+(fails safe) but cannot manufacture a yes.
+
+## Test it
+
+```sh
+# 1. Generate a secret, provision the device over serial, export it:
+python3 -c "import secrets; print(secrets.token_hex(32))"
+#    serial:  >approval_secret=<that value>
+export PETLINK_APPROVAL_SECRET='<that value>'
+
+# 2. Raise a prompt (Right = approve, Left = deny, wait = timeout):
+python3 petlink_agent.py approve "Run the build?" --class shell --timeout 60
+echo $?   # 0 approve, 3 deny, 4 timeout/no-answer, 5 busy/offline
+
+# 3. Forgery check: device must silently drop this (no prompt):
+python3 petlink_agent.py approve "Forged?" --bad-mac --timeout 10
+```
+
+## Open decisions (not blocking v1)
+
+- Icon/glyph frames per action class (v1: "?" + class text).
+- Long-press friction for the riskiest class (v1: single press).
+- Local cancel gesture distinct from deny (v1: none; timeout and
+  deny both fail safe, verdicts distinguish them agent-side).
+- Configurator provisioning UI for the secret (v1: serial only).

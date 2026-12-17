@@ -173,6 +173,9 @@ class Listener:
                 "at": iso(now)}
             self._log({"kind": "event", "event": obj.get("event"),
                        "detail": obj.get("detail")})
+        elif mtype == "approval.answer":
+            self._log({"kind": "approval.answer", "id": obj.get("id"),
+                       "verdict": obj.get("verdict")})
         elif mtype == "mood.ack":
             self._log({"kind": "mood.ack", "mood": obj.get("mood"),
                        "held_until": obj.get("held_until")})

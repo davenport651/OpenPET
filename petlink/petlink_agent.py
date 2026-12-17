@@ -16,6 +16,7 @@ Usage (key is NEVER a CLI argument — it would land in shell history):
     python3 petlink_agent.py status
     python3 petlink_agent.py mood happy [--hold 600] [--reason "build done"]
     python3 petlink_agent.py clear
+    python3 petlink_agent.py approve "Run the build?" [--class shell]
     python3 petlink_agent.py postcard pic.png [--hold 600]        # still
     python3 petlink_agent.py postcard f1.png f2.png [--hold 600]  # animation
 
@@ -34,6 +35,9 @@ when present — see petlink.env.example. Flags win over both.
 
 import argparse
 import asyncio
+import hashlib
+import hmac as hmac_mod
+import secrets
 import json
 import os
 import sys
@@ -194,6 +198,86 @@ async def cmd_clear(args, key):
         await ws.close()
 
 
+# ---- authorize primitive (v3.4.24) -----------------------------------
+# approval.request / approval.answer, HMAC-SHA256 signed both ways
+# with the approval secret (separate from device/agent keys;
+# provisioned on the device over serial with >approval_secret=,
+# held agent-side in PETLINK_APPROVAL_SECRET or --secret-file 0600).
+# Canonical strings must match firmware authorize.h byte for byte.
+# Exit codes: 0 approve, 3 deny, 4 timeout/no-answer, 5 busy/offline.
+
+def load_approval_secret(args) -> str:
+    if getattr(args, "secret_file", None):
+        with open(args.secret_file, "r", encoding="utf-8") as fh:
+            secret = fh.read().strip()
+    else:
+        secret = os.environ.get("PETLINK_APPROVAL_SECRET", "").strip()
+    if not secret:
+        print("No approval secret: set PETLINK_APPROVAL_SECRET or pass "
+              "--secret-file (0600). It must match the device's "
+              ">approval_secret= provisioning.", file=sys.stderr)
+        sys.exit(2)
+    return secret
+
+
+def _mac(secret: str, canonical: str) -> str:
+    return hmac_mod.new(secret.encode(), canonical.encode(),
+                        hashlib.sha256).hexdigest()
+
+
+async def cmd_approve(args, key):
+    secret = load_approval_secret(args)
+    nonce = secrets.token_hex(16)  # unpredictable, single-use
+    prompt = args.prompt[:96]
+    cls = (args.action_class or "approval")[:24]
+    timeout_s = max(5, min(300, args.timeout))
+    canonical = f"approval.request\n{nonce}\n{prompt}\n{cls}\n{timeout_s}"
+    mac = _mac(secret, canonical)
+    if args.bad_mac:  # test path: device must silently drop this
+        mac = "00" * 32
+    ws = await connect(args, key)
+    try:
+        await ws.send(json.dumps({
+            "type": "approval.request", "id": nonce, "prompt": prompt,
+            "class": cls, "timeout_s": timeout_s, "mac": mac,
+        }))
+        print(f"-> approval.request class={cls} timeout={timeout_s}s "
+              f"id={nonce[:8]}... prompt={prompt!r}")
+        print("Waiting for the button press (Left=deny, Right=approve; "
+              "timeout denies)...")
+        deadline = asyncio.get_event_loop().time() + timeout_s + 10
+        while True:
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                print("No answer - treated as DENY (timeout).")
+                sys.exit(4)
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except (asyncio.TimeoutError, websockets.ConnectionClosed):
+                print("No answer - treated as DENY (timeout).")
+                sys.exit(4)
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if obj.get("type") != "approval.answer" or obj.get("id") != nonce:
+                continue  # heartbeats etc. are not answers
+            verdict = obj.get("verdict", "")
+            expect = _mac(secret, f"approval.answer\n{nonce}\n{verdict}")
+            if not hmac_mod.compare_digest(expect, obj.get("mac", "")):
+                # Unsigned/forged (incl. relay "offline" notice): not a
+                # verdict. Offline ends the wait; anything else is
+                # ignored and the request still expires into deny.
+                print(f"<- unsigned answer verdict={verdict!r} - "
+                      "not trusted, treated as no answer")
+                sys.exit(5 if verdict == "offline" else 4)
+            print(f"<- approval.answer verdict={verdict} (HMAC verified)")
+            sys.exit({"approve": 0, "deny": 3, "timeout": 4,
+                      "busy": 5}.get(verdict, 4))
+    finally:
+        await ws.close()
+
+
 # ---- postcards (v3.3) ---------------------------------------------------
 # A postcard is 1-2 one-off pictures pushed into the theme pack's
 # reserved postcard slots: one image = a still, two = a two-frame
@@ -317,6 +401,21 @@ def main():
     p_card.add_argument("--hold", type=int, default=600,
                         help="seconds the postcard holds (default: %(default)s)")
     p_card.set_defaults(func=cmd_postcard)
+
+    p_appr = sub.add_parser("approve",
+                            help="raise an authorize prompt on the PET "
+                                 "and wait for the button answer")
+    p_appr.add_argument("prompt", help="short prompt shown on screen")
+    p_appr.add_argument("--class", dest="action_class", default="approval",
+                        help="action class label (shell/send/spend/...)")
+    p_appr.add_argument("--timeout", type=int, default=60,
+                        help="seconds before timeout=deny (5-300)")
+    p_appr.add_argument("--secret-file", default=None,
+                        help="file holding only the approval secret (0600)")
+    p_appr.add_argument("--bad-mac", action="store_true",
+                        help="send a deliberately invalid HMAC "
+                             "(device must silently drop it)")
+    p_appr.set_defaults(func=cmd_approve)
 
     args = parser.parse_args()
     key = load_key(args)
