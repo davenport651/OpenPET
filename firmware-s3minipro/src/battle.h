@@ -142,12 +142,16 @@
 // (Dec 17: 7/7 searches, connect-before-MTU every time).
 // v3.4.23R1 removed the per-search stack restart; R2 removed
 // wedged-client replacement (both passed hardware test Dec 17).
-// The rest (GAP force-down, scan watchdog, attempt cap,
-// coin-flip fallback) stay for now.
+// v3.4.23R3 (Marcus, Dec 17: "shotgun the rest") removes GAP
+// terminate/force-down, the scan watchdog/self-heal, and the
+// dial attempt cap. KEPT by Marcus's ruling: the coin-flip
+// fallback (failure 5) as a safe backup if roles collide, and
+// all diagnostic logging (GAP tap, pre-dial state, search diag)
+// - logging is not a workaround.
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define OPENPET_BLE_CORE4 1
 #include <BLE.h>
-#include <host/ble_gap.h>  // raw NimBLE GAP (tap + terminate)
+#include <host/ble_gap.h>  // raw NimBLE GAP (event tap types)
 #else
 #define OPENPET_BLE_CORE4 0
 #include <BLEAdvertisedDevice.h>
@@ -295,20 +299,26 @@ unsigned long g_searchStartedAt = 0;
 unsigned long g_respondWaitAt = 0;  // we stopped scanning to be found
 bool g_missedTurn = false;  // coin flip said: dial next sighting
 unsigned long g_failGrumpyUntil = 0;  // failed search: release Grumpy then
-bool g_scanRunning = false;     // our view of the scanner, for self-heal
-unsigned long g_scanStartedAt = 0;  // last successful scanStart()
-unsigned long g_scanRestartAt = 0;  // watchdog: restart scanner then
-const unsigned long SCAN_WATCHDOG_MS = 10000UL;   // fruitless-scan re-kick
-const unsigned long SCAN_RESTART_GAP_MS = 250UL;  // stop->start settle gap
+bool g_scanRunning = false;  // our view of the scanner (start/stop guard)
+// v3.4.23R3: scan watchdog/self-heal removed (Marcus's shotgun
+// ruling). The scanner is started/stopped explicitly by the
+// search state machine; nothing re-kicks it on a timer. If it
+// wedges silently now, the search diag line at timeout
+// (libScanning=) is the tell, and the watchdog comes back with
+// evidence instead of superstition.
 bool g_advConfigured = false;   // advertising payload built exactly once
 char g_lastFailAddr[20] = "";   // peer whose exchange just failed...
 unsigned long g_lastFailAt = 0;  // ...ignored briefly so we don't hammer it
 const unsigned long FAIL_COOLDOWN_MS = 5000UL;
-// v3.4.8 (Marcus, Dec 11): v3.4.7 unmasked a retry storm - 14
-// connect attempts in one 45 s search, relay starved, chip hot.
-// Cap dial attempts per search and back off; a failed battle must
-// cost a grumpy face, not the WiFi link.
-const int MAX_DIAL_ATTEMPTS = 3;
+// v3.4.23R3: dial attempt cap removed (Marcus's shotgun ruling).
+// History: v3.4.8 capped attempts at 3 after a 14-attempt retry
+// storm starved the relay. Judgment call: the cap was a
+// workaround for wedges core 4.0 fixed, and dialling is still
+// bounded without it - the 45 s search window ends the search,
+// and the 5 s per-peer fail cooldown spaces retries to the same
+// peer. g_dialAttempts remains as a diagnostic counter only.
+// If a retry storm reappears on hardware, the cap returns as a
+// legitimate retry bound, with the log as evidence.
 int g_dialAttempts = 0;
 
 // Logged (v3.4.7): if onConnect fires while WE are dialling out
@@ -562,8 +572,7 @@ inline void infoSetValue() {
 #endif
 }
 
-// Scan start/stop go through here so g_scanRunning stays truthful
-// and loop() can self-heal a scanner that should be running.
+// Scan start/stop go through here so g_scanRunning stays truthful.
 // is_continue MUST stay false: true keeps the library's seen-address
 // map, and a partner seen once is never reported again (header
 // note, failure 2 - the "one battle per reboot" bug).
@@ -578,9 +587,7 @@ inline void scanStart() {
 #else
   g_scanRunning = g_scan->start(0, nullptr, false);
 #endif
-  if (g_scanRunning) {
-    g_scanStartedAt = millis();
-  } else {
+  if (!g_scanRunning) {
     Serial.println("[battle] scan start FAILED");
   }
 }
@@ -597,7 +604,6 @@ inline void scanStop() {
 
 inline void allStop() {
   if (!g_bleReady) return;
-  g_scanRestartAt = 0;  // no watchdog restart after we stop on purpose
   scanStop();
   advertisingStop();
 }
@@ -714,7 +720,6 @@ inline void toggleSearch() {
   // bleSetup() is a no-op once the stack is up; the stack,
   // server, scanner and client now persist across searches.
   bleSetup();
-  g_scanRestartAt = 0;    // fresh search; no stale watchdog restart
   g_failGrumpyUntil = 0;  // a fresh search supersedes the grumpy beat
   g_peerInfoIn = false;
   if (g_peerConnected) {
@@ -743,36 +748,12 @@ inline void toggleSearch() {
   if (g_moodHook) g_moodHook(MOOD_THINKING);
 }
 
-// Terminate any GAP-level connection to this peer, if one exists.
-// Returns true if there was one. Dec 14 second log: battle one's
-// disconnect settled cleanly (59 ms, callback seen), battle two's
-// first dial failed after 260 ms (a real attempt), and attempts
-// two and three failed after 0 ms with no recovery line - so the
-// wedge that time was not m_isConnected. NimBLE connect() also
-// instant-rejects when a GAP connection to the peer already
-// exists, or the client is busy (conn_id / task data) - state a
-// failed 260 ms attempt can leave behind. This clears the GAP
-// half; the caller logs the client half.
-inline bool terminateGapConn(BLEAdvertisedDevice* dev) {
-#if OPENPET_BLE_CORE4
-  uint16_t handle = BLE.getConnHandle(dev->getAddress());
-  if (handle == 0xFFFF) return false;
-  Serial.printf("[battle] GAP connection to peer exists "
-                "(handle %u) - terminating\n", handle);
-  ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
-  return true;
-#else
-  ble_addr_t peer{};
-  memcpy(peer.val, dev->getAddress().getNative(), 6);
-  peer.type = dev->getAddressType();
-  ble_gap_conn_desc desc{};
-  if (ble_gap_conn_find_by_addr(&peer, &desc) != 0) return false;
-  Serial.printf("[battle] GAP connection to peer exists "
-                "(handle %u) - terminating\n", desc.conn_handle);
-  ble_gap_terminate(desc.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-  return true;
-#endif
-}
+// v3.4.23R3: terminateGapConn() removed (Marcus's shotgun
+// ruling). It force-terminated leftover GAP connections before
+// dialling / after failures - a workaround for links the
+// MTU-race left half-open. Core 4.0 fixed that race upstream;
+// if a leftover link ever instant-rejects a dial again, the
+// GAP tap + pre-dial state log will show it.
 
 // Client wrappers: the one place the 3.x pointer API and the
 // 4.0 value-handle API diverge for the dial path.
@@ -830,14 +811,6 @@ inline bool clientConnectFound() {
 #endif
 }
 
-inline void cancelPendingConnect() {
-#if OPENPET_BLE_CORE4
-  if (g_clientCreated) g_client.cancelConnect();
-#else
-  ble_gap_conn_cancel();
-#endif
-}
-
 // Read the peer's info, write ours. True only if both landed.
 inline bool clientExchangeInfo() {
 #if OPENPET_BLE_CORE4
@@ -890,11 +863,10 @@ inline bool clientExchangeInfo() {
 inline void runConnect() {
   g_connectPending = false;
   ensureClient();  // created once, persists (see R2 note below)
-  // v3.4.23R2: wedged-client replacement removed (second
-  // workaround out after core 4.0 + R1 passed hardware tests
-  // Dec 17). The client is created once and never replaced;
-  // pre-dial state is logged below, and GAP terminate before
-  // the dial still clears any leftover link.
+  // v3.4.23R2: wedged-client replacement removed. R3: GAP
+  // terminate/force-down also gone - nothing clears a leftover
+  // link before the dial now; pre-dial state is logged below
+  // so a stuck connected=1 would be visible in the log.
   g_clientDisconnected = false;
   bool ok = false;
   bool wasConnected = false;
@@ -904,19 +876,15 @@ inline void runConnect() {
   Serial.printf("[battle] pre-dial client state: connected=%d "
                 "connId=%u\n", (int)clientIsConnected(),
                 clientConnId());
-  if (terminateGapConn(g_found)) delay(300);
-  Serial.printf("[battle] dialling %s (attempt %d/%d, addrType %d)\n",
-                peerAddr.c_str(), g_dialAttempts, MAX_DIAL_ATTEMPTS,
+  Serial.printf("[battle] dialling %s (attempt %d, addrType %d)\n",
+                peerAddr.c_str(), g_dialAttempts,
                 (int)g_found->getAddressType());
   if (!clientConnectFound()) {
     Serial.printf("[battle] connect failed after %lu ms\n",
                   millis() - dialStartedAt);
-    // A failed attempt can leave a pending GAP connect or a
-    // half-open connection that instant-rejects the next dial
-    // (Dec 14: 260 ms failure, then 0 ms, 0 ms). Cancel and
-    // terminate so the retry starts from a clean stack.
-    cancelPendingConnect();
-    if (terminateGapConn(g_found)) delay(300);
+    // v3.4.23R3: no cancel/terminate cleanup after a failed
+    // dial (was: cancelPendingConnect + GAP terminate, Dec 14
+    // workaround for half-open links instant-rejecting retries).
   } else {
     wasConnected = true;
     ok = clientExchangeInfo();
@@ -937,24 +905,10 @@ inline void runConnect() {
     Serial.printf("[battle] disconnect settled in %lu ms (callback %s)\n",
                   millis() - waitStart,
                   g_clientDisconnected ? "seen" : "TIMED OUT");
-    if (!g_clientDisconnected) {
-      // client->disconnect() may not drop the whole radio link;
-      // the library clears its connected flag only on the GAP
-      // disconnect event (Dec 14 log). If the
-      // link is still up, force it down at GAP level now, while
-      // we still know the peer address - otherwise the persistent
-      // client's stale flag rejects every later dial in 0 ms.
-      Serial.println("[battle] forcing link down (GAP terminate)");
-      // This build is NimBLE, not Bluedroid: find the GAP
-      // connection by peer address and terminate it directly.
-      terminateGapConn(g_found);
-      unsigned long t0 = millis();
-      while (!g_clientDisconnected && millis() - t0 < 2000UL)
-        delay(10);
-      Serial.printf("[battle] force-down %s after %lu ms\n",
-                    g_clientDisconnected ? "settled" : "TIMED OUT",
-                    millis() - t0);
-    }
+    // v3.4.23R3: GAP force-down after a stalled disconnect
+    // removed. A TIMED OUT settle above is now just logged -
+    // if it ever happens, that log line is the evidence the
+    // force-down was load-bearing after all.
   }
   delay(300);  // settle gap; client itself is never deleted
   // Our own link is down. If the host echoed it through the
@@ -974,18 +928,10 @@ inline void runConnect() {
     strncpy(g_lastFailAddr, peerAddr.c_str(), sizeof(g_lastFailAddr) - 1);
     g_lastFailAddr[sizeof(g_lastFailAddr) - 1] = '\0';
     g_lastFailAt = millis();
-    if (g_dialAttempts >= MAX_DIAL_ATTEMPTS) {
-      // Give up this search early rather than hammering the radio
-      // (v3.4.8). Grumpy beat, relay gets its radio back.
-      Serial.println("[battle] dial attempt cap reached - giving up search");
-      allStop();
-      g_state = IDLE;
-      g_failGrumpyUntil = millis() + FAIL_GRUMPY_MS;
-      if (g_moodHook) g_moodHook(MOOD_GRUMPY);
-    } else {
-      Serial.println("[battle] exchange failed - back to searching");
-      scanStart();
-    }
+    // v3.4.23R3: no attempt cap - back to searching until the
+    // 45 s window ends it (per-peer cooldown spaces retries).
+    Serial.println("[battle] exchange failed - back to searching");
+    scanStart();
   }
 }
 
@@ -1056,7 +1002,7 @@ inline void loop() {
       }
     }
     if (g_found && !g_connectPending &&
-        now - g_foundAt > SCAN_WATCHDOG_MS) {
+        now - g_foundAt > 10000UL) {  // stale capture, not a partner
       // A captured partner that loop() never acted on for 10 s
       // is stale state, not a partner. Drop it and look again
       // rather than rejecting every fresh advertisement.
@@ -1102,48 +1048,12 @@ inline void loop() {
                                  : "wait again");
       scanStart();
     }
-    // Scanner self-heal + watchdog (header note, failure 3):
-    // searching, nobody found, nobody connected (that case
-    // returned above), not waiting to be dialled - the scanner
-    // should be running AND reporting. Three ways it can fail:
-    //  - stopped outright (a peer that connected to our server
-    //    and left without writing used to leave it stopped until
-    //    the search timed out): restart it, rate-limited so a
-    //    persistently failing start can't flood serial (v3.4.3).
-    //  - stopped under us: our flag says running, the library's
-    //    isScanning() says no (its async scan-complete event set
-    //    m_stopped, after which results are discarded). Restart
-    //    after a settle gap so the stop's completion event can't
-    //    land after the start and re-wedge it.
-    //  - running but wedged (controller state after a previous
-    //    encounter): every SCAN_WATCHDOG_MS of fruitless search,
-    //    stop/start to re-kick it, well inside the 45 s window.
-    bool wantScan = !g_found && !g_connectPending && !g_respondWaitAt;
-    if (wantScan && g_scanRestartAt &&
-        (long)(now - g_scanRestartAt) >= 0) {
-      g_scanRestartAt = 0;
-      scanStart();
-    } else if (wantScan && !g_scanRestartAt) {
-      bool libScanning = scanIsScanning();
-      if (!g_scanRunning && !libScanning) {
-        static unsigned long lastHealAt = 0;
-        if (now - lastHealAt >= 500) {
-          lastHealAt = now;
-          Serial.println("[battle] scan was stopped - restarting it");
-          scanStart();
-        }
-      } else if (g_scanRunning && !libScanning) {
-        Serial.println("[battle] scanner stopped under us - restarting it");
-        g_scanRunning = false;
-        g_scanRestartAt = now + SCAN_RESTART_GAP_MS;
-      } else if (g_scanRunning &&
-                 now - g_scanStartedAt >= SCAN_WATCHDOG_MS) {
-        Serial.println("[battle] scan watchdog: no partner in 10s - "
-                       "restarting scanner");
-        scanStop();
-        g_scanRestartAt = now + SCAN_RESTART_GAP_MS;
-      }
-    }
+    // v3.4.23R3: scanner self-heal + watchdog removed (was:
+    // restart a stopped/wedged scanner, re-kick every 10 s of
+    // fruitless search - header note, failure 3). The state
+    // machine above starts/stops the scanner explicitly; a
+    // silently wedged scanner now shows up as libScanning=0 /
+    // service-ads=0 in the timeout diag line.
     if (g_connectPending) runConnect();
     return;
   }
