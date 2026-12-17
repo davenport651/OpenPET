@@ -140,9 +140,10 @@
 // 3.3.13+ / core 4.0. Workarounds for it come out one at a
 // time now that the first core-4.0 hardware test passed
 // (Dec 17: 7/7 searches, connect-before-MTU every time).
-// v3.4.23R1 removed the per-search stack restart (R1); the
-// rest (wedged-client replacement, GAP force-down, scan
-// watchdog, attempt cap, coin-flip fallback) stay for now.
+// v3.4.23R1 removed the per-search stack restart; R2 removed
+// wedged-client replacement (both passed hardware test Dec 17).
+// The rest (GAP force-down, scan watchdog, attempt cap,
+// coin-flip fallback) stay for now.
 #if ESP_ARDUINO_VERSION_MAJOR >= 4
 #define OPENPET_BLE_CORE4 1
 #include <BLE.h>
@@ -793,17 +794,6 @@ inline void ensureClient() {
 #endif
 }
 
-inline void replaceClient() {
-#if OPENPET_BLE_CORE4
-  g_client = BLEClient();  // drop the wedged handle
-  g_clientCreated = false;
-#else
-  delete g_client;
-  g_client = nullptr;
-#endif
-  ensureClient();
-}
-
 inline bool clientIsConnected() {
 #if OPENPET_BLE_CORE4
   return g_clientCreated && g_client.isConnected();
@@ -899,43 +889,12 @@ inline bool clientExchangeInfo() {
 // the scan callback's task).
 inline void runConnect() {
   g_connectPending = false;
-  // A fresh client per encounter: a reused BLEClient that has been
-  // through one connect/disconnect cycle is a known ESP32 Arduino
-  // BLE wedge (later connect() calls fail silently). Cheap to make,
-  // delete it when done.
-  ensureClient();
-  // Wedged-client escape hatch (Dec 14 log: second battle dialled
-  // and connect() failed after 0 ms, three times). A 0 ms failure
-  // is a synchronous local rejection, and the library's first
-  // check is m_isConnected - if battle one's disconnect event was
-  // lost or arrived with a mismatched conn_id (the library breaks
-  // out without clearing the flag), every later connect() returns
-  // false instantly, forever, until reboot. The persistent client
-  // (v3.4.10) made that flag load-bearing for the device's life.
-  // So: if the client still believes it is connected before a
-  // dial, try a clean disconnect first; if it still believes it
-  // after that, the client object itself is the wedge - replace
-  // it. This is the ONLY path that deletes the client, and only
-  // when it is provably stuck.
-  if (clientIsConnected()) {
-    Serial.println("[battle] client still thinks it is connected "
-                   "before dial - attempting recovery");
-    g_clientDisconnected = false;
-    clientDisconnect();
-    unsigned long waitStart = millis();
-    while (clientIsConnected() &&
-           millis() - waitStart < 2000UL) {
-      delay(10);
-    }
-    if (clientIsConnected()) {
-      Serial.println("[battle] client wedged connected - "
-                     "replacing it");
-      replaceClient();
-    } else {
-      Serial.printf("[battle] client recovered in %lu ms\n",
-                    millis() - waitStart);
-    }
-  }
+  ensureClient();  // created once, persists (see R2 note below)
+  // v3.4.23R2: wedged-client replacement removed (second
+  // workaround out after core 4.0 + R1 passed hardware tests
+  // Dec 17). The client is created once and never replaced;
+  // pre-dial state is logged below, and GAP terminate before
+  // the dial still clears any leftover link.
   g_clientDisconnected = false;
   bool ok = false;
   bool wasConnected = false;
