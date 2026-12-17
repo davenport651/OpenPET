@@ -226,3 +226,24 @@ generates and uploads keys so nobody types
   optional dependency for this button only (bare-minimum rule:
   pyserial stays the one real dependency); without it, Test
   falls back to the serial status readback and says so.
+
+### Security tab layout + Configure link (2026-12-17, same day)
+
+Marcus's VM screen could not fit the tab, so its five sections
+(authorize intro, approval secret, device key, agent key, test)
+are collapsible with dropdown-arrow headers; only the intro
+starts open, collapse state is session-only, and the window
+height now caps to the display. The Configure tab's Device key
+field is a read-only mirror of the Security tab (single source
+of truth): a generated-but-not-uploaded key shows masked and
+labelled "pending", otherwise a placeholder reports set/not-set
+from the last `>link_status`; a "Security tab" button beside it
+switches tabs, pulls the device section open, and focuses the
+field. Send configuration transmits only a pending key, never
+placeholder text. Configure also gained "Read Wi-Fi from PET":
+firmware already lists saved SSIDs in `>link_status` (passwords
+are never shown), so read-back fills SSIDs with a placeholder
+password sentinel that send logic withholds - an unchanged
+network is skipped, an edited SSID with the placeholder still
+in place is an error demanding the real password. No firmware
+change was needed.

@@ -395,6 +395,75 @@ def build_wifi_pair_lines(ssid, password):
     return [">wifi_add=" + ssid, ">wifi_pass=" + password]
 
 
+# Placeholder shown in a Wi-Fi password field after reading the
+# PET's saved networks back: firmware reports SSIDs in
+# >link_status but never password values. This exact string is
+# a sentinel, not a password - wifi_rows_to_send() refuses to
+# transmit it, so a read-back can never overwrite a saved
+# password with placeholder text.
+WIFI_PASS_PLACEHOLDER = "(saved on PET - not shown)"
+
+
+def parse_wifi_status(text):
+    """Saved SSIDs from a >link_status reply, or None if the
+    wifi line is not in text yet. Firmware prints:
+      [link] wifi networks saved: 2 (HomeNet, Cafe)
+      [link] wifi networks saved: 0
+    SSIDs containing ", " or ")" will split wrong - the firmware
+    format is ambiguous there; read-back is a convenience, the
+    fields stay editable."""
+    import re
+    m = re.search(r"\[link\] wifi networks saved: (\d+)"
+                  r"(?: \((.*)\))?\r?$", text, re.MULTILINE)
+    if not m:
+        return None
+    count = int(m.group(1))
+    if count == 0:
+        return []
+    inner = m.group(2) or ""
+    ssids = [s for s in inner.split(", ") if s]
+    return ssids[:count]
+
+
+def wifi_rows_to_send(rows, pulled_ssids):
+    """Decide which (ssid, password) rows Send configuration may
+    transmit. A row whose password is still the read-back
+    placeholder is already saved on the PET unchanged, so it is
+    skipped (sending it would overwrite the real password).
+    Returns (rows_to_send, error_or_None): a placeholder row
+    whose SSID was edited is an error - the placeholder belongs
+    to the old network, the new one needs a typed password."""
+    send = []
+    for ssid, password in rows:
+        if not ssid:
+            continue
+        if password == WIFI_PASS_PLACEHOLDER:
+            if ssid in (pulled_ssids or []):
+                continue    # unchanged, already on the PET
+            return [], ("'%s' still has the read-back password "
+                        "placeholder - type its real password "
+                        "before sending" % ssid)
+        send.append((ssid, password))
+    return send, None
+
+
+def config_device_key_display(pending_key, on_pet):
+    """What the Configure tab's read-only Device key field shows.
+    The Security tab is the single source of truth: a key
+    generated there (in memory, not yet uploaded) shows as
+    pending; otherwise a placeholder reports what >link_status
+    last said about the PET (True/False/None = unknown).
+    Returns (field_text, state_label, is_pending)."""
+    pending_key = (pending_key or "").strip()
+    if pending_key:
+        return pending_key, "pending (generated, not uploaded)", True
+    if on_pet is True:
+        return "(key set on PET - never shown)", "on PET", False
+    if on_pet is False:
+        return "(no device key on PET)", "not set", False
+    return "(unknown - use Link status / Security tab)", "", False
+
+
 # ---------------------------------------------------------------------
 # Security tab - key generation / provisioning (Marcus, 2026-12-17:
 # "secure but easy"). Three secrets, one ceremony:
@@ -938,8 +1007,11 @@ class ConfiguratorApp:
     def __init__(self, root):
         self.root = root
         root.title("OpenPET Configurator")
-        root.geometry("1000x980")
-        root.minsize(760, 700)
+        # Fit small VM screens (Marcus, 2026-12-17): cap the
+        # window height to the display instead of assuming 980px.
+        height = min(980, max(560, root.winfo_screenheight() - 80))
+        root.geometry("1000x%d" % height)
+        root.minsize(760, 560)
 
         self.events = queue.Queue()
         self.serial_mgr = SerialManager(self.events)
@@ -954,8 +1026,12 @@ class ConfiguratorApp:
         self._storage_dirty = False
         self._want_device_name = False  # parse next link_status reply
         self._want_key_status = False   # same, for Security tab
-        self._log_tail = ""          # partial line for status parsing
+        self._want_wifi_status = False  # same, Configure Wi-Fi read
+        self._status_tails = {"key": "", "name": "", "wifi": ""}
         self._security_test_running = False
+        self._device_key_on_pet = None  # True/False from link_status
+        self._pulled_ssids = []      # SSIDs last read from the PET
+        self.security_sections = {}  # key -> collapsible section
 
         # Tabs on top, storage bar pinned at the bottom of the
         # window (Marcus, 2026-12-10): the bar is needed on every
@@ -974,6 +1050,7 @@ class ConfiguratorApp:
         self.notebook.add(tab_security, text="Security")
         self.notebook.add(tab_packs, text="Theme Packs")
         self.notebook.add(tab_firmware, text="Firmware")
+        self.tab_security = tab_security
 
         self._build_port_panel(tab_connect)
         self._build_monitor_panel(tab_connect)
@@ -1170,26 +1247,46 @@ class ConfiguratorApp:
                       show="*").pack(side="left")
             self.wifi_vars.append((ssid_var, pass_var))
 
-        fields = [("Relay URL:", "relay_url", 52, ""),
-                  ("Device ID:", "device_id", 28, ""),
-                  ("Device key:", "device_key", 40, "*")]
+        fields = [("Relay URL:", "relay_url", 52),
+                  ("Device ID:", "device_id", 28)]
         self.config_vars = {}
-        for label, key, width, show in fields:
+        for label, key, width in fields:
             row = ttk.Frame(frame)
             row.pack(fill="x", padx=6, pady=2)
             ttk.Label(row, text=label, width=14).pack(side="left")
             var = tk.StringVar()
-            ttk.Entry(row, textvariable=var, width=width,
-                      show=show).pack(side="left")
+            ttk.Entry(row, textvariable=var, width=width).pack(
+                side="left")
             self.config_vars[key] = var
+
+        # Device key is owned by the Security tab (single source
+        # of truth, Marcus 2026-12-17): this field is a read-only
+        # mirror - pending generated key, or a placeholder for
+        # the key already on the PET - plus a jump button. It is
+        # never typed here, so the two tabs cannot diverge.
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=2)
+        ttk.Label(row, text="Device key:", width=14).pack(side="left")
+        self.config_device_key_var = tk.StringVar()
+        self.config_device_key_entry = ttk.Entry(
+            row, textvariable=self.config_device_key_var, width=40,
+            state="readonly")
+        self.config_device_key_entry.pack(side="left")
+        ttk.Button(row, text="Security tab \u25b8",
+                   command=self.jump_to_device_key).pack(
+                       side="left", padx=4)
+        self.config_device_key_state = ttk.Label(row, text="")
+        self.config_device_key_state.pack(side="left", padx=4)
 
         btn_row = ttk.Frame(frame)
         btn_row.pack(fill="x", padx=6, pady=4)
         ttk.Button(btn_row, text="Send configuration",
                    command=self.send_config).pack(side="left")
+        ttk.Button(btn_row, text="Read Wi-Fi from PET",
+                   command=self.read_wifi_from_pet).pack(
+                       side="left", padx=4)
         ttk.Button(btn_row, text="Link status",
-                   command=lambda: self.send_text(">link_status",
-                                                  newline=True)
+                   command=self._link_status_and_key_state
                    ).pack(side="left", padx=4)
         ttk.Button(btn_row, text="Reboot",
                    command=lambda: self.send_text(">reboot",
@@ -1206,13 +1303,24 @@ class ConfiguratorApp:
             return
         rows = [(s.get().strip(), p.get())
                 for s, p in self.wifi_vars]
-        rows = [(s, p) for s, p in rows if s]
+        # Read-back placeholder rows are already saved on the
+        # PET; never transmit the placeholder as a password.
+        rows, error = wifi_rows_to_send(rows, self._pulled_ssids)
+        if error:
+            self.config_status.config(text=error)
+            return
         first_ssid, first_pass = rows[0] if rows else ("", "")
+        # Only a pending (generated, not yet uploaded) device
+        # key is sent; a placeholder means the PET already has
+        # one and it must not be overwritten with display text.
+        pending_key = ""
+        if hasattr(self, "key_vars"):
+            pending_key = self.key_vars["device_key"].get().strip()
         line = build_config_line(
             ssid=first_ssid, password=first_pass,
             relay_url=self.config_vars["relay_url"].get().strip(),
             device_id=self.config_vars["device_id"].get().strip(),
-            device_key=self.config_vars["device_key"].get().strip(),
+            device_key=pending_key,
             device_name=self.device_name_var.get().strip()[:24])
         lines = ([line] if line else [])
         for ssid, password in rows[1:]:
@@ -1244,6 +1352,61 @@ class ConfiguratorApp:
                 "Wi-Fi networks, relay URL and device key."):
             self.send_text(">link_reset", newline=True)
 
+    def refresh_config_device_key(self):
+        """Mirror Security-tab device key state into Configure."""
+        pending = ""
+        if hasattr(self, "key_vars"):
+            pending = self.key_vars["device_key"].get()
+        text, state, is_pending = config_device_key_display(
+            pending, self._device_key_on_pet)
+        self.config_device_key_var.set(text)
+        # Mask a real pending key; placeholders stay readable.
+        self.config_device_key_entry.config(
+            show="*" if is_pending else "")
+        self.config_device_key_state.config(text=state)
+
+    def jump_to_device_key(self):
+        """Configure -> Security tab, device section open, focus
+        in the device key field (Marcus, 2026-12-17)."""
+        self.notebook.select(self.tab_security)
+        self.set_security_section_open("device_key", True)
+        entry = self.key_entries["device_key"]
+        entry.focus_set()
+        entry.icursor("end")
+
+    def _link_status_and_key_state(self):
+        # Also refresh the Configure device-key placeholder.
+        if self.serial_mgr.is_open:
+            self._want_key_status = True
+            self._status_tails["key"] = ""
+        self.send_text(">link_status", newline=True)
+
+    def read_wifi_from_pet(self):
+        if not self.serial_mgr.is_open:
+            self.config_status.config(
+                text="not connected - connect the monitor first")
+            return
+        self._want_wifi_status = True
+        self._status_tails["wifi"] = ""
+        self.config_status.config(text="reading Wi-Fi from PET...")
+        self.send_text(">link_status", newline=True)
+
+    def _apply_wifi_status(self, ssids):
+        """Fill Wi-Fi rows from read-back SSIDs. Passwords are
+        never shown by firmware, so they get the placeholder
+        sentinel (never transmitted - see wifi_rows_to_send)."""
+        self._pulled_ssids = list(ssids)
+        for i, (ssid_var, pass_var) in enumerate(self.wifi_vars):
+            if i < len(ssids):
+                ssid_var.set(ssids[i])
+                pass_var.set(WIFI_PASS_PLACEHOLDER)
+            else:
+                ssid_var.set("")
+                pass_var.set("")
+        self.config_status.config(
+            text="read %d saved network(s) from PET - passwords "
+                 "stay on the device (placeholder = unchanged)"
+                 % len(ssids))
 
     # -----------------------------------------------------------------
     # Panel 3b - Security: key generation / provisioning.
@@ -1254,10 +1417,46 @@ class ConfiguratorApp:
     # settings, never on disk, never in the serial log. Closing
     # the configurator forgets them.
     # -----------------------------------------------------------------
+    def _collapsible_section(self, parent, key, title,
+                             open_default=False):
+        """A section with a dropdown-arrow header (Marcus,
+        2026-12-17: the Security tab was too long for his VM
+        screen). Returns the body frame to fill; the header
+        button pulls it open / retracts it. Collapse state is
+        session-only UI state - nothing is persisted."""
+        outer = ttk.Frame(parent)
+        outer.pack(fill="x", padx=8, pady=2)
+        header = tk.Button(outer, text="", anchor="w",
+                           relief="groove")
+        header.pack(fill="x")
+        body = ttk.Frame(outer, relief="groove", borderwidth=1)
+        section = {"title": title, "header": header, "body": body,
+                   "open": False}
+        self.security_sections[key] = section
+        header.config(
+            command=lambda k=key: self.set_security_section_open(
+                k, not self.security_sections[k]["open"]))
+        self.set_security_section_open(key, open_default)
+        return body
+
+    def set_security_section_open(self, key, is_open):
+        section = self.security_sections[key]
+        section["open"] = bool(is_open)
+        section["header"].config(
+            text="%s %s" % ("\u25bc" if is_open else "\u25b6",
+                            section["title"]))
+        if is_open:
+            section["body"].pack(fill="x", pady=(2, 4))
+        else:
+            section["body"].pack_forget()
+
     def _build_security_panel(self, parent):
-        intro = ttk.LabelFrame(parent, text="Keys - generate, copy, "
-                                            "upload (in that order)")
-        intro.pack(fill="x", padx=8, pady=(8, 4))
+        # Collapsible sections so the tab fits a small screen:
+        # authorize intro open by default, the rest retracted.
+        intro = self._collapsible_section(
+            parent, "authorize",
+            "Authorize - keys: generate, copy, upload "
+            "(in that order)", open_default=True)
         ttk.Label(
             intro, wraplength=920, justify="left",
             text="Generate makes a fresh 32-byte key in memory only "
@@ -1272,10 +1471,15 @@ class ConfiguratorApp:
         self.key_vars = {}
         self.key_entries = {}
         self.key_status = {}
+        section_titles = {
+            "approval_secret": "Approval secret",
+            "device_key": "Device key (relay)",
+            "agent_key": "Agent key (relay)",
+        }
         for kind in ("approval_secret", "device_key", "agent_key"):
             spec = KEY_KINDS[kind]
-            frame = ttk.LabelFrame(parent, text=spec["label"])
-            frame.pack(fill="x", padx=8, pady=4)
+            frame = self._collapsible_section(
+                parent, kind, section_titles[kind])
             ttk.Label(frame, text=spec["where"], wraplength=920,
                       justify="left").pack(anchor="w", padx=6,
                                            pady=(4, 2))
@@ -1283,6 +1487,11 @@ class ConfiguratorApp:
             row.pack(fill="x", padx=6, pady=4)
             var = tk.StringVar()
             self.key_vars[kind] = var
+            if kind == "device_key":
+                # Configure tab mirrors this value live.
+                var.trace_add(
+                    "write",
+                    lambda *_a: self.refresh_config_device_key())
             entry = ttk.Entry(row, textvariable=var, width=68,
                               show="*", font=("TkFixedFont", 10))
             entry.pack(side="left", fill="x", expand=True)
@@ -1325,8 +1534,8 @@ class ConfiguratorApp:
         # relay, and the PET online. websockets is optional (the
         # configurator's one real dependency stays pyserial);
         # without it the button falls back to a status readback.
-        frame = ttk.LabelFrame(parent, text="Test authorize prompt")
-        frame.pack(fill="x", padx=8, pady=4)
+        frame = self._collapsible_section(
+            parent, "test", "Test authorize prompt")
         ttk.Label(
             frame, wraplength=920, justify="left",
             text="Sends 'Configurator test - press YES' through the "
@@ -1351,6 +1560,7 @@ class ConfiguratorApp:
         self.security_test_btn.pack(side="left")
         self.security_test_status = ttk.Label(row, text="")
         self.security_test_status.pack(side="left", padx=8)
+        self.refresh_config_device_key()
 
     def generate_key_ui(self, kind):
         # Replacing an in-memory key is also destructive (the old
@@ -1368,6 +1578,8 @@ class ConfiguratorApp:
         self.key_status[kind].config(
             text="generated - in memory only, not saved, not "
                  "uploaded. Copy it where it belongs.")
+        if kind == "device_key":
+            self.refresh_config_device_key()
 
     def toggle_key_show(self, kind):
         entry = self.key_entries[kind]
@@ -1428,6 +1640,9 @@ class ConfiguratorApp:
             self.key_status[kind].config(
                 text="device reports: %s" % (
                     "set (never shown)" if is_set else "NOT SET"))
+        if "device_key" in found:
+            self._device_key_on_pet = found["device_key"]
+            self.refresh_config_device_key()
 
     def clear_keys(self):
         for var in self.key_vars.values():
@@ -1437,6 +1652,7 @@ class ConfiguratorApp:
         for status in self.key_status.values():
             status.config(text="cleared from memory")
         self.security_test_status.config(text="")
+        self.refresh_config_device_key()
 
     def start_security_test(self):
         secret = self.key_vars["approval_secret"].get().strip()
@@ -2136,29 +2352,46 @@ class ConfiguratorApp:
                 kind = event[0]
                 if kind == "log":
                     self._log(event[1])
+                    # Each status reader keeps its own tail so a
+                    # shared >link_status reply can satisfy key,
+                    # name, and Wi-Fi parsing independently.
                     if self._want_key_status:
-                        self._log_tail += event[1]
-                        found = parse_key_status(self._log_tail)
+                        self._status_tails["key"] += event[1]
+                        found = parse_key_status(
+                            self._status_tails["key"])
                         if len(found) == 2:
                             self._want_key_status = False
-                            self._log_tail = ""
+                            self._status_tails["key"] = ""
                             self._apply_key_status(found)
-                        elif len(self._log_tail) > 8192:
-                            self._log_tail = self._log_tail[-2048:]
+                        elif len(self._status_tails["key"]) > 8192:
+                            self._status_tails["key"] = \
+                                self._status_tails["key"][-2048:]
                     if self._want_device_name:
-                        self._log_tail += event[1]
+                        self._status_tails["name"] += event[1]
                         name = parse_device_name_status(
-                            self._log_tail)
+                            self._status_tails["name"])
                         if name is not None:
                             self._want_device_name = False
-                            self._log_tail = ""
+                            self._status_tails["name"] = ""
                             self.device_name_var.set(name)
                             self.settings["device_name"] = name
                             save_settings(self.settings)
                             self.device_name_status.config(
                                 text="device reports: %s" % name)
-                        elif len(self._log_tail) > 8192:
-                            self._log_tail = self._log_tail[-2048:]
+                        elif len(self._status_tails["name"]) > 8192:
+                            self._status_tails["name"] = \
+                                self._status_tails["name"][-2048:]
+                    if self._want_wifi_status:
+                        self._status_tails["wifi"] += event[1]
+                        ssids = parse_wifi_status(
+                            self._status_tails["wifi"])
+                        if ssids is not None:
+                            self._want_wifi_status = False
+                            self._status_tails["wifi"] = ""
+                            self._apply_wifi_status(ssids)
+                        elif len(self._status_tails["wifi"]) > 8192:
+                            self._status_tails["wifi"] = \
+                                self._status_tails["wifi"][-2048:]
                 elif kind == "port":
                     if event[1] == "open":
                         self.connect_btn.config(text="Disconnect")
@@ -2447,6 +2680,41 @@ def run_selftest():
                "verdict": "offline"}) is None
           and verify_approval_answer(k1, "other-id",
                                      good_answer) is None)
+    # Configure/Security link + Wi-Fi read-back (2026-12-17).
+    check("wifi status parse: two networks",
+          parse_wifi_status(
+              "[link] wifi networks saved: 2 (HomeNet, Cafe)\n")
+          == ["HomeNet", "Cafe"])
+    check("wifi status parse: none saved",
+          parse_wifi_status(
+              "[link] wifi networks saved: 0\n") == [])
+    check("wifi status parse: absent line",
+          parse_wifi_status("nothing here") is None)
+    send, err = wifi_rows_to_send(
+        [("HomeNet", WIFI_PASS_PLACEHOLDER),
+         ("NewNet", "typed-pw")], ["HomeNet"])
+    check("placeholder row skipped, typed row sent",
+          send == [("NewNet", "typed-pw")] and err is None)
+    send, err = wifi_rows_to_send(
+        [("Renamed", WIFI_PASS_PLACEHOLDER)], ["HomeNet"])
+    check("placeholder with edited SSID is an error",
+          send == [] and err is not None
+          and "placeholder" in err)
+    check("placeholder never in a config line",
+          WIFI_PASS_PLACEHOLDER not in build_config_line(
+              ssid="HomeNet", password="real"))
+    text, state, pending = config_device_key_display(k1, True)
+    check("config device key: pending wins",
+          text == k1 and pending and "pending" in state)
+    text, state, pending = config_device_key_display("", True)
+    check("config device key: on-PET placeholder",
+          not pending and "set on PET" in text)
+    text, state, pending = config_device_key_display("", False)
+    check("config device key: not-set placeholder",
+          not pending and "no device key" in text)
+    text, state, pending = config_device_key_display("", None)
+    check("config device key: unknown placeholder",
+          not pending and "unknown" in text)
     check("websockets optional is graceful",
           HAVE_WEBSOCKETS in (True, False),
           "(websockets %s)" % ("present" if HAVE_WEBSOCKETS
@@ -2481,6 +2749,52 @@ def run_smoke():
     assert generated not in json.dumps(app.settings)
     app.clear_keys()
     assert all(not v.get() for v in app.key_vars.values())
+    # Collapsible Security sections: authorize open by default,
+    # the rest retracted; toggling pulls a section open/closed.
+    assert set(app.security_sections) == {
+        "authorize", "approval_secret", "device_key",
+        "agent_key", "test"}, app.security_sections.keys()
+    assert app.security_sections["authorize"]["open"]
+    assert not app.security_sections["device_key"]["open"]
+    app.set_security_section_open("device_key", True)
+    root.update_idletasks()
+    assert app.security_sections["device_key"]["body"] \
+        .winfo_manager() == "pack"
+    assert app.security_sections["device_key"]["header"] \
+        .cget("text").startswith("\u25bc")
+    app.set_security_section_open("device_key", False)
+    root.update_idletasks()
+    assert app.security_sections["device_key"]["body"] \
+        .winfo_manager() == ""
+    # Configure device key mirrors Security: placeholder, then
+    # pending after generate, placeholder again after clear.
+    app._apply_key_status({"device_key": True})
+    assert "set on PET" in app.config_device_key_var.get()
+    app.key_vars["device_key"].set(generate_key())
+    root.update_idletasks()
+    assert app.config_device_key_var.get() == \
+        app.key_vars["device_key"].get()
+    assert "pending" in app.config_device_key_state.cget("text")
+    assert app.config_device_key_entry.cget("show") == "*"
+    # Jump button: lands on Security tab, device section open,
+    # focus inside the device key field.
+    app.jump_to_device_key()
+    root.update_idletasks()
+    root.update()
+    assert app.notebook.select() == str(app.tab_security)
+    assert app.security_sections["device_key"]["open"]
+    assert root.focus_get() == app.key_entries["device_key"]
+    app.clear_keys()
+    assert "set on PET" in app.config_device_key_var.get()
+    # Wi-Fi read-back fills SSIDs + placeholder passwords, and
+    # unchanged rows are withheld from sending.
+    app._apply_wifi_status(["HomeNet", "Cafe"])
+    assert app.wifi_vars[0][0].get() == "HomeNet"
+    assert app.wifi_vars[0][1].get() == WIFI_PASS_PLACEHOLDER
+    assert app.wifi_vars[1][0].get() == "Cafe"
+    rows = [(s.get(), p.get()) for s, p in app.wifi_vars]
+    send, err = wifi_rows_to_send(rows, app._pulled_ssids)
+    assert send == [] and err is None, (send, err)
     # Live storage: plugin toggle grows the projection, ROM
     # selection moves the app used size - no Reload button needed.
     before = app.projected_app

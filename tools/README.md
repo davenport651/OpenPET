@@ -41,11 +41,16 @@ tab — ROM file, pack file, plugin checkboxes.
    last port) and the serial monitor: scrolling log + send box;
    the firmware's mood letters (Content/Happy/Thinking/Excited/
    Smug/Worried/Grumpy/Sleepy, plus IMU dump and help) as buttons.
-2. **Configure** — Wi-Fi networks (up to 4), relay URL, device
-   id and device key, sent as the one-shot `>config={...}` JSON
-   the v3.1+ firmware speaks (extra networks go as
-   `>wifi_add=` / `>wifi_pass=` pairs). Also Link status, Reboot,
-   and Forget config (`>link_reset`, with a confirmation).
+2. **Configure** — Wi-Fi networks (up to 4), relay URL and device
+   id, sent as the one-shot `>config={...}` JSON the v3.1+
+   firmware speaks (extra networks go as `>wifi_add=` /
+   `>wifi_pass=` pairs). The Device key field is a read-only
+   mirror of the Security tab (pending generated key, or a
+   set/not-set placeholder) with a jump button into that tab.
+   **Read Wi-Fi from PET** pulls the saved SSIDs back via
+   `>link_status`; passwords are never shown, so they appear as
+   a placeholder that is never sent back. Also Link status,
+   Reboot, and Forget config (`>link_reset`, confirmed).
 3. **Security** — generate/upload the three keys (approval
    secret, relay device key, relay agent key) in one ceremony.
    **Generate** and **Upload** are separate buttons: generating
@@ -60,7 +65,9 @@ tab — ROM file, pack file, plugin checkboxes.
    ("Configurator test - press YES") through the relay and
    reports the HMAC-verified verdict (needs the optional
    `websockets` package; without it, Test falls back to the
-   serial status readback).
+   serial status readback). Sections (authorize / approval /
+   device / agent / test) collapse with dropdown arrows so the
+   tab fits small screens.
 4. **Theme Packs** — pick an SRPK `.pack.bin`; it is validated on
    the PC first (header + payload CRC, exactly as the firmware
    checks it), then streamed over the port with a progress bar
