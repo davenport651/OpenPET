@@ -83,18 +83,30 @@ inline void jingleUpdate() {
 }
 
 inline void playJingle(const char* rtttl) {
-  if (Jingles::muted) return;
+  if (Jingles::muted || !rtttl || !rtttl[0]) return;
   const char* settings = strchr(rtttl, ':');
   const char* notes = settings ? strchr(settings + 1, ':') : nullptr;
   if (!settings || !notes) return;
   Serial.printf("[jingle] %.*s\n", (int)(settings - rtttl), rtttl);
 
+  // v3.4.28: RTTTL can now arrive over PetLink (postcard jingle),
+  // so treat it as untrusted input. Every number is clamped before
+  // it reaches a division or the note queue: b=0 / d=0 / a "0c" note
+  // used to be a divide-by-zero, and a negative or huge bpm made
+  // note lengths wrap to ~forever and wedge the queue.
   int defDuration = 4, defOctave = 6, bpm = 120;
   for (const char* p = settings + 1; p < notes; p++) {
-    if (*p == 'd' && *(p + 1) == '=') defDuration = atoi(p + 2);
-    if (*p == 'o' && *(p + 1) == '=') defOctave = atoi(p + 2);
-    if (*p == 'b' && *(p + 1) == '=') bpm = atoi(p + 2);
+    char k = (*p >= 'A' && *p <= 'Z') ? *p + 32 : *p;
+    if (k == 'd' && *(p + 1) == '=') defDuration = atoi(p + 2);
+    if (k == 'o' && *(p + 1) == '=') defOctave = atoi(p + 2);
+    if (k == 'b' && *(p + 1) == '=') bpm = atoi(p + 2);
   }
+  if (defDuration < 1) defDuration = 1;
+  if (defDuration > 64) defDuration = 64;
+  if (defOctave < 2) defOctave = 2;
+  if (defOctave > 8) defOctave = 8;
+  if (bpm < 30) bpm = 30;
+  if (bpm > 400) bpm = 400;
   const long wholeNoteMs = (60000L / bpm) * 4;
 
   _queueLen = 0;
@@ -104,16 +116,23 @@ inline void playJingle(const char* rtttl) {
     if (isdigit((uint8_t)*p)) {
       duration = atoi(p);
       while (isdigit((uint8_t)*p)) p++;
+      if (duration < 1) duration = 1;
+      if (duration > 64) duration = 64;
     }
     char note = *p ? *p++ : 'p';
+    if (note >= 'A' && note <= 'Z') note += 32;  // RTTTL is lowercase
     bool sharp = false;
     if (*p == '#') { sharp = true; p++; }
     int octave = defOctave;
     if (isdigit((uint8_t)*p)) octave = *p++ - '0';
+    if (octave < 2) octave = 2;
+    if (octave > 8) octave = 8;
     bool dotted = false;
     if (*p == '.') { dotted = true; p++; }
     long noteMs = wholeNoteMs / duration;
     if (dotted) noteMs += noteMs / 2;
+    if (noteMs < 20) noteMs = 20;
+    if (noteMs > 3000) noteMs = 3000;
     unsigned freq = 0;
     if (note != 'p') {
       float f = _rtttlNoteFreq(note, sharp, octave);
@@ -138,6 +157,7 @@ inline void playTone(unsigned freq, unsigned ms) {
 inline void playTone(unsigned, unsigned) {}
 inline void jingleUpdate() {}
 inline void playJingle(const char* rtttl) {
+  if (!rtttl || !rtttl[0]) return;
   const char* colon = strchr(rtttl, ':');
   Serial.printf("[silent] jingle would play: %.*s\n",
                 colon ? (int)(colon - rtttl) : (int)strlen(rtttl), rtttl);

@@ -109,7 +109,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.27";
+const char* const FW_VERSION = "3.4.28";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -146,9 +146,16 @@ typedef Mood (*MoodClearHandler)(const char* id);
 // ready: main.cpp stores it in the pack slots and displays it.
 // caption: optional image.begin field (v3.4.27, gallery card
 // caption); "" when the agent sent none. Old agents unaffected.
+// jingle: optional image.begin field (v3.4.28, Marcus: "can you
+// give the postcard a jingle to play?") - an RTTTL string played
+// when the postcard lands; "" when none. Agent-supplied sound, so
+// it is length-capped here (96 chars, truncated), the RTTTL player
+// is hardened against garbage (jingles.h), and the menu Mute
+// toggle governs it like every other jingle.
 typedef bool (*ImageHandler)(const char* id, int frames,
                              const uint8_t* data, size_t len,
-                             unsigned long holdMs, const char* caption);
+                             unsigned long holdMs, const char* caption,
+                             const char* jingle);
 // Authorize primitive (v3.4.24, authorize.h): an approval.request
 // arrived. main.cpp glue verifies the HMAC + preemption policy and
 // raises the prompt; petlink.h only carries the bytes.
@@ -396,6 +403,7 @@ int g_imgChunks = 0;
 int g_imgNextSeq = 0;
 unsigned long g_imgHoldMs = 0;
 char g_imgCaption[49] = "";  // optional, for the gallery card
+char g_imgJingle[97] = "";   // optional RTTTL, played on landing
 unsigned long g_imgLastAt = 0;
 uint8_t* g_imgBuf = nullptr;
 
@@ -403,6 +411,8 @@ inline void imageReset() {
   g_imgActive = false;
   g_imgReceived = 0;
   g_imgNextSeq = 0;
+  g_imgCaption[0] = '\0';
+  g_imgJingle[0] = '\0';
   if (g_imgBuf) {
     free(g_imgBuf);
     g_imgBuf = nullptr;
@@ -466,6 +476,9 @@ inline void handleImageBegin(JsonDocument& doc) {
   const char* caption = doc["caption"];
   strncpy(g_imgCaption, caption ? caption : "", sizeof(g_imgCaption) - 1);
   g_imgCaption[sizeof(g_imgCaption) - 1] = '\0';
+  const char* jingle = doc["jingle"];
+  strncpy(g_imgJingle, jingle ? jingle : "", sizeof(g_imgJingle) - 1);
+  g_imgJingle[sizeof(g_imgJingle) - 1] = '\0';
   strncpy(g_imgId, id, sizeof(g_imgId) - 1);
   g_imgId[sizeof(g_imgId) - 1] = '\0';
   g_imgFrames = frames;
@@ -539,7 +552,7 @@ inline void handleImageEnd(JsonDocument& doc) {
   bool shown = false;
   if (g_imageHandler) {
     shown = g_imageHandler(idCopy, g_imgFrames, g_imgBuf, g_imgExpected,
-                           g_imgHoldMs, g_imgCaption);
+                           g_imgHoldMs, g_imgCaption, g_imgJingle);
   }
   Serial.printf("[link] image.end id=%s verified, shown=%d\n", idCopy,
                 shown ? 1 : 0);

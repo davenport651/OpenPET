@@ -291,6 +291,24 @@ read as ~49 days idle, so motion itself triggered sleep. Fixed
 with a signed difference clamped at zero. Debug flag (serial 'd')
 logs each mood change with ms-from-boot, idle age, and caller.
 
+## What's new in v3.4.28 — postcard jingle
+
+Built Dec 22, 2026, at Marcus's direction ("can you give the
+postcard a jingle to play?"). `image.begin` gains an optional
+`jingle` field: an RTTTL string (`petlink_agent.py postcard
+--jingle "Postcard:d=8,o=5,b=140:c,e,g,4c6"`, older agents and
+older firmware unaffected) that plays when the postcard lands —
+only on success; a rejected postcard stays silent. Agent-supplied
+sound is length-capped at 96 chars (truncated), the menu Mute
+toggle governs it like every other jingle, and the RTTTL player
+(`src/jingles.h`) is now hardened for untrusted input: bpm,
+durations and octaves are clamped before any division (b=0 / d=0
+used to be a divide-by-zero), note lengths are bounded, and
+uppercase notes/settings parse. App-only twin:
+`sera-vice-v3.4.28-st7789-app.bin` (1,590,736 bytes) at 0x10000 —
+prefer that on a provisioned unit; gallery cards, pack, and NVS
+all survive.
+
 ## What's new in v3.4.27 — the gallery (and v3.4.26's postcard fix)
 
 Built Dec 22, 2026, at Marcus's direction. v3.4.26 fixed postcards

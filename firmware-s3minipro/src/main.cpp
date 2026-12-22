@@ -522,7 +522,8 @@ Mood petlinkMoodClear(const char* id) {
 // exactly like a pushed mood - now if nothing local is up, or when
 // the local mood lapses - until its hold expires.
 bool petlinkImage(const char* id, int frames, const uint8_t* data,
-                  size_t len, unsigned long holdMs, const char* caption) {
+                  size_t len, unsigned long holdMs, const char* caption,
+                  const char* jingle) {
   (void)id;
   (void)len;
   if (ThemePack::receiving()) return false;  // mid pack-upload: not now
@@ -553,6 +554,11 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
   Gallery::deposit(data, "postcard",
                    (caption && caption[0]) ? caption : "Postcard",
                    PetLink::epochNow(), (uint8_t)frames);
+  // Postcard jingle (v3.4.28, Marcus): the agent may attach an
+  // RTTTL tune that plays as the card lands. Only on success -
+  // a rejected postcard stays silent. playJingle() itself honors
+  // the menu Mute toggle, same as the mood jingles.
+  if (jingle && jingle[0]) playJingle(jingle);
   return true;
 }
 
