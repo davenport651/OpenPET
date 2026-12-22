@@ -50,9 +50,12 @@
 //  UI: main-menu entry opens the viewer (this module owns the
 //  screen while active(); drawCurrentFace() stands down, authorize
 //  and battle preempt via preempt()). Left/Right browse (wrapping),
-//  OK opens the card options [Delete, Back], Delete asks YES|NO
-//  the authorize way (Left = NO/red, Right = YES/green). Hold OK
-//  ~1 s (main.cpp) or 30 s idle closes back to the face.
+//  OK opens the card options [Delete, Back, Exit] - the device-
+//  wide v3.4.29 pair: Back returns to the card viewer, Exit exits
+//  everything to the mood face. Delete asks YES|NO the authorize
+//  way (Left = NO/red, Right = YES/green). Hold OK ~1 s (main.cpp,
+//  retained as the viewer's exit gesture) or 30 s idle also closes
+//  back to the face.
 // =====================================================================
 #pragma once
 
@@ -111,7 +114,7 @@ int g_nextSlot = 0;
 enum UiState : uint8_t { UI_CLOSED, UI_VIEW, UI_OPTIONS, UI_CONFIRM };
 UiState g_ui = UI_CLOSED;
 int g_viewIdx = 0;              // index into g_cards (newest = 0)
-int g_optSel = 0;               // 0 = Delete, 1 = Back
+int g_optSel = 0;               // 0 = Delete, 1 = Back, 2 = Exit
 unsigned long g_lastActivityAt = 0;
 uint16_t* g_frameBuf = nullptr;  // one frame staged for display
 
@@ -348,8 +351,35 @@ inline void drawPanel(const char* title, const char* leftLabel,
   }
 }
 
+// Card options (v3.4.29): Delete / Back / Exit as a vertical
+// list in the menu's visual language - three labels side by side
+// don't fit 128 px at font 2, and a list matches the menus this
+// pair of words came from. Left/Right cycle (wrapping), OK picks.
 inline void drawOptions() {
-  drawPanel("Card options", "Delete", "Back", g_optSel);
+  TFT_eSPI& t = *g_tft;
+  const char* labels[3] = {"Delete", "Back", "Exit"};
+  const int panelW = 108, rowH = 20;
+  const int panelH = 24 + 3 * rowH + 6;
+  const int panelX = (128 - panelW) / 2, panelY = (128 - panelH) / 2;
+  const uint16_t bg = t.color565(18, 18, 22);
+  t.fillRoundRect(panelX, panelY, panelW, panelH, 6, bg);
+  t.drawRoundRect(panelX, panelY, panelW, panelH, 6,
+                  t.color565(80, 80, 92));
+  t.setTextDatum(MC_DATUM);
+  t.setTextColor(TFT_WHITE, bg);
+  t.drawString("Card options", 64, panelY + 13, 2);
+  const uint16_t hiBg = t.color565(40, 230, 90);  // menu green
+  t.setTextDatum(ML_DATUM);
+  for (int i = 0; i < 3; i++) {
+    int y = panelY + 24 + i * rowH;
+    if (i == g_optSel) {
+      t.fillRoundRect(panelX + 4, y + 1, panelW - 8, rowH - 2, 4, hiBg);
+      t.setTextColor(t.color565(10, 26, 14), hiBg);
+    } else {
+      t.setTextColor(t.color565(240, 240, 240), bg);
+    }
+    t.drawString(labels[i], panelX + 12, y + rowH / 2, 2);
+  }
 }
 
 inline void drawConfirm() {
@@ -409,15 +439,19 @@ inline void onButton(bool left, bool ok, bool right) {
       break;
     case UI_OPTIONS:
       if (left || right) {
-        g_optSel ^= 1;
+        g_optSel = (g_optSel + (right ? 1 : 2)) % 3;  // wrap both ways
         drawOptions();
       } else if (ok) {
-        if (g_optSel == 0) {
+        if (g_optSel == 0) {          // Delete: confirm first
           g_ui = UI_CONFIRM;
+          drawCard();  // confirm panel is smaller than options:
+                       // repaint the card so no options rows peek out
           drawConfirm();
-        } else {
+        } else if (g_optSel == 1) {   // Back: up one level, viewer
           g_ui = UI_VIEW;
           drawCard();
+        } else {                      // Exit: exit to the face
+          close();
         }
       }
       break;

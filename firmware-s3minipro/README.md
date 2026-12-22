@@ -291,6 +291,44 @@ read as ~49 days idle, so motion itself triggered sleep. Fixed
 with a signed difference clamped at zero. Debug flag (serial 'd')
 logs each mood change with ms-from-boot, idle age, and caller.
 
+## What's new in v3.4.29 — Settings submenu, Back/Exit everywhere
+
+Built Dec 22, 2026, at Marcus's direction. The flat menu becomes
+a tree, and the exit words are unified device-wide: **Back** = up
+one level, always; **Exit** = leave menus entirely to the mood
+face, always ("Cancel"/"Close" retired). All lists are vertical
+with exits last, core-owned so entries can't displace them:
+
+```
+main:     Battle! / Gallery / Settings / Exit
+settings: Brightness / Mute / Wi-Fi / About / Back / Exit
+gallery card options: Delete / Back / Exit
+```
+
+Settings (`src/settings.h`) holds the configure/inspect rows:
+**Brightness** drives the backlight (GPIO33) with LEDC PWM at
+25/50/75/100%, Left/Right adjust with live preview, OK is Back,
+persisted in NVS and applied at boot (splash included). **Mute**
+moved in from the main menu and now persists in NVS too.
+**Wi-Fi** is a read-only status page — connected SSID, assigned
+IP, MAC last six hex (for finding her in a router table), relay
+state; provisioning stays on serial. **About** moved in from the
+main menu. Plugin entries get two homes (Marcus, Dec 21):
+`Menu::addEntry` for main-menu do-things,
+`Menu::addSettingsEntry` for settings configure-things, landing
+before the Back/Exit tail either way. The full contract for
+future contributors — Back/Exit semantics, entry flavours
+(action / stay-open toggle / page / interactive page), label
+guidance, button routing, preemption — is the MENU BUILDER NOTES
+block at the top of `src/menu.h`, written at Marcus's request
+"in case another agent ever wants to be helpful."
+
+Compile-verified on both panel envs (`s3minipro_st7789_core40`,
+`s3minipro_gc9a01`); **not yet hardware-tested.** App-only twin:
+`sera-vice-v3.4.29-st7789-app.bin` (1,594,816 bytes) at 0x10000 —
+prefer that on a provisioned unit; gallery cards, pack, and NVS
+all survive.
+
 ## What's new in v3.4.28 — postcard jingle
 
 Built Dec 22, 2026, at Marcus's direction ("can you give the

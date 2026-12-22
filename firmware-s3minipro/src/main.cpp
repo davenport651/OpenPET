@@ -1,6 +1,17 @@
 // =====================================================================
 //  Sera-vice firmware v3.4 - LOLIN S3 Mini Pro
 //
+//  v3.4.29 adds the Settings submenu (settings.h + menu.h,
+//  Marcus 2026-12-22): main menu is Battle! / Gallery / Settings /
+//  Exit; Settings holds Brightness (LEDC PWM on the backlight,
+//  25/50/75/100%, persisted), Mute (moved in, now persisted),
+//  a read-only Wi-Fi status page (SSID / IP / MAC tail / relay),
+//  and About (moved in from main). Back = up one level, Exit =
+//  exit to the face, device-wide - gallery card options are now
+//  Delete / Back / Exit too. Plugin entries get two homes
+//  (main = do, settings = configure; Marcus 2026-12-21) via
+//  Menu::addEntry / Menu::addSettingsEntry.
+//
 //  v3.4.27 adds the gallery (gallery.h, Marcus 2026-12-22): cards
 //  auto-save to a ring store in the spare flash megabyte - postcards
 //  deposit on arrival, plugins can deposit too (battle snapshots
@@ -99,9 +110,11 @@
 //    Left / OK / Right      press: green dot at the screen's bottom
 //                           edge (left / centre / right) - feedback
 //                           only, buttons no longer change her mood
-//    OK button, HOLD ~1 s   open the menu (Battle! / Cancel);
-//                           left/right cycle, OK activates,
-//                           ~10 s idle closes it
+//    OK button, HOLD ~1 s   open the menu (Battle! / Gallery /
+//                           Settings / Exit; Settings holds
+//                           Brightness / Mute / Wi-Fi / About /
+//                           Back / Exit); left/right cycle,
+//                           OK activates, ~10 s idle closes it
 //    Shake her              -> Excited
 //    Flip her face-down     -> Grumpy
 //    Carry her around       -> Walking (pack walk frames, or step
@@ -124,6 +137,7 @@
 #include "jingles.h"
 #include "menu.h"
 #include "petlink.h"
+#include "settings.h"
 #include "themepack.h"
 
 // ---------------------------------------------------------------------
@@ -730,7 +744,8 @@ void printHelp() {
                 "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help\n",
                 PetLink::FW_VERSION);
   Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
-                 "(left/right cycle, OK activates, idle ~10 s closes).");
+                 "(Battle!/Gallery/Settings/Exit; left/right cycle, OK "
+                 "activates, idle ~10 s closes).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
   Serial.println("PetLink provisioning (one per line, values stored in NVS, "
@@ -1013,13 +1028,14 @@ void splash() {
   delay(900);
 }
 
-// The About page (v3.4.4, Marcus's spec): the splash text again,
-// over the menu's dimmed character. Menu core repaints the dimmed
-// background, then calls this to draw the card - same dark panel
-// language as the menu list, same content and colours as the boot
-// splash above (keep the two in sync). Any button returns to the
-// menu list; that routing lives in loop(), the page mechanics in
-// menu.h.
+// The About page (v3.4.4, Marcus's spec; Settings > About since
+// v3.4.29): the splash text again, over the menu's dimmed
+// character. Menu core repaints the dimmed background, then calls
+// this to draw the card - same dark panel language as the menu
+// list, same content and colours as the boot splash above (keep
+// the two in sync). Any button returns to the settings list; that
+// routing lives in loop(), the page mechanics in menu.h, and the
+// registration in settings.h.
 void drawAboutPage(TFT_eSPI& t) {
   const int panelW = 118, panelH = 110;
   const int panelX = (128 - panelW) / 2, panelY = (128 - panelH) / 2;
@@ -1080,6 +1096,12 @@ void setup() {
   tft.init();
   tft.setRotation(0);
 
+  // Settings (v3.4.29): restore brightness + mute from NVS and
+  // take the backlight pin over from TFT_eSPI's on/off drive with
+  // LEDC PWM - before splash(), so the splash shows at the saved
+  // brightness (see settings.h).
+  Settings::init();
+
   // Theme pack check: a valid SRPK pack in its partition takes over
   // the faces; anything else and the built-in faces run (see
   // themepack.h). Needs nothing but the flash, so it goes first.
@@ -1124,31 +1146,23 @@ void setup() {
                battleMoodHook, battleRestHook, battleDrawHook,
                battleFramesHook, battleEventHook);
 
-  // Menu (v3.4): core owns Cancel; modules register their entries.
-  // Battle is the first - future plugins add theirs the same way.
+  // Menu (v3.4; two homes v3.4.29): core owns the tails
+  // (Settings/Exit on main, Back/Exit in settings); modules
+  // register into the home that fits - main for things you do,
+  // settings for things you configure (see menu.h header).
   Menu::init(tft, drawMenuBackground, []() { drawCurrentFace(); });
   Menu::Entry battleEntry = {nullptr, battleMenuLabel,
                              []() { Battle::toggleSearch(); },
-                             nullptr, nullptr, nullptr};
+                             nullptr, nullptr, nullptr, false, nullptr};
   Menu::addEntry(battleEntry);
   // Gallery (v3.4.27): main-menu material (Marcus) - opens the card
   // viewer; the menu closes first (activate() mechanics), then the
   // viewer takes the screen.
   Menu::addEntry("Gallery", []() { Gallery::open(); });
-  // Mute (v3.4.14, Marcus): checkmark label follows state.
-  Menu::Entry muteEntry = {nullptr,
-                           []() { return Jingles::muted ? "Mute [x]" : "Mute [ ]"; },
-                           []() { Jingles::muted = !Jingles::muted;
-                                  Serial.printf("[mute] %s\n",
-                                                Jingles::muted ? "on" : "off"); },
-                           nullptr, nullptr, nullptr};
-  Menu::addEntry(muteEntry);
-  // About (v3.4.4): a page entry - no action, drawPage instead.
-  // Registered after Battle so the list reads Battle! / About /
-  // Cancel (Cancel is core-owned and always last).
-  Menu::Entry aboutEntry = {"About", nullptr, nullptr,
-                            nullptr, nullptr, drawAboutPage};
-  Menu::addEntry(aboutEntry);
+  // Settings built-ins (v3.4.29): Brightness / Mute / Wi-Fi /
+  // About, registered by settings.h (About's painter is above).
+  // Main list now reads Battle! / Gallery / Settings / Exit.
+  Settings::registerEntries(drawAboutPage);
 
   Serial.printf("OpenPET v%s booted (%s).\n", PetLink::FW_VERSION,
                 PetLink::displayName().c_str());
@@ -1195,11 +1209,13 @@ void loop() {
       if (pressOk) okLongFired = false;  // hold-to-close stays armed
     }
   } else if (Menu::pageOpen()) {
-    // About page up: any button returns to the menu list. Still
+    // A menu page is up (About / Wi-Fi / Brightness): read-only
+    // pages take any button as Back; Brightness claims Left/Right
+    // to step and declines OK (menu.h onPageButton). Still
     // navigation, not input - no PetLink events, no dots.
     if (pressL || pressOk || pressR) {
       noteActivity();
-      Menu::backToList();
+      Menu::onPageButton(pressL, pressOk, pressR);
       okLongFired = true;  // a held OK here must not reopen on close
     }
   } else if (Menu::isOpen()) {

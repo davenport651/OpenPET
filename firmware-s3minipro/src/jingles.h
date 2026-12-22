@@ -20,7 +20,7 @@
 
 // --- The chart's jingles, verbatim from mood-chart.md ---------------
 namespace Jingles {
-inline bool muted = false;  // v3.4.14: menu Mute toggle (RAM only for now)
+inline bool muted = false;  // Settings > Mute toggle (v3.4.14; persisted in NVS by settings.h since v3.4.29)
 static const char GREETING[]     = "Greeting:d=8,o=5,b=140:c,e,g,4c6";
 static const char DONE[]         = "Done:d=8,o=5,b=150:g,4c6";
 static const char EXCITED[]      = "Excited:d=16,o=5,b=160:c,e,g,c6,8g,4c6";
