@@ -323,6 +323,7 @@ async def cmd_postcard(args, key):
             "type": "image.begin", "id": msg_id, "slot": 0,
             "frames": frames, "bytes": len(payload), "chunks": chunks,
             "hold_s": args.hold,
+            **({"caption": args.caption[:47]} if args.caption else {}),
         }))
         print(f"-> image.begin id={msg_id} frames={frames} "
               f"bytes={len(payload)} chunks={chunks} hold={args.hold}s")
@@ -398,6 +399,9 @@ def main():
     p_card.add_argument("images", nargs="+", metavar="IMAGE",
                         help="image file(s): one for a still postcard, "
                              "two for an animation")
+    p_card.add_argument("--caption", default=None,
+                        help="gallery card caption (max 47 chars; "
+                             "firmware v3.4.27+, ignored by older)")
     p_card.add_argument("--hold", type=int, default=600,
                         help="seconds the postcard holds (default: %(default)s)")
     p_card.set_defaults(func=cmd_postcard)

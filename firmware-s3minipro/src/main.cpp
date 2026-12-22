@@ -1,6 +1,13 @@
 // =====================================================================
 //  Sera-vice firmware v3.4 - LOLIN S3 Mini Pro
 //
+//  v3.4.27 adds the gallery (gallery.h, Marcus 2026-12-22): cards
+//  auto-save to a ring store in the spare flash megabyte - postcards
+//  deposit on arrival, plugins can deposit too (battle snapshots
+//  next) - browsed from the main menu, Delete from any card behind
+//  a YES|NO confirmation. v3.4.26 fixed postcard slot erase
+//  alignment (shown=0 forever: slots sit +132 past a 4 KB boundary).
+//
 //  v3.4.24 adds the authorize primitive (authorize.h, Release 1
 //  pillar #1): an HMAC-signed approval.request over PetLink
 //  preempts the display, Left denies / Right approves, timeout
@@ -113,6 +120,7 @@
 #include "battle.h"
 #include "board_pins.h"
 #include "faces.h"
+#include "gallery.h"
 #include "jingles.h"
 #include "menu.h"
 #include "petlink.h"
@@ -277,6 +285,7 @@ void drawButtonDot() {
 // a postcard in the agent layer shows when no local mood is up.
 void drawCurrentFace(bool blink = false) {
   if (Authorize::active()) return;  // approval prompt owns the screen
+  if (Gallery::active()) return;  // gallery viewer owns the screen
   if (Menu::isOpen()) return;  // menu owns the screen (menu.h)
   if (Battle::displayActive()) return;  // battle draws its own frames
   if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
@@ -402,7 +411,8 @@ void showMood(Mood m, bool sticky, unsigned long expiresAt) {
   const char* j = jingleFor(m);
   if (j && changed) playJingle(j);  // v3.4.11: no repeat jingle for same mood
   drawCurrentFace();
-  if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen())
+  if (walking && !ThemePack::hasWalkFrames() && !Menu::isOpen() &&
+      !Gallery::active())
     drawWalkingOverlay();
   if (g_debug)
     Serial.printf("[t=%lums] [mood] %s%s idle=%lums via=%s\n", millis(),
@@ -512,7 +522,7 @@ Mood petlinkMoodClear(const char* id) {
 // exactly like a pushed mood - now if nothing local is up, or when
 // the local mood lapses - until its hold expires.
 bool petlinkImage(const char* id, int frames, const uint8_t* data,
-                  size_t len, unsigned long holdMs) {
+                  size_t len, unsigned long holdMs, const char* caption) {
   (void)id;
   (void)len;
   if (ThemePack::receiving()) return false;  // mid pack-upload: not now
@@ -538,6 +548,11 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
   }
   Serial.printf("[postcard] %d frame(s) filed in the agent layer, "
                 "hold %lu ms\n", frames, holdMs);
+  // Gallery auto-save (v3.4.27): frame 0 becomes a card. Failure is
+  // logged inside deposit() and never un-shows the postcard.
+  Gallery::deposit(data, "postcard",
+                   (caption && caption[0]) ? caption : "Postcard",
+                   PetLink::epochNow(), (uint8_t)frames);
   return true;
 }
 
@@ -580,6 +595,7 @@ void petlinkApproval(const char* id, const char* prompt, const char* cls,
     return;
   }
   if (Menu::isOpen()) Menu::preempt();
+  Gallery::preempt();
   noteActivity();  // a prompt is activity; don't sleep under it
   Authorize::begin(id, prompt, cls, timeoutS);
 }
@@ -619,6 +635,7 @@ void serialApprovalTest(const char* nonce) {
     return;
   }
   if (Menu::isOpen()) Menu::preempt();
+  Gallery::preempt();
   noteActivity();
   Authorize::beginLocalTest(nonce, 60);
 }
@@ -869,7 +886,7 @@ void pollImu() {
       // Pack walk art replaces the portrait per step; packs without
       // walk frames keep the drawn step-mark overlay.
       if (ThemePack::hasWalkFrames()) drawCurrentFace();
-      else if (!Menu::isOpen()) drawWalkingOverlay();
+      else if (!Menu::isOpen() && !Gallery::active()) drawWalkingOverlay();
     }
     if (mood == MOOD_SLEEPY && stepStreak >= 2) {  // carried off mid-nap
       PetLink::sendEvent("pickup", "motion");
@@ -881,7 +898,7 @@ void pollImu() {
     walking = true;
     Serial.println("[imu] walking");
     if (ThemePack::hasWalkFrames()) drawCurrentFace();
-    else if (!Menu::isOpen()) drawWalkingOverlay();
+    else if (!Menu::isOpen() && !Gallery::active()) drawWalkingOverlay();
   }
   if (walking && now - lastStepAt > 2500) {
     walking = false;
@@ -1061,6 +1078,7 @@ void setup() {
   // the faces; anything else and the built-in faces run (see
   // themepack.h). Needs nothing but the flash, so it goes first.
   ThemePack::init();
+  Gallery::init(tft, []() { drawCurrentFace(); });
 
   int err = imu.init(calib, IMU_I2C_ADDR);
   imuOk = (err == 0);
@@ -1107,6 +1125,10 @@ void setup() {
                              []() { Battle::toggleSearch(); },
                              nullptr, nullptr, nullptr};
   Menu::addEntry(battleEntry);
+  // Gallery (v3.4.27): main-menu material (Marcus) - opens the card
+  // viewer; the menu closes first (activate() mechanics), then the
+  // viewer takes the screen.
+  Menu::addEntry("Gallery", []() { Gallery::open(); });
   // Mute (v3.4.14, Marcus): checkmark label follows state.
   Menu::Entry muteEntry = {nullptr,
                            []() { return Jingles::muted ? "Mute [x]" : "Mute [ ]"; },
@@ -1157,6 +1179,15 @@ void loop() {
       noteActivity();
       Authorize::onButton(pressL, pressR);
     }
+  } else if (Gallery::active()) {
+    // Viewer up: Left/Right browse, OK options/confirm. Navigation
+    // only, like the menu - no PetLink events, no dots. Hold OK
+    // ~1 s closes (below); 30 s idle closes (Gallery::loop).
+    if (pressL || pressOk || pressR) {
+      noteActivity();
+      Gallery::onButton(pressL, pressOk, pressR);
+      if (pressOk) okLongFired = false;  // hold-to-close stays armed
+    }
   } else if (Menu::pageOpen()) {
     // About page up: any button returns to the menu list. Still
     // navigation, not input - no PetLink events, no dots.
@@ -1179,7 +1210,13 @@ void loop() {
     if (pressR) onButtonPress("right", 2);
   }
   if (btnOk.stable == HIGH) okLongFired = false;
-  if (!okLongFired && !Menu::isOpen() && btnOk.heldFor(1000) &&
+  if (!okLongFired && Gallery::active() && btnOk.heldFor(1000)) {
+    okLongFired = true;
+    noteActivity();
+    Gallery::close();
+  }
+  if (!okLongFired && !Menu::isOpen() && !Gallery::active() &&
+      btnOk.heldFor(1000) &&
       !Battle::displayActive() && !Authorize::active()) {
     okLongFired = true;
     noteActivity();
@@ -1188,7 +1225,9 @@ void loop() {
   Authorize::loop();  // countdown + timeout=deny
   Battle::loop();
   if (Menu::isOpen() && Battle::displayActive()) Menu::preempt();
+  if (Gallery::active() && Battle::displayActive()) Gallery::preempt();
   Menu::loop();  // idle timeout
+  Gallery::loop();  // idle timeout
 
   // Button dot expiry: the face redraw wipes it.
   if (dotPos >= 0 && now >= dotUntil) {
@@ -1204,7 +1243,7 @@ void loop() {
   if (btIcon != lastBtIcon || (btIcon == 1 && now - lastBtBeat >= 250)) {
     lastBtIcon = btIcon;
     lastBtBeat = now;
-    if (Menu::isOpen()) {
+    if (Menu::isOpen() || Gallery::active()) {
       // The menu background repainted the badge bright on open;
       // don't pulse over the panel. Close repaints everything.
     } else if (btIcon == 0) drawCurrentFace();  // badge gone: wipe it
@@ -1230,7 +1269,7 @@ void loop() {
   PetLink::LinkStatus ls = PetLink::linkStatus();
   if (ls != lastLinkStatus) {
     lastLinkStatus = ls;
-    if (!Menu::isOpen()) drawLinkIcon();  // menu close repaints it
+    if (!Menu::isOpen() && !Gallery::active()) drawLinkIcon();
   }
 
   // --- IMU at ~16 Hz (paused while a pack streams in: draining the
@@ -1291,7 +1330,7 @@ void loop() {
   if (mood != MOOD_SLEEPY && !agentActive &&
       !(localInForce && !moodSticky) &&
       Battle::state() == Battle::IDLE && !Menu::isOpen() &&
-      !Authorize::active() &&
+      !Gallery::active() && !Authorize::active() &&
       idleMs > (long)SLEEP_AFTER_MS) {
     g_moodReason = "idle-sleep";
     if (g_debug)

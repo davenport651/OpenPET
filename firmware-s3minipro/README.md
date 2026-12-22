@@ -260,6 +260,65 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
   `Menu::preempt()` point approval mode and the dead mood will use
   when they land).
 
+## What's new in v3.4.10a–v3.4.16 — repeat battles, a voice, and the backwards sleep
+
+Hardware-confirmed by Marcus, Dec 11, 2026: repeat battles work
+back-to-back and the piezo buzzer on GPIO13 plays jingles.
+(GPIO12 is I2C SDA for the IMU — never hang a buzzer on it.)
+v3.4.16 was flashed the same day; an agent-pushed excited mood
+showed immediately instead of being filed under sleep, and she
+was left online on the work desk for the weekend.
+
+Repeat battles: the saga (v3.4.6–v3.4.9) root cause was creating
+and deleting a BLE client per battle — each createClient() churns
+Bluedroid GATTC app registration and the destructor's unregister
+is asynchronous, so battle two's connect() was rejected in 0–1 ms,
+before any radio work. v3.4.9 (wait-for-disconnect-then-delete)
+panicked. v3.4.10 keeps ONE persistent client for the life of the
+device, never deleted; callbacks only set flags. A 60 s menu
+cooldown was considered and ruled unnecessary.
+
+Sound (v3.4.11–14): jingles only on actual mood change; battle
+attack = 1800 Hz plink, defend = 180 Hz bump; menu Mute toggle
+(RAM-only, resets on reboot). Caveat: playJingle blocks with
+delay() per note, briefly pausing the main loop.
+
+Sleep (v3.4.13–16): local sleep only after 5 minutes of real
+idleness or an agent-pushed sleep mood; any mood push bumps her
+out of local sleep. The "sleeps when picked up" bug was an
+unsigned underflow: stale loop time minus a fresh motion stamp
+read as ~49 days idle, so motion itself triggered sleep. Fixed
+with a signed difference clamped at zero. Debug flag (serial 'd')
+logs each mood change with ms-from-boot, idle age, and caller.
+
+## What's new in v3.4.27 — the gallery (and v3.4.26's postcard fix)
+
+Built Dec 22, 2026, at Marcus's direction. v3.4.26 fixed postcards
+never displaying (`shown=0` since v3.3): pack frame offsets inherit
+the unaligned header size, so postcard slots sit 132 bytes past a
+4 KB flash-sector boundary and the slot erase failed silently every
+time. The write now erases the aligned span and preserves the
+neighbouring bytes; proven on hardware the same morning (Clara's
+postcard, `shown:true`).
+
+v3.4.27 adds the **gallery** (`src/gallery.h`): cards auto-save to a
+16-slot ring store in the spare flash megabyte (0x300000+, raw
+`esp_flash_*`, header sector + frame per slot, header written last
+as the commit point; oldest falls off). Postcards deposit frame 0
+on arrival — caption from the new optional `image.begin` `caption`
+field (`petlink_agent.py postcard --caption "..."`, older agents
+unaffected), else "Postcard". Plugins deposit via
+`Gallery::deposit(frame, source, caption, epoch)`; battle snapshot
+cards are the designed next caller, and the store's seq/header/CRC
+layout is shaped for someday streaming cards back over PetLink (no
+protocol yet). UI: **Gallery** in the main menu; Left/Right browse,
+OK opens card options (Delete / Back), Delete confirms YES|NO the
+authorize way (Left = NO/red, Right = YES/green); hold OK ~1 s or
+30 s idle closes. Authorize and battle preempt the viewer.
+App-only twin: `sera-vice-v3.4.27-st7789-app.bin` (1,590,480 bytes)
+at 0x10000 — prefer that on a provisioned unit; gallery cards,
+pack, and NVS all survive.
+
 ## What's new in v3.4.7 — the repeat-battle wedge was our own flag
 
 Built Dec 10, 2026, from Marcus's field report: v3.4.6's serial

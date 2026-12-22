@@ -109,7 +109,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.26";
+const char* const FW_VERSION = "3.4.27";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -144,9 +144,11 @@ typedef Mood (*MoodSetHandler)(Mood mood, unsigned long holdMs, const char* id);
 typedef Mood (*MoodClearHandler)(const char* id);
 // A verified postcard (1-2 RGB565 frames, frames*32768 bytes) is
 // ready: main.cpp stores it in the pack slots and displays it.
+// caption: optional image.begin field (v3.4.27, gallery card
+// caption); "" when the agent sent none. Old agents unaffected.
 typedef bool (*ImageHandler)(const char* id, int frames,
                              const uint8_t* data, size_t len,
-                             unsigned long holdMs);
+                             unsigned long holdMs, const char* caption);
 // Authorize primitive (v3.4.24, authorize.h): an approval.request
 // arrived. main.cpp glue verifies the HMAC + preemption policy and
 // raises the prompt; petlink.h only carries the bytes.
@@ -393,6 +395,7 @@ size_t g_imgReceived = 0;
 int g_imgChunks = 0;
 int g_imgNextSeq = 0;
 unsigned long g_imgHoldMs = 0;
+char g_imgCaption[49] = "";  // optional, for the gallery card
 unsigned long g_imgLastAt = 0;
 uint8_t* g_imgBuf = nullptr;
 
@@ -460,6 +463,9 @@ inline void handleImageBegin(JsonDocument& doc) {
     sendImageAck(id, false, "out of memory");
     return;
   }
+  const char* caption = doc["caption"];
+  strncpy(g_imgCaption, caption ? caption : "", sizeof(g_imgCaption) - 1);
+  g_imgCaption[sizeof(g_imgCaption) - 1] = '\0';
   strncpy(g_imgId, id, sizeof(g_imgId) - 1);
   g_imgId[sizeof(g_imgId) - 1] = '\0';
   g_imgFrames = frames;
@@ -533,7 +539,7 @@ inline void handleImageEnd(JsonDocument& doc) {
   bool shown = false;
   if (g_imageHandler) {
     shown = g_imageHandler(idCopy, g_imgFrames, g_imgBuf, g_imgExpected,
-                           g_imgHoldMs);
+                           g_imgHoldMs, g_imgCaption);
   }
   Serial.printf("[link] image.end id=%s verified, shown=%d\n", idCopy,
                 shown ? 1 : 0);
