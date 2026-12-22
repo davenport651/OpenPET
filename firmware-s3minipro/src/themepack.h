@@ -307,9 +307,30 @@ inline uint8_t postcardFrameIndex(int slot) {
 inline bool writePostcardFrame(int slot, const uint8_t* data) {
   if (!g_active || slot < 0 || slot >= g_postcardCount) return false;
   uint32_t off = g_offsets[g_postcardFirst + slot];
-  if (esp_partition_erase_range(g_part, off, FRAME_BYTES) != ESP_OK)
+  // Flash erase needs 4 KB sector alignment, but pack frame offsets
+  // inherit the (unaligned) header size - e.g. a 132-byte header puts
+  // slots at +132 past a boundary, and a bare erase_range there fails
+  // every time (found 2026-12-22: postcards verified, shown=0).
+  // Erase the aligned span covering the slot, preserving the bytes
+  // before/after it that belong to neighbouring frames.
+  const uint32_t SECTOR = 4096;
+  uint32_t eraseStart = off & ~(SECTOR - 1);
+  uint32_t eraseEnd = (off + FRAME_BYTES + SECTOR - 1) & ~(SECTOR - 1);
+  uint32_t headLen = off - eraseStart;                    // bytes before slot
+  uint32_t tailLen = eraseEnd - (off + FRAME_BYTES);      // bytes after slot
+  static uint8_t head[4096];
+  static uint8_t tail[4096];
+  if (headLen && esp_partition_read(g_part, eraseStart, head, headLen) != ESP_OK)
+    return false;
+  if (tailLen && esp_partition_read(g_part, off + FRAME_BYTES, tail, tailLen) != ESP_OK)
+    return false;
+  if (esp_partition_erase_range(g_part, eraseStart, eraseEnd - eraseStart) != ESP_OK)
+    return false;
+  if (headLen && esp_partition_write(g_part, eraseStart, head, headLen) != ESP_OK)
     return false;
   if (esp_partition_write(g_part, off, data, FRAME_BYTES) != ESP_OK)
+    return false;
+  if (tailLen && esp_partition_write(g_part, off + FRAME_BYTES, tail, tailLen) != ESP_OK)
     return false;
   return true;
 }

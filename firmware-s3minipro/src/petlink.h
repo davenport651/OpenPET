@@ -109,7 +109,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.4.25";
+const char* const FW_VERSION = "3.4.26";
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
