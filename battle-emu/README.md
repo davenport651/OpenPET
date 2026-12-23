@@ -31,6 +31,20 @@ need privileges — if `server.start()` fails with a permission error,
 run with `sudo`, or make sure your user is in the `bluetooth` group
 and the bluetooth service is up.
 
+**"No adapter named hci0 found" with a working adapter** (field case
+Dec 22, 2026, 10-year-old MacBook / Broadcom BT 4.0): bless only
+counts adapters exposing `org.bluez.GattManager1`. Check with
+`busctl --system introspect org.bluez /org/bluez/hci0 | grep -Ei
+'GattManager|LEAdvertising'`. Empty output means BlueZ isn't
+offering LE/GATT-server interfaces on that adapter. First gate:
+`Experimental = true` in `/etc/bluetooth/main.conf` (uncomment it;
+the default is false) + `sudo systemctl restart bluetooth`. If the
+interfaces still don't appear, the chip/firmware is presenting
+classic-only to BlueZ (some BCM43xx parts need LE firmware Linux
+doesn't load by default) and that machine can't host the emulator —
+use another BLE adapter or the bench PC. `dialout` group membership
+is serial-only and irrelevant here.
+
 ## Setup (Windows)
 
 ```powershell
