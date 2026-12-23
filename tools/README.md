@@ -11,20 +11,48 @@ typed serial incantations. Design: `../configurator-design.md`.
 
 ### Run it
 
+Easiest (Linux/macOS) — creates a local `.venv` on first run and
+installs the one dependency into it, never touching system Python:
+
 ```
-python3 configurator.py
+./run-configurator.sh
 ```
+
+Or by hand:
+
+```
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python configurator.py
+```
+
+(`--system-site-packages` matters: tkinter comes from the system
+`python3-tk` package, and a plain venv can't see it.)
 
 Requirements:
 
-- **pyserial** — the tool's one real dependency:
-  `pip install pyserial`. Without it the tool still opens and the
+- **pyserial** — the tool's one real dependency (see
+  `requirements.txt`). Without it the tool still opens and the
   storage panel works; the serial panels say what's missing.
 - **tkinter** — stdlib. Ships with Python on Windows; on Linux it
   may need the distro package (e.g. `sudo apt install python3-tk`).
 - **esptool** (optional, only for ROM flashing) — found on PATH or
   as `python -m esptool`. If absent, the flash panel says so and
   everything else still works.
+
+### Linux: "Permission denied: '/dev/ttyACM0'"
+
+Serial ports belong to the `dialout` group; a fresh user usually
+isn't in it. One-time fix:
+
+```
+sudo usermod -aG dialout $USER
+```
+
+Then **log out and back in** (group membership only applies to new
+sessions — a new terminal is not enough). Verify with `groups`.
+Quick-and-dirty alternative for one session:
+`sudo chmod 666 /dev/ttyACM0` (resets on replug; not a habit).
 
 No build step, no installer: copy the single file onto a bench
 machine and run it.
