@@ -170,7 +170,12 @@ class BlessInfoServer:
                      "installed, this is a version clash, not a "
                      "missing package")
         server = BlessServer(name=self._name)
-        server.add_new_service(SERVICE_UUID)
+        # bless >=0.3: add_new_* are coroutines on the BlueZ backend
+        # (sync in 0.2.x, which the bench PC had). Await when needed
+        # so both versions work. (Dec 22, 2026, in-laws laptop.)
+        r = server.add_new_service(SERVICE_UUID)
+        if asyncio.iscoroutine(r):
+            await r
         # write_without_response too: firmware before v3.4.1 wrote
         # its info that way, and a characteristic that doesn't
         # declare the property silently drops such writes (the
@@ -180,9 +185,22 @@ class BlessInfoServer:
                  GATTCharacteristicProperties.write_without_response)
         perms = (GATTAttributePermissions.readable |
                  GATTAttributePermissions.writeable)
-        server.add_new_characteristic(SERVICE_UUID, INFO_UUID, props,
-                                      self._info, perms)
-        await server.start()
+        r = server.add_new_characteristic(SERVICE_UUID, INFO_UUID,
+                                          props, self._info, perms)
+        if asyncio.iscoroutine(r):
+            await r
+        try:
+            await server.start()
+        except Exception as exc:
+            if "No adapter" in str(exc):
+                sys.exit(
+                    "No Bluetooth adapter found (bless looked for "
+                    "hci0).\nCheck: is Bluetooth on?  "
+                    "`bluetoothctl show` / `rfkill list bluetooth`\n"
+                    "If the adapter exists but is blocked: "
+                    "`rfkill unblock bluetooth`, then "
+                    "`bluetoothctl power on`.")
+            raise
         self._server = server
         self._char = server.get_characteristic(INFO_UUID)
 

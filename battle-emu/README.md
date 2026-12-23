@@ -15,15 +15,21 @@ her screen against the terminal.
 ## Setup (Linux / BlueZ — the bench-PC case)
 
 ```bash
-pip install bleak bless
-python3 pet_battle_emu.py            # id emu-01, draft stats
-python3 pet_battle_emu.py --selftest # logic checks, no radio
+./run-emu.sh                         # venv + deps on first run
+./run-emu.sh --selftest              # logic checks, no radio
 ```
 
+(`bleak`/`bless` are PyPI packages — apt's `bliss` is unrelated.
+By hand: `python3 -m venv .venv && .venv/bin/pip install -r
+requirements.txt`, then `.venv/bin/python pet_battle_emu.py`.)
+
 Needs a powered BLE adapter (`bluetoothctl show` should list one).
-Advertising through D-Bus may need privileges — if `server.start()`
-fails with a permission error, run with `sudo`, or make sure your
-user is in the `bluetooth` group and the bluetooth service is up.
+"No adapter named hci0 found" means Bluetooth is off, rfkill-blocked
+(`rfkill unblock bluetooth`), or the machine has no adapter — it is
+not a permissions error. Advertising through D-Bus may separately
+need privileges — if `server.start()` fails with a permission error,
+run with `sudo`, or make sure your user is in the `bluetooth` group
+and the bluetooth service is up.
 
 ## Setup (Windows)
 
