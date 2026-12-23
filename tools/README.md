@@ -36,9 +36,11 @@ Requirements:
   storage panel works; the serial panels say what's missing.
 - **tkinter** — stdlib. Ships with Python on Windows; on Linux it
   may need the distro package (e.g. `sudo apt install python3-tk`).
-- **esptool** (optional, only for ROM flashing) — found on PATH or
-  as `python -m esptool`. If absent, the flash panel says so and
-  everything else still works.
+- **esptool** (ROM flashing) — included in `requirements.txt`, so
+  the venv launcher installs it and the Firmware tab works out of
+  the box. A system esptool on PATH also works. (Dec 22, 2026:
+  it was missing from requirements and the flash command failed
+  on a fresh laptop.)
 
 ### Linux: "Permission denied: '/dev/ttyACM0'"
 
