@@ -455,12 +455,17 @@ def parse_link_status(text):
 def serial_payload(text, newline=False):
     """Exact bytes send_text puts on the wire. Provisioning
     ('>') lines are prefixed with a newline: firmware only
-    recognises '>' at line start, and bare mood-letter sends
-    leave it mid-line - without the prefix, '>link_status'
-    leaks s/t/t/s into the mood parser (Smug/Thinking spam,
-    Marcus 2026-12-17)."""
+    recognises '>' at line start, and mood-letter sends must not
+    leave it mid-line. Single-letter commands (mood buttons,
+    IMU, help) get a trailing newline: since firmware v3.4.30 a
+    command letter only counts alone on its own line (stray
+    text like ModemManager AT probes used to fire moods), and
+    letter+newline also worked on older firmware, where the
+    newline was a no-op (Marcus, 2026-12-22)."""
     if text.startswith(">"):
         return "\n" + text + "\n"
+    if len(text) == 1:
+        return text + "\n"
     return text + ("\n" if newline else "")
 
 
@@ -3203,7 +3208,7 @@ def run_selftest():
     check("status command bytes: newline-guarded provisioning",
           serial_payload(">link_status", newline=True)
           == "\n>link_status\n"
-          and serial_payload("s") == "s")
+          and serial_payload("s") == "s\n")
     check("websockets optional is graceful",
           HAVE_WEBSOCKETS in (True, False),
           "(websockets %s)" % ("present" if HAVE_WEBSOCKETS

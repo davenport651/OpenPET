@@ -567,7 +567,8 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
   // logged inside deposit() and never un-shows the postcard.
   Gallery::deposit(data, "postcard",
                    (caption && caption[0]) ? caption : "Postcard",
-                   PetLink::epochNow(), (uint8_t)frames);
+                   PetLink::epochNow(), (uint8_t)frames,
+                   (jingle && jingle[0]) ? jingle : nullptr);
   // Postcard jingle (v3.4.28, Marcus): the agent may attach an
   // RTTTL tune that plays as the card lands. Only on success -
   // a rejected postcard stays silent. playJingle() itself honors
@@ -740,7 +741,8 @@ void onButtonPress(const char* which, int dot) {
 //  Serial commands - handy for testing faces from a desk chair
 // ---------------------------------------------------------------------
 void printHelp() {
-  Serial.printf("OpenPET v%s commands: c=Content h=Happy t=Thinking "
+  Serial.printf("OpenPET v%s commands (one letter ALONE on its own "
+                "line, then Enter): c=Content h=Happy t=Thinking "
                 "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help\n",
                 PetLink::FW_VERSION);
   Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
@@ -795,12 +797,41 @@ void onSerialCommand(char c) {
 }
 
 // Byte-level entry point the theme-pack stream watcher hands every
-// non-pack byte to (see themepack.h): exactly v1's direct-read
-// behaviour, case-folding included.
+// non-pack byte to (see themepack.h).
+//
+// v3.4.30 (Marcus, Dec 22, in-laws field test): a command letter
+// only counts when it arrives ALONE on its line. The old per-byte
+// dispatch meant any stray text on the port was read as feelings -
+// ModemManager probing the new ttyACM with AT commands (AT+CGMI,
+// AT+CSQ, ...) fired Worried/Smug/Excited/Thinking jingles and
+// toggled debug before giving up. Now bytes accumulate into a
+// line; at end-of-line, a line of exactly one character dispatches
+// it (case-folded), anything longer is ignored whole. The
+// configurator's mood buttons send letter + newline (updated with
+// this change; letter+newline also worked on old firmware, where
+// the newline was a no-op), and typing a letter + Enter in a
+// terminal works the same. A bare letter with no newline waits -
+// it is not a line yet. SRPK magic bytes never reach here (the
+// watcher holds/consumes them); a broken magic match replays its
+// prefix through here, where it simply lengthens the line, so
+// "SRx" can't fire either - while "S" + Enter replays 'S' then the
+// newline and fires Smug, as typed.
 void serialCommandByte(uint8_t b) {
-  char c = (char)b;
-  if (c >= 'A' && c <= 'Z') c += 32;  // accept capitals too
-  onSerialCommand(c);
+  static int lineLen = 0;    // non-newline bytes on the current line
+  static char pending = 0;   // the line's sole byte, while lineLen == 1
+  if (b == '\n' || b == '\r') {
+    if (lineLen == 1) {
+      char c = pending;
+      if (c >= 'A' && c <= 'Z') c += 32;  // accept capitals too
+      onSerialCommand(c);
+    }
+    lineLen = 0;
+    pending = 0;
+    return;
+  }
+  lineLen++;
+  if (lineLen == 1) pending = (char)b;
+  // lineLen > 1: a sentence, not a command - swallowed whole.
 }
 
 // ---------------------------------------------------------------------
@@ -814,8 +845,10 @@ void serialCommandByte(uint8_t b) {
 //      streaming (ThemePack::receiving()) every byte goes straight
 //      to the watcher, '>' and newlines included: pack payloads are
 //      binary and are never mistaken for provisioning.
-//   3. Everything else goes through the theme-pack watcher exactly
-//      as in v2, landing in serialCommandByte() above.
+//   3. Everything else goes through the theme-pack watcher,
+//      landing in serialCommandByte() above, which since v3.4.30
+//      only dispatches a letter that was alone on its line (see
+//      there - ModemManager AT probes must not emote).
 //  A pack upload begins with the SRPK magic at a line start; its
 //  first byte is 'S', never '>', so the two never collide.
 // ---------------------------------------------------------------------

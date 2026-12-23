@@ -38,8 +38,9 @@
 //  [x] label updates without leaving Settings.
 //
 //  WI-FI page: a read-only report (Marcus's spec) - connected
-//  SSID, assigned IP, the MAC's last six hex digits (the part a
-//  router's client table is searched by), and relay state. No
+//  SSID, assigned IP, the full MAC (v3.4.30, Marcus Dec 22: no
+//  "MAC end" label - the format makes it obvious, and dropping
+//  the label leaves room for all six octets), and relay state. No
 //  on-device provisioning; that stays on serial (petlink.h).
 //  Not-connected is a normal state here, not an error: SSID/IP
 //  show dashes and the relay line says why. The MAC comes from
@@ -225,19 +226,23 @@ inline void drawWifiPage(TFT_eSPI& t) {
   String ip = joined ? WiFi.localIP().toString() : String("-");
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  char macTail[12];
-  snprintf(macTail, sizeof(macTail), "%02X:%02X:%02X",
-           mac[3], mac[4], mac[5]);
+  char macFull[18];
+  snprintf(macFull, sizeof(macFull), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
   // One line per fact, font 2 shrinking to font 1 when a long
   // SSID needs it (the menu list's rule). SSIDs past even that
   // truncate with ".." rather than painting over the panel edge.
-  const char* labels[4] = {"SSID", "IP", "MAC end", "Relay"};
-  String values[4] = {ssid, ip, String(macTail), String(relayStateText())};
+  const char* labels[4] = {"SSID", "IP", "", "Relay"};
+  String values[4] = {ssid, ip, String(macFull), String(relayStateText())};
   for (int i = 0; i < 4; i++) {
-    String line = String(labels[i]) + "  " + values[i];
+    String line = labels[i][0] ? String(labels[i]) + "  " + values[i]
+                               : values[i];  // MAC: no label (above)
     int font = (t.textWidth(line, 2) <= panelW - 12) ? 2 : 1;
-    while (line.length() > 4 && t.textWidth(line, font) > panelW - 12)
+    // Never truncate the MAC (i == 2): a chopped address is worse
+    // than a tight one, and font 1 fits all 17 chars in the panel.
+    while (i != 2 && line.length() > 4 &&
+           t.textWidth(line, font) > panelW - 12)
       line.remove(line.length() - 1);
     t.setTextColor(t.color565(140, 200, 255), panelBg);
     t.drawString(line, 64, panelY + 40 + i * 18, font);

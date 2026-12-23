@@ -291,6 +291,40 @@ read as ~49 days idle, so motion itself triggered sleep. Fixed
 with a signed difference clamped at zero. Debug flag (serial 'd')
 logs each mood change with ms-from-boot, idle age, and caller.
 
+## What's new in v3.4.30 — field-test fixes (in-laws edition)
+
+Built Dec 22, 2026, after the first away-from-home test: she joined
+the in-laws' Wi-Fi, authenticated to the relay, and sang Jingle
+Bells on a postcard. Four fixes from that evening, all Marcus's:
+
+- **Wi-Fi page shows the full MAC** (Settings > Wi-Fi), no "MAC
+  end" label — the format makes it obvious, and dropping the label
+  leaves room for all six octets.
+- **Serial command letters must arrive alone on their line.**
+  Per-byte dispatch meant any stray text on the port was read as
+  feelings: ModemManager probing the new ttyACM with AT commands
+  fired Worried/Smug/Excited/Thinking and toggled debug. Now a
+  line of exactly one character dispatches it; anything longer is
+  ignored whole. The configurator's mood/IMU/help buttons send
+  letter + newline to match (also fine on older firmware, where
+  the newline was a no-op); in a terminal, type the letter then
+  Enter. `>` provisioning lines and SRPK pack uploads unchanged.
+- **The postcard jingle is saved with the gallery card** (header
+  version 2; v1 cards still read, they just have no tune). Card
+  options gain **Replay jingle** when the card has one, honoring
+  Settings > Mute like arrival playback.
+- **Gallery viewer shows the card clean** — no caption bar over
+  the art. Card options are now Details / Replay jingle (when
+  present) / Delete / Back / Exit; **Details** is a popup panel
+  over the card with caption, source, date, and position, any
+  button back to the card.
+
+Compile-verified on both panel envs (`s3minipro_st7789_core40`,
+`s3minipro_gc9a01`); **not yet hardware-tested.** App-only twin:
+`sera-vice-v3.4.30-st7789-app.bin` (1,596,464 bytes) at 0x10000 —
+prefer that on a provisioned unit; gallery cards (v1 and v2
+headers), pack, and NVS all survive.
+
 ## What's new in v3.4.29 — Settings submenu, Back/Exit everywhere
 
 Built Dec 22, 2026, at Marcus's direction. The flat menu becomes
@@ -772,3 +806,4 @@ section) works with any of these:
   carries the cross-reference and fit caveats.
 - **Official Muse Gadget path:** `../muse-gadget/` — exploration of Meta's
   muse-gadget-sdk firmware for this same board (Nov 5).
+
