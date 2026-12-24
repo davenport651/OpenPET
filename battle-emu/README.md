@@ -5,6 +5,13 @@ one real device on the bench. (Last verified 2026-12-23 against
 firmware v3.4.30; the encounter protocol is unchanged since the
 core-4.0 BLE migration, and `resolveBattle()` is still a stub.)
 
+**Scope (Marcus, Dec 23, 2026):** this emulator is a bench test tool
+for us, not a product. The eventual product shape is an *agent battle
+system for PC* — an agent (e.g. DavForge, whose PC has a Bluetooth
+chip onboard) inhabiting a software pet that battles real devices
+over BLE. That future system grows out of this protocol work; this
+emulator itself stays a test harness.
+
 `pet_battle_emu.py` plays the device side of the encounter protocol
 in `../firmware-s3minipro/src/battle.h`: it advertises the OpenPET
 battle service, holds an info block (id + battle stats) in a GATT
