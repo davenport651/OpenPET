@@ -1,5 +1,17 @@
 # OpenPET Configurator — design note (filed 2026-12-04; BUILD ORDERED by Marcus 2026-12-05 — first in the roadmap, ahead of the local battle system; storage/partition visualizer panel added to scope per his Dec 5 spec)
 
+**Status Dec 23, 2026: built and in daily use** (`tools/configurator.py`).
+Landed since this note was filed: tabs + live storage bar + plugin
+checkbox panel + full-vs-app guard (Dec 10), Security tab +
+provisioning ceremony + Read-from-PET config read-back (Dec 17, see
+bottom), venv launcher `tools/run-configurator.sh` with dialout
+guidance (`afcfb47`) and esptool added to `tools/requirements.txt`
+(`d86fa61`, Dec 22 fresh-laptop gap). Still NOT built: plugin compile
+integration (the checkbox panel projects size only), theme-pack
+viewer/editor, tunables editor. Next-step sequencing for the project
+overall is Marcus's Dec 22 ruling (extract battles + plugin system,
+then alarm) — the ROM builder rides that work.
+
 ## The idea
 
 A single Python desktop tool for Windows and Linux that replaces
@@ -26,7 +38,11 @@ OpenPET setup and maintenance:
 
 ## The bare-minimum rule (Marcus, 2026-12-04)
 
-- **One real dependency: pyserial.** Stdlib has no serial; pyserial
+- **One real dependency: pyserial.** *(Dec 2026 reality:
+  `tools/requirements.txt` is pyserial + esptool — esptool joined
+  Dec 22 because the flash tab needs it on a fresh laptop; the venv
+  launcher installs both. `websockets` remains optional, for the
+  relay test button only.)* Stdlib has no serial; pyserial
   is the standard, and its list_ports also solves Windows COMx vs
   Linux ttyACM enumeration in one place.
 - **UI: stdlib tkinter.** Ships with Python on Windows; on Linux it
@@ -65,9 +81,10 @@ URL and pack paths are fields/defaults, not constants.
 
 Independent of v3.3. Could be built any bench evening; the monitor
 + provisioning + pack + ROM pieces are useful immediately against
-v3.2.1 firmware. No build ordered yet — filed Dec 4, 2026 after the
-v3.2/v3.2.1 double-rebuild afternoon made the serial workflow's
-friction undeniable.
+v3.2.1 firmware. *(Historical: build was ordered Dec 5, 2026 and it
+has been built and extended since — see status at top.)* Filed
+Dec 4, 2026 after the v3.2/v3.2.1 double-rebuild afternoon made the
+serial workflow's friction undeniable.
 
 ## v2 notes (Marcus, 2026-12-05 — noted, NOT to build now)
 
@@ -97,7 +114,11 @@ friction undeniable.
   viewer shows the postcard slots too: the current postcard when one
   is loaded, an empty/glyph tile when none is. Postcards are
   volatile by design — a postcard is a note left on the fridge,
-  not a new face in the pack.
+  not a new face in the pack. *(Update Dec 22: postcards now also
+  auto-save to the on-device Gallery — 16-card ring at 0x300000,
+  v3.4.27, with stored jingles + Replay v3.4.30 — so "volatile"
+  describes the pack slot, not the card's only copy. The pack
+  viewer/editor itself is still unbuilt.)*
 - Marcus's words for the editor's point: he has been suggesting
   graphics "completely blind" to their size — the viewer/editor pair
   plus the v1 storage bar close that loop.
@@ -279,3 +300,17 @@ device id, device name, and the device-key field (`******`
 when set, like the Wi-Fi password placeholder); the reply is
 parsed atomically on the trailing relay line and tolerates
 pre-v3.4.24 firmware with no approval_secret line.
+
+## Launcher + fresh-machine path (built Dec 22–23, 2026)
+
+`tools/run-configurator.sh` creates/uses a local venv
+(`--system-site-packages` so system tkinter is visible) and installs
+`tools/requirements.txt` (pyserial + esptool) on first run — the
+Dec 22 in-laws trip found a fresh laptop missing both. Dialout-group
+guidance for serial-port permission is in the launcher/tooling
+(`afcfb47`). Config read-back status, for the record: **partial but
+real** — one "Read from PET" button fills Wi-Fi SSIDs (passwords
+never shown; placeholder sentinel withheld on send), relay URL,
+device id/name, and key set/not-set from `>link_status`
+(`e7d8b5c`/`6441102`, verified in `tools/configurator.py`). Secrets
+themselves are never read back, by design.

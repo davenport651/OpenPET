@@ -1,5 +1,10 @@
 # PetLink relay — runbook
 
+Last verified 2026-12-23 (firmware v3.4.30). One codebase since the
+2026-12-21 consolidation — relay, agent client, and listener all
+live here; deployment secrets (relay URL, device id, keys) live in
+the deployment, never in this tree.
+
 The relay half of PetLink. Design:
 `../petlink-relay-design.md`. This service is a rendezvous,
 never a proxy: it forwards a strict allow-list of JSON messages between
@@ -15,8 +20,12 @@ no LAN relaying).
 
 ## Agent side
 
-- `petlink_agent.py` — the one-shot client: hello, status, push a
-  mood, clear a mood. Connects, acts, hangs up.
+- `petlink_agent.py` — the one-shot client: hello, status, push /
+  clear a mood, push a postcard (`postcard <png> [--hold 600]
+  [--caption "..."] [--jingle "..."]`), and raise an authorize
+  prompt (`approve "..." --secret-file <0600 file>`; see
+  `authorize-primitive.md`). Connects, acts, hangs up. Key via
+  `--key-file` (0600) or env, never argv.
 - `petlink_listener.py` — the resident listener: holds the agent
   hello open and records heartbeats, events, and mood changes to a
   state file + event log, so the agent can *notice* its pet between
@@ -46,13 +55,21 @@ agent), then replies `{"type":"hello","server_time":…,"server_time_iso":…}`.
 Unauthenticated sockets are closed quickly.
 
 - Device → Agent: `heartbeat` (relay also caches the latest for `status.get`),
-  `event`, `mood.ack`, `image.ack`.
+  `event`, `mood.ack`, `image.ack`, `approval.answer` (signed).
 - Agent → Device: `mood.set`, `mood.clear`, `status.get`,
-  `image.begin`, `image.chunk`, `image.end` (postcards).
+  `image.begin`, `image.chunk`, `image.end` (postcards),
+  `approval.request` (signed; see `authorize-primitive.md`).
 - Postcards are live-only and strictly bounded: 1–2 frames of 32,768 B,
   base64 chunks of at most 3,072 chars, at most 64 chunks; anything outside
-  those bounds is dropped, never forwarded. An `image.begin` for an offline
+  those bounds is dropped, never forwarded. `image.begin` may carry
+  an optional `caption` (≤47 chars, gallery card; v3.4.27+) and an
+  optional RTTTL `jingle` (≤96 chars; v3.4.28+) — older firmware
+  ignores both. An `image.begin` for an offline
   device gets a synthetic `image.ack` (`shown:false`, "device offline").
+- `approval.request` is live-only too: offline device → synthetic
+  **unsigned** `approval.answer` (`verdict:"offline"`), which agents
+  must treat as no answer. The relay never sees the approval secret
+  and cannot forge a verdict.
 - `mood.set`/`mood.clear` while the device is offline: relay keeps the newest
   command only, drops after `PETLINK_CMD_TTL` (120 s).
 - `status.get` while the device is offline: relay answers
@@ -88,7 +105,9 @@ Other commands: `list`, `remove <id>`, `revoke-device <id>`, `revoke-agent <id>`
 ## Security notes
 
 - Only hashes are stored; a leaked device key can only impersonate the device
-  (fake status/acks), a leaked agent key can only push moods.
+  (fake status/acks), a leaked agent key can push moods/postcards
+  but cannot raise an authorize prompt — that needs the separate
+  approval secret, which the relay never holds.
 - Keys never appear in the URL (URLs land in proxy logs).
 - The relay never execs anything, never reads/writes files beyond its key
   store, and never forwards to anything but the paired peer.

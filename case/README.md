@@ -2,10 +2,16 @@
 
 Marcus feedback on v1 (Dec 22, 2026): "purely logical engineered,
 not human friendly lol" — tall brick, screen lost in the lower
-half, blank forehead, keychain loop in the face plane. v1.1 is the
-approved fix list. **Prototype phase: render-proven, not yet
-printed, several dimensions estimated** (same UNVERIFIED flags as
-v1, below).
+half, blank forehead, keychain loop in the face plane. v1 is
+**rejected** (kept alongside for reference); v1.1 (`d5b67cb`) is the
+approved fix list and Marcus approved its renders. **Prototype
+phase: render-proven, not yet printed, several dimensions
+estimated** (same UNVERIFIED flags as v1, below) — **caliper
+verification pending; not print-ready until the assumed dims
+(screen window ~20.5 mm, LED/USB-C/reset positions, charge module
+~33×23×10 mm) are measured.** This v1.1 brick is the Release 1
+case; the cone in `cone-concept-v5.md` (filed Dec 23) is a v5/v10
+someday sidetrack, concept model only.
 
 ![front](preview-v1.1-front.jpg)
 ![exploded back](preview-v1.1-exploded.jpg)
@@ -182,4 +188,5 @@ All three verified manifold (0 non-manifold edges).
 7. Reset button x position from board left edge.
 
 Each maps to one named parameter at the top of
-`openpet-case-v1.scad` — measure, edit, re-render.
+`openpet-case-v1.1.scad` (same names in v1) — measure, edit,
+re-render. Still pending as of Dec 23, 2026.

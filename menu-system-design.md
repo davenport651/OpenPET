@@ -2,11 +2,38 @@
 
 **Status: BUILT in firmware v3.4.0, 2026-12-10, at Marcus's
 direction** ("build that one for real while I'm working"). About page
-added v3.4.4 (same day, Marcus's spec). Host-built
-and compile-verified only — hardware verification is Marcus's flash
-session, as with every release. Design proposed by Marcus
+added v3.4.4 (same day, Marcus's spec). Design proposed by Marcus
 2026-12-10; details below are the as-built record, so the next
-person can pick this up without re-deriving anything.
+person can pick this up without re-deriving anything. It has since
+been hardware-used daily (through v3.4.30, Dec 23, 2026) — the
+"not verified without hardware" list at the bottom is historical.
+
+## Update v3.4.27–v3.4.30 (Dec 22–23, 2026) — read this first
+
+The flat list below grew into two lists; where they conflict, this
+section wins (canonical notes: the MENU BUILDER NOTES at the top of
+`firmware-s3minipro/src/menu.h`):
+
+- **Main:** Battle! / Gallery / Settings / Exit. **Settings:**
+  Brightness (PWM GPIO33, 25–100%, NVS) / Mute (now persisted) /
+  Wi-Fi (SSID, IP, full MAC as of v3.4.30, relay) / About / Back /
+  Exit. (v3.4.29, `622e08a`; Gallery itself v3.4.27, `3b6868e`.)
+- **"Cancel" is gone** (Marcus, Dec 22). **Back** = up one level,
+  **Exit** = out to her face, from any depth; all menus vertical
+  with the exits last, core-owned so entries can't displace them.
+  Gallery card options use the same pair (Details / Replay jingle /
+  Delete / Back / Exit as of v3.4.30).
+- **Plugin menu homes** (Marcus, Dec 21; landed v3.4.29):
+  `Menu::addEntry` = main menu (things you DO),
+  `Menu::addSettingsEntry` = Settings (things you CONFIGURE or
+  inspect). This is the plugin seam — the plugin system itself is
+  **not implemented yet** (next step per Marcus Dec 22: extract
+  battles + implement it, then alarm as first new module).
+- Entry flavours gained `stayOpen` (action + stay in list, e.g. the
+  Mute toggle) and `pageButton` (interactive pages claiming
+  Left/Right, e.g. Brightness; OK = Back). Visible rows: 6.
+- The authorize prompt (v3.4.24) now uses `Menu::preempt()` for
+  real; the dead mood still doesn't exist and will call it when built.
 
 ## The idea (Marcus, 2026-12-10)
 
@@ -56,7 +83,9 @@ launcher. This is that launcher, built before the uses arrive.
   buttons in v1. Navigation presses are consumed by the menu —
   **no PetLink button events, no feedback dots** while it is open.
 - **Cancel** is always the last entry and is owned by the menu
-  core, so plugin entries can never displace it.
+  core, so plugin entries can never displace it. *(Superseded
+  v3.4.29: Cancel retired; core-owned tails are Settings/Exit on
+  main, Back/Exit in Settings — see update above.)*
 - **Idle timeout ~10 s** closes the menu back to the face. Menu
   activity counts as activity for the sleep timer.
 - **Activation order:** the menu closes and the face repaints
@@ -64,8 +93,8 @@ launcher. This is that launcher, built before the uses arrive.
   own screen (battle search's Thinking face) paints over cleanly,
   and one that draws nothing leaves a correct face behind. A held
   OK after activation does not reopen the menu; release first.
-- **About page (v3.4.4):** the list reads Battle! / About /
-  Cancel. About is a *page entry*: activation keeps the menu open
+- **About page (v3.4.4):** the list then read Battle! / About /
+  Cancel *(About now lives in Settings; see update above)*. About is a *page entry*: activation keeps the menu open
   and swaps the panel for a card showing the boot splash text
   (OpenPET / device name / version / panel / IMU) over the same
   dimmed face. **Any button returns to the list** with the
@@ -88,10 +117,9 @@ While open, the menu is the **topmost local UI**:
   running anything, for a higher-priority screen taking over. The
   battle sprite script uses it today (a partner found while the
   menu is open over the Thinking face closes the menu and the
-  battle owns the screen). Approval mode
-  (`approval-token-design.md`) and the dead mood
-  (`dead-mood-design.md`) will call the same point when they land;
-  neither is built yet. The menu also refuses to open mid-battle.
+  battle owns the screen). The authorize prompt (v3.4.24) calls the
+  same point today; the dead mood (`dead-mood-design.md`, not built)
+  will when it lands. The menu also refuses to open mid-battle.
 - Status-badge repaints (link icon, BT pulse) stand down while the
   menu is open; close repaints everything.
 
@@ -112,9 +140,11 @@ struct Entry {
 };
 bool addEntry(const Entry& e);
 bool addEntry(const char* label, void (*action)());  // common case
+bool addSettingsEntry(const Entry& e);  // v3.4.29: Settings home
 ```
 
-- Table holds 8 plugin entries; Cancel is extra. Overflow drops
+- Each list's table holds 8 registered entries; the core tails
+  (Settings/Exit, Back/Exit) are extra. Overflow drops
   the entry with a Serial log line rather than corrupting the list.
 - This is the seam the plugin system (`plugin-system-design.md`)
   plugs into: a compiled-in module declares its menu entry the
@@ -179,7 +209,7 @@ bool addEntry(const char* label, void (*action)());  // common case
 5. Scrolling window (5 rows) implemented now, same reason: entry
    count will grow and the renderer shouldn't need a rewrite then.
 
-## Not verified without hardware
+## Not verified without hardware (historical, Dec 10 — since hardware-used)
 
 - Dimmed-background colours (byte-order reasoning is from the
   TFT_eSPI source in libdeps; if wrong, the background will look

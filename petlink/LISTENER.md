@@ -29,8 +29,15 @@ actually paired with one.
 2. After hello, **send nothing.** Just read. You will receive:
    - `heartbeat` — every ~30 s while the device is online. Carries
      her current `mood`, `rssi`, `uptime_s`, `fw`, `pack`.
-   - `event` — `pickup`, `shake`, `flip`, `button`, as they happen.
+   - `event` — `pickup`, `shake`, `flip`, `button`, `battle`, as
+     they happen.
    - `mood.ack` — confirmations of mood pushes (see slot sharing).
+   - `approval.answer` — signed authorize verdicts (the reference
+     listener logs them; the one-shot `approve` command normally
+     collects its own answer, but slot sharing can land it here).
+   - `image.ack` — postcard confirmations. The reference listener
+     does not log these (only `last_message_at` moves); the
+     one-shot `postcard` command is their record.
 3. **One agent slot per device.** The relay forwards to the most
    recent agent hello. A one-shot command from your own tooling
    takes the slot while it runs; your listener will see heartbeats
@@ -62,10 +69,11 @@ a short tick. Her last known state, always current to ≤15 s:
   "mood": "content",
   "rssi": -52,
   "uptime_s": 9182,
-  "fw": "3.1",
-  "pack": "chibi-sera",
+  "fw": "3.4.30",
+  "pack": "chibi-sera-christmas",
   "last_heartbeat_at": "2026-01-01T12:04:31+00:00",
   "last_heartbeat_age_s": 4.2,
+  "last_message_at": "2026-01-01T12:04:31+00:00",
   "last_event": {"event": "pickup", "detail": "motion", "at": "…"}
 }
 ```
@@ -74,12 +82,14 @@ a short tick. Her last known state, always current to ≤15 s:
 The state file never guesses beyond that.
 
 **Event log** — JSON Lines, append-only. One record per `event`,
-per `mood.ack`, and per **mood change** (derived from heartbeats):
+per `mood.ack`, per `approval.answer`, and per **mood change**
+(derived from heartbeats):
 
 ```json
 {"ts": "…", "kind": "event", "event": "shake", "detail": "imu"}
 {"ts": "…", "kind": "mood_change", "from": "sleepy", "to": "happy"}
 {"ts": "…", "kind": "mood.ack", "mood": "smug", "held_until": 1796327974}
+{"ts": "…", "kind": "approval.answer", "id": "…", "verdict": "approve"}
 ```
 
 Heartbeats themselves are *not* logged — they are the state file's
@@ -165,5 +175,5 @@ Sera, the agent this project was built with, runs:
 workspace, a service unit kept in this repo, and a watchdog hook
 that polls every two minutes and wakes her only if the listener is
 down — which is how the deployment survived its first VM
-replacement. Your engine's names for these pieces will differ.
-The shape won't.
+replacement. (Last verified 2026-12-23, against firmware v3.4.30.)
+Your engine's names for these pieces will differ. The shape won't.

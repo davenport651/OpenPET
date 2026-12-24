@@ -4,6 +4,12 @@ Set by Marcus, 2026-12-10. Standing discipline: every OpenPET discussion,
 Sera asks "does this get us closer to Release 1, or is this a sidetrack?"
 Sidetracks get filed as notes, not built, unless Marcus explicitly overrides.
 
+**Status as of Dec 23, 2026: firmware v3.4.30 (`93fb843`).** The core
+loop is proven end-to-end (authorize, postcards, gallery, settings,
+relay, foreign Wi-Fi — Dec 22 field test at the in-laws'); what remains
+is listed under "Still remaining" at the bottom. Marcus, Dec 22: "almost
+complete… basically just cleanup," plus agent→device sync (R1.5).
+
 "Done" (Marcus): finished with the fun part, then finish the tools and
 documentation for a public release — Facebook AI-agent groups (Hermes Agent,
 OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
@@ -15,37 +21,80 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    hardening, menu preemption, timeout = deny. Shared foundation: naming
    ceremony, battle queue, and approval token all stand on it.
    (approval-token-design.md)
+   **LANDED:** v3.4.24 (`108772e`); proven local + through the relay,
+   HMAC YES/NO, Dec 21; again on foreign Wi-Fi Dec 22. Local serial
+   test + configurator provisioning ceremony v3.4.25 (`0cb5949`).
 2. **Name + authorize pathway through the relay** — agent proposes a friendly
    name, human confirms/denies on the PET (naming ceremony = authorize/deny
    tutorial), name cached on device. (identity-and-pairing-design.md)
+   **NOT DONE:** the authorize pathway it stands on is proven (above);
+   the naming ceremony itself is not built.
 3. **Postcards + agent text cards** — postcard images end-to-end (needs home
    relay deploy), text cards over dimmed mood/postcard ("Task Complete",
    weather), multipage with back/forward buttons (menu sub-screen seam,
    built v3.4.4). Postcard sound sets ride along (buzzer-gated).
    (petlink/image-push-design.md)
+   **PARTLY LANDED:** postcards end-to-end (home relay deployed;
+   slot-erase alignment fix v3.4.26 `b03b422`), postcard jingles
+   v3.4.28 (`156a4e9`), Gallery v3.4.27 (`3b6868e`: 16-card ring at
+   0x300000, auto-save, viewer, delete; battle deposit API designed,
+   not wired; stream-back not built), gallery header v2 stored jingle
+   + Replay + Details popup v3.4.30 (`93fb843`; Replay confirmed by
+   Marcus Dec 23 — "works GREAT"; Details built, not yet explicitly
+   confirmed). **Agent text cards, multipage: NOT DONE.**
 4. **Finished battles** — smaller sprites exchanged over BLE, moving back and
    forth, deterministic resolver, human-timescale queue (needs authorize
    structure). (battle-sprite-exchange-design.md)
+   **PARTLY LANDED:** repeat battles clean, coin-flip role resolver
+   kept. **Sprite exchange + human-timescale queue: NOT DONE** — next
+   step is extracting battles into the plugin system (below).
 5. **Dead mood** — IN (Marcus, 2026-12-10): device-local only, never
    agent-pushable; the only way the PET shows whether the agent side of the
-   link is up or down. (dead-mood-design.md)
+   link is up or down. (dead-mood-design.md) **NOT BUILT** — design only.
 6. **Alarm clock** — IN as a plugin (see below). Agent-scheduled wake with
    escalating chirp/tune until button press. (petlink/wake-and-signal-design.md)
-7. **New case** — battery (18650) + piezo buzzer + charge module, parametric
+   **NOT BUILT** — first new plugin module once the plugin system exists.
+7. **New case** — battery + piezo buzzer + charge module, parametric
    OpenSCAD re-author. Firmware side: battery icon, brightness PWM.
    (battery-and-case-design.md, case-stl-research.md)
+   **PARTLY LANDED:** case v1.1 (`d5b67cb`) — landscape brick
+   64.1×47.3×32 mm, horizontal **18500** default cell (parametric
+   cradle; 18650/17350 by parameter), push-fit shell+back+3 pill
+   buttons, 6° lean-back, keychain lug on the top edge; Marcus
+   approved the renders. Caliper verification of assumed dims
+   (screen window ~20.5 mm, LED/USB-C/reset positions, charge module
+   ~33×23×10 mm) is **PENDING — not print-ready until verified**.
+   (Case v1, the tall brick, was rejected by Marcus as not
+   human-friendly and is kept alongside.) Brightness PWM landed
+   v3.4.29 (`622e08a`, Settings submenu); battery icon NOT built.
+   The cone concept (`case/cone-concept-v5.md`, filed Dec 23) is a
+   v5/v10 sidetrack, not the Release 1 case.
 
 ### Plugin system exemplars (Marcus, 2026-12-10)
 **Alarm Clock and Battles are the reference examples** of how the plugin
 system works, for other agents to build on. When building them: heavy
 documentation describing what each part does, written so another agent can
 follow the pattern. (plugin-system-design.md)
+**Plugin system NOT implemented.** Landed so far is only its menu
+seam: plugin menu homes `Menu::addEntry` / `Menu::addSettingsEntry`
+(v3.4.29, `622e08a`). Marcus's Dec 22 sequencing: extract battles +
+implement the plugin system, then alarm as the first new module.
+No Battle Chips in Release 1. Agent-pushed config / pack push over
+PetLink is **R1.5**, not Release 1 (see
+pack-format-v2-overlay-design.md — filed Dec 22, undecided pending
+pack size with dead mood + battle sprites).
 
 ### Tools + documentation for public release
-- Home relay deploy (prerequisite for postcards/naming/authorize) — Marcus,
-  `git pull` + `docker compose up -d` in /srv/server-tweaks/seralink.
-- Configurator: tabs/storage/guard done Dec 10; config read-back from PET
-  still to build; plugin compile integration (ROM builder) for release.
+- Home relay deploy (prerequisite for postcards/naming/authorize) —
+  **DONE** (postcards/authorize proven through it Dec 21–22).
+- Configurator: tabs/storage/guard done Dec 10; Security tab +
+  provisioning ceremony Dec 17; config read-back from PET **landed**
+  (one "Read from PET" button — Wi-Fi SSIDs, relay URL, device
+  id/name, key set/not-set; `e7d8b5c`/`6441102`); venv launcher
+  (`tools/run-configurator.sh`, requirements incl. pyserial+esptool,
+  dialout guidance) Dec 22–23. Plugin compile integration (ROM
+  builder) still to build for release — the checkbox panel projects
+  size only, it does not compile.
 - Pairing/first-run flow (identity-and-pairing-design.md open decisions).
 - Docs a stranger (or stranger's agent) can follow: GETTING_STARTED, plugin
   authoring guide from the two exemplars, relay setup (agent-first).
@@ -54,6 +103,9 @@ follow the pattern. (plugin-system-design.md)
 Relay deploy (Marcus) → authorize primitive → naming ceremony →
 postcards + text cards → battle sprite exchange → case/buzzer/battery →
 tools/docs polish → public release.
+(Superseded in part by events — see the Dec 23 ledger below. Current
+next step, Marcus Dec 22: extract battles + implement the plugin
+system, then alarm as first new module.)
 
 ## Already landed toward Release 1 (Dec 10, 2026)
 Menu system + sub-screen seam (v3.4.0/v3.4.4), battle write/dedup fixes
@@ -93,3 +145,25 @@ research.
   battle plink/bump, menu Mute, debug timestamps, sleep rules
   (agent push or 5-min idle; unsigned-underflow backwards-sleep
   bug fixed v3.4.16).
+
+## Landed Dec 12–23, 2026 (ledger update)
+- Authorize primitive v3.4.24 (`108772e`); local serial test +
+  configurator provisioning v3.4.25 (`0cb5949`); HMAC YES/NO proven
+  local + relay Dec 21, foreign network Dec 22.
+- Postcards: alignment fix v3.4.26 (`b03b422`); Gallery v3.4.27
+  (`3b6868e`, 16-card ring at 0x300000; battle deposit API designed,
+  not wired; stream-back not built); jingles v3.4.28 (`156a4e9`).
+- Settings submenu + Back/Exit semantics + plugin menu homes +
+  brightness PWM + persisted mute v3.4.29 (`622e08a`).
+- v3.4.30 (`93fb843`): full MAC on the Wi-Fi page, lone-letter serial
+  commands, gallery header v2 stored jingle + Replay (Marcus
+  confirmed Dec 23) + Details popup (built, not explicitly confirmed).
+- Case v1.1 (`d5b67cb`), renders approved; caliper pass pending.
+- Configurator: Security tab, Read-from-PET read-back, venv launcher.
+
+## Still remaining for Release 1 (Dec 23, 2026)
+Naming ceremony · agent text cards (multipage) · battle sprite
+exchange + human-timescale queue · dead mood · alarm clock · plugin
+system (extract battles first, then alarm) · case caliper
+verification + print · battery icon · plugin ROM builder in the
+configurator · public docs/polish. Agent-pushed config is R1.5.

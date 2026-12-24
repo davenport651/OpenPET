@@ -10,6 +10,15 @@ WebSocket client + provisioning console, and Sera's side of the
 client — both Sera-vice work. The hands-on setup lives in
 `GETTING_STARTED.md`.
 
+> **Update 2026-12-23:** all of the above shipped. Firmware PetLink
+> client + serial provisioning are live (current firmware v3.4.30);
+> postcards, gallery, jingles, and HMAC-signed authorize run over the
+> relay (authorize proven local, relay YES/NO Dec 21, and from a
+> foreign network Dec 22). Relay consolidated Dec 21 to one codebase:
+> DavWeb1 runs the public `petlink/` relay from `/srv/OpenPET/petlink/`,
+> duplicate private relay deleted. This file remains the design
+> rationale; `petlink/README.md` is the operational doc.
+
 ## The pattern we are copying (Muse Gadget, observed live 2026-11-05)
 
 1. The gadget carried an SDK token (`mgst_…`), baked into the build or

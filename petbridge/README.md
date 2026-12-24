@@ -1,18 +1,36 @@
 # PetBridge — the local bridge for OpenPET devices
 
+> **Status: legacy / superseded as the primary transport**
+> (last verified 2026-12-23). PetLink (the relay in `../petlink/`,
+> consolidated to one codebase 2026-12-21) is how the reference
+> deployment talks to its pet now — moods, postcards, authorize,
+> events, acks. PetBridge remains the zero-network, USB-tethered
+> fallback and bench tool described below, and is kept for that.
+>
+> **⚠️ Broken against firmware v3.4.30 as shipped:** v3.4.30 only
+> accepts a serial command letter **alone on its line**
+> (letter + newline), and `petbridge.py` sends the bare letter
+> with no newline — the firmware waits for end-of-line and the
+> mood never fires (the next letter makes the line too long and
+> both are ignored). The one-line fix is appending `"\n"` in
+> `send()`; until that lands, use PetLink or the configurator
+> (`../tools/`, whose mood buttons already send letter + newline)
+> with v3.4.30. Against v3.4.29 and earlier PetBridge works as
+> documented.
+
 **What this is:** PetBridge is OpenPET's local agent channel. It is a
 small Python program that runs on the computer an OpenPET device is
 plugged into, polls a `mood.json` mailbox, and types the matching
 single-letter mood command into the device's USB serial port. No
 firmware change — the firmware already speaks these letters.
 
-PetBridge is developed **in parallel with PetLink** (the WebSocket
+PetBridge was developed **in parallel with PetLink** (the WebSocket
 relay both device and agent dial out to). They are two transports for
 the same idea — an agent asking a device to wear a mood — with
 different reaches: PetBridge works over a USB cable with no network
-at all; PetLink works wherever the device has Wi-Fi. The parity table
-below is the honest scorecard, and closing its gaps is PetBridge's
-roadmap.
+at all; PetLink works wherever the device has Wi-Fi. PetLink has
+since pulled far ahead (postcards/gallery, authorize, Settings);
+the parity table below is the honest scorecard as of 2026-12-23.
 
 *(Renamed from "mood-bridge" on 2026-12-07. The code is unchanged
 apart from names and log strings.)*
@@ -24,8 +42,10 @@ hold **3–6 seconds** each (Happy 3.5, Thinking 5, Excited 3, Smug 4,
 Worried 6, Grumpy 4; only Content and Sleepy are sticky). PetBridge
 is the fix: it **re-sends** the letter every half-hold for as long as
 the mailbox entry is live, so a 10-minute push is ten minutes of
-Thinking, not five seconds of it. Re-sends are silent — a device
-with no buzzer only logs the jingle to serial.
+Thinking, not five seconds of it. Re-sends are silent — since
+v3.4.11 the firmware only plays a mood jingle on an actual mood
+change (the first send may chirp on a buzzer-equipped unit;
+Settings > Mute governs).
 
 **The owner's hands always outrank the agent.** The bridge reads the
 device's serial output, and any `[mood]` line it didn't cause
@@ -99,7 +119,7 @@ the same time. Restart it after.
 - `id`: any string; changing it ends a hands-on yield early, so a
   new push always gets through.
 - No new photos needed for any push — every mood reuses the
-  portraits already in the theme pack (see `themepacks/theme-photo-log.md`).
+  portraits already in the theme pack (see `../themepacks/theme-photo-log.md`).
 
 ## Where the mailbox lives — three stages
 
@@ -111,11 +131,11 @@ the same time. Restart it after.
    committing to it; the bridge polls the raw URL. A mood word isn't
    private, and every push becomes a little public commit trail.
    No bridge rewrite needed — `--mailbox` already takes a URL.
-3. **Network-native, via PetLink.** For an untethered device, the
-   relay protocol (PetLink) is the network path — native holds,
-   acknowledgements, events. PetBridge remains the local sibling:
-   the tethered fallback, the bench tool, and the zero-network
-   option.
+3. **Network-native, via PetLink — this is where the project
+   went.** For an untethered device, the relay protocol (PetLink)
+   is the network path — native holds, acknowledgements, events,
+   postcards, authorize. PetBridge remains the local sibling: the
+   tethered fallback, the bench tool, and the zero-network option.
 
 ## PetBridge and PetLink — who does what
 
@@ -129,16 +149,17 @@ the same time. Restart it after.
 | Delivery acknowledgement | None | `mood.ack` |
 | Works with no network at all | **Yes** | No — device and agent must reach the relay |
 | Works untethered | No — USB cable required | **Yes** — anywhere the device has Wi-Fi |
-| Firmware needed | v2 or later (letters kept working in v3) | v3 or later |
-| Image push, signal/poke, battle variables | Not yet — roadmap | Designed (see `petlink/` design notes), partly pending firmware |
+| Firmware needed | v2–v3.4.29 as shipped; v3.4.30 needs the newline fix above | v3 or later (current: v3.4.30) |
+| Postcards + gallery, authorize prompts | No | **Yes — built and hardware-proven** (v3.4.24–v3.4.30) |
+| Signal/poke, battle variables | No | Designed, not built |
 
-**The parallel-development rule:** a capability that lands on one
-transport gets a design note for the other. PetBridge's next step is
-speaking PetLink's JSON message set over serial — the firmware
-console already reserves `>`-prefixed lines — so a tethered device
-can offer the same acks, status, and events locally that the relay
-offers remotely. The mailbox mode stays: it is the zero-dependency
-path and the bench fallback.
+**The parallel-development rule** (historical): a capability that
+lands on one transport gets a design note for the other. That rule
+has lapsed in practice — postcards and authorize landed on PetLink
+only. Speaking PetLink's JSON over serial remains a possible
+PetBridge revival path (the firmware console reserves `>`-prefixed
+lines), but it is **not built and not scheduled**; the mailbox mode
+stays as the zero-dependency bench fallback.
 
 ## What was verified (2026-11-06, pre-rename code)
 

@@ -1,7 +1,9 @@
 # PET Battle emulator
 
 A software second pet, for testing the battle encounter with only
-one real device on the bench.
+one real device on the bench. (Last verified 2026-12-23 against
+firmware v3.4.30; the encounter protocol is unchanged since the
+core-4.0 BLE migration, and `resolveBattle()` is still a stub.)
 
 `pet_battle_emu.py` plays the device side of the encounter protocol
 in `../firmware-s3minipro/src/battle.h`: it advertises the OpenPET
@@ -20,6 +22,9 @@ her screen against the terminal.
 ```
 
 (`bleak`/`bless` are PyPI packages — apt's `bliss` is unrelated.
+The code handles **bless ≥ 0.3**, whose BlueZ `add_new_*` calls are
+coroutines; `requirements.txt` does not pin a floor yet, so a
+fresh install gets current bless, which is what was tested.
 By hand: `python3 -m venv .venv && .venv/bin/pip install -r
 requirements.txt`, then `.venv/bin/python pet_battle_emu.py`.)
 
@@ -32,7 +37,9 @@ run with `sudo`, or make sure your user is in the `bluetooth` group
 and the bluetooth service is up.
 
 **"No adapter named hci0 found" with a working adapter** (field case
-Dec 22, 2026, 10-year-old MacBook / Broadcom BT 4.0): bless only
+Dec 22, 2026, the reference 10-year-old MacBook / Broadcom BT 4.0 —
+`btmgmt` shows no `le` support there, so that machine simply cannot
+host the emulator; use the bench PC at home): bless only
 counts adapters exposing `org.bluez.GattManager1`. Check with
 `busctl --system introspect org.bluez /org/bluez/hci0 | grep -Ei
 'GattManager|LEAdvertising'`. Empty output means BlueZ isn't
@@ -71,9 +78,10 @@ rarely needed on Windows either.
 
 1. Start the emu. It advertises and scans for up to 90 s
    (`--timeout` to change).
-2. On the pet, **hold OK ~1 s** to start her battle search. Her
-   search window is 45 s — start hers while the emu is still
-   listening.
+2. On the pet, **hold OK ~1 s to open the menu, then Battle!**
+   (firmware v3.4+; older firmware started the search on the long
+   press itself). Her search window is 45 s — start hers while the
+   emu is still listening.
 3. They find each other, one side dials (the lower Bluetooth
    address — the emu prints which), info blocks swap, and the emu
    narrates the 6.4 s battle: at each phase it prints its own frame

@@ -11,8 +11,10 @@ typed serial incantations. Design: `../configurator-design.md`.
 
 ### Run it
 
-Easiest (Linux/macOS) — creates a local `.venv` on first run and
-installs the one dependency into it, never touching system Python:
+Easiest (Linux/macOS) — creates a local `.venv` on first run
+(`--system-site-packages`, for tkinter) and installs
+`requirements.txt` (pyserial + esptool) into it, never touching
+system Python:
 
 ```
 ./run-configurator.sh
@@ -31,9 +33,14 @@ python3 -m venv --system-site-packages .venv
 
 Requirements:
 
-- **pyserial** — the tool's one real dependency (see
-  `requirements.txt`). Without it the tool still opens and the
-  storage panel works; the serial panels say what's missing.
+- **pyserial** — serial access (see `requirements.txt`). Without
+  it the tool still opens and the storage panel works; the serial
+  panels say what's missing.
+- **websockets** — *optional, and not in `requirements.txt`*: only
+  the Security tab's **Test through relay** needs it, so on a fresh
+  venv that one button reports it missing until you
+  `.venv/bin/pip install websockets`. Everything else works
+  without it.
 - **tkinter** — stdlib. Ships with Python on Windows; on Linux it
   may need the distro package (e.g. `sudo apt install python3-tk`).
 - **esptool** (ROM flashing) — included in `requirements.txt`, so
@@ -56,8 +63,8 @@ sessions — a new terminal is not enough). Verify with `groups`.
 Quick-and-dirty alternative for one session:
 `sudo chmod 666 /dev/ttyACM0` (resets on replug; not a habit).
 
-No build step, no installer: copy the single file onto a bench
-machine and run it.
+No build step, no installer: copy this folder (script, launcher,
+requirements) onto a bench machine and run the launcher.
 
 ### Tabs
 
@@ -71,6 +78,8 @@ tab — ROM file, pack file, plugin checkboxes.
    last port) and the serial monitor: scrolling log + send box;
    the firmware's mood letters (Content/Happy/Thinking/Excited/
    Smug/Worried/Grumpy/Sleepy, plus IMU dump and help) as buttons.
+   Buttons send letter + newline — required since firmware
+   v3.4.30, where a command letter only counts alone on its line.
 2. **Configure** — Wi-Fi networks (up to 4), relay URL and device
    id, sent as the one-shot `>config={...}` JSON the v3.1+
    firmware speaks (extra networks go as `>wifi_add=` /
@@ -133,7 +142,11 @@ tab — ROM file, pack file, plugin checkboxes.
    panel**: base features locked on, modules (Battles, Alarm
    clock, Approval token) as checkboxes with size estimates.
    Toggling modules updates the projected app size in the
-   storage bar immediately. **Projection only, for now:**
+   storage bar immediately. Status honesty: Battles and the
+   authorize primitive are already compiled into current firmware
+   (authorize is base-app plumbing, not a plugin), and the alarm
+   clock is designed, not built — the checkboxes do not reflect
+   that yet. **Projection only, for now:**
    selecting modules does not yet compile a custom ROM — the
    ROM builder compile step is coming, and the UI says so;
    flashing writes the selected file unchanged.
@@ -142,6 +155,9 @@ tab — ROM file, pack file, plugin checkboxes.
 horizontal bar — total on the far right, proportional segments
 for the bootloader, partition table, and every row of
 `partitions.csv` (path selectable), gaps shown as unallocated.
+(Note: the gallery ring at 0x300000 is raw flash, not a
+`partitions.csv` row, so the bar shows that megabyte as
+unallocated even though firmware v3.4.27+ uses it.)
 The app segment shows the selected ROM's size as its used
 portion, with the plugin-projected size as a hatched overlay +
 marker; the themepack segment does the same for the selected

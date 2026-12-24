@@ -5,17 +5,21 @@ TFT, the RGB LED breathes her mood color, and the IMU lets her react to
 being greeted, shaken, flipped, and ignored. Mood design is the chart in
 [`../mood-chart.md`](../mood-chart.md); this is the engine that runs it.
 
-**Status — v1: FLASHED AND VERIFIED WORKING on Marcus's board (Nov 5,
-2026).** His board is the **ST7789** panel variant.
-**v2 (theme packs): BUILT Nov 5, host-verified only — not yet flashed**
-(superseded by the Nov 6 hardware confirmation in `../BUILDLOG.md`).
-**v3 (PetLink): BUILT Dec 1, 2026 — compiles clean for BOTH panels;
-merged ST7789 DIO/40 image in this folder. NOT yet flashed: first
-flash + provisioning + first contact are Marcus's bench session.**
-Per Marcus's rule, this folder keeps only working outputs: the v1 image
-`sera-vice-st7789-dio40-full.bin` and the v2 image
-`sera-vice-v2-st7789-dio40-full.bin` — see "Flashing" below for why the
-file names carry DIO/40 and why the other builds were removed.
+**Status — current build v3.4.30** (last verified 2026-12-23), running
+on Marcus's board (the **ST7789** panel variant) in daily use. Build
+it with `~/.platformio/penv/bin/pio run -e s3minipro_st7789_core40`
+from this folder — the non-core40 env is the old-core fallback and
+oversized for current features. Proven on hardware: moods/theme
+packs, PetLink, BLE battles (repeat battles; resolver still a stub),
+authorize (local serial, relay YES/NO HMAC-verified Dec 21, and on a
+foreign network Dec 22), postcards + gallery, postcard jingles, and
+Gallery **Replay jingle** (Marcus, Dec 23: works great). Built but
+not yet explicitly hardware-confirmed: the gallery **Details**
+popup. Designed, not built: plugin loader, naming ceremony, dead
+mood, alarm clock, battle gallery cards, gallery stream-back.
+The version-by-version sections below are the historical record;
+where a later release superseded one, it says so. See "Flashing"
+for why file names carry DIO/40.
 
 ---
 
@@ -30,7 +34,8 @@ file names carry DIO/40 and why the other builds were removed.
 | Buttons | GPIO **0** (left), **47** (OK), **48** (right), active LOW | WEMOS docs + example |
 | RGB LED | WS2812B: data **GPIO8**, power gate **GPIO7** (must be HIGH!) | WEMOS docs |
 | IR LED | transmitter on **GPIO9** (no receiver on the board) | WEMOS docs |
-| IR receiver (future) | **GPIO14 reserved** for a VS1838B OUT pin, 3.3 V only | Marcus's plan; GPIO13 also left spare |
+| IR receiver (future) | **GPIO14 reserved** for a VS1838B OUT pin, 3.3 V only | Marcus's plan |
+| Piezo buzzer | **GPIO13** (added by Marcus; `-DBUZZER_PIN=13` in the ST7789 env, inherited by core40) | hardware-confirmed Dec 11, 2026 |
 
 Sources: the official product page
 <https://www.wemos.cc/en/latest/s3/s3_mini_pro.html>, the official
@@ -61,7 +66,7 @@ the faces can come from, and how the flash is laid out.
 | phy_init | 0x00F000 | 4 KB | radio calibration |
 | factory (app) | 0x010000 | 1,984 KB (0x1F0000) | the firmware — single slot, **no OTA** |
 | **themepack** | **0x200000** | **1 MB** | the installed SRPK theme pack |
-| *(spare)* | 0x300000 | 1 MB | unallocated, reserved |
+| *(gallery, raw)* | 0x300000 | 1 MB | since v3.4.27: 16-card gallery ring (`src/gallery.h`), not a partition-table entry |
 
 Firmware and packs now update independently: the v2 merged image spans
 only 0x0–0x84E00, so flashing new firmware does **not** erase an
@@ -147,9 +152,11 @@ new file, `src/petlink.h`:
   mood; `status.get` is answered with a fresh heartbeat (the relay's
   device allow-list has no status type — the heartbeat *is* the
   status, and the relay caches it). Reconnect backoff 2 s → 60 s.
-  **Local interaction always wins**: any local mood change replaces
-  a pushed mood immediately; a push never counts as activity for
-  her sleep timer.
+  **Local interaction borrows the screen** (layered priority,
+  v3.2, superseding v3's cancel-on-interaction): a local mood
+  outranks a pushed mood only while it lasts, then the push
+  returns until its hold expires; a push never counts as activity
+  for her sleep timer.
 - **Offline = v2.** Unprovisioned or out of range, the link state
   machine idles and the mood engine runs exactly as before.
 - **Known v3 trade-off:** the TLS handshake does not yet pin the
@@ -170,8 +177,9 @@ and the installed pack survive.
 
 ## What v1 does (all still true in v2 and v3)
 
-- **Boot splash** — "SERA / sera-vice v1", which panel build it is,
-  IMU status, and an R-G-B LED sweep (same trick as the factory demo).
+- **Boot splash** — since v3.4.2: "OpenPET", the device name as
+  subtitle, and the version; IMU status and an R-G-B LED sweep
+  (same trick as the factory demo).
 - **All 8 chart moods**, faces drawn with TFT primitives (no art
   assets): Content, Happy, Thinking, Excited, Smug, Worried, Grumpy,
   Sleepy — with blinking, Sleepy's drifting Z's, and Excited twinkles.
@@ -181,14 +189,18 @@ and the installed pack survive.
   dim slow blue (Sleepy). Global dimmer `LED_BRIGHTNESS` in main.cpp —
   a bare WS2812 at full tilt is a desk lamp.
 - **Triggers** (local only):
-  - Left button (GPIO0) → **Happy** greeting
-  - OK / Right buttons (47/48) → cycle **Thinking → Smug → Worried → auto**
+  - Buttons (v3.3+): a press lights a feedback dot and reports a
+    PetLink `button` event; **hold OK ~1 s opens the menu**
+    (Battle! / Gallery / Settings / Exit). The v1 greet/cycle
+    button moods are retired.
   - Shake (several sharp jerks) → **Excited**
   - Flip face-down for ~0.6 s → **Grumpy** (face-up reads accel Z ≈ −1 g
     on this board, per the factory demo; face-down ≈ +1 g)
-  - Still for 3 minutes → **Sleepy**; pick her up → **Happy**
+  - Still for 5 minutes → **Sleepy** (v3.4.13; agent-pushed sleep
+    is the other path); pick her up → **Happy**
   - USB serial at 115200: `c h t e s w g z` force a mood, `i` dumps the
-    IMU, `?` prints help — great for admiring faces from your chair.
+    IMU, `?` prints help — since v3.4.30 each letter must arrive
+    **alone on its line** (letter + Enter).
 - If the IMU doesn't answer at boot, she still runs — buttons and
   serial keep working, motion triggers switch off, splash says so.
 
@@ -197,7 +209,8 @@ and the installed pack survive.
 Built Dec 7, 2026. Everything from v3.2.1 carries over; the theme of
 the release is Marcus's "moods tied to something real":
 
-- **Battle search** (`src/battle.h`): HOLD OK ~1 s and she searches
+- **Battle search** (`src/battle.h`): originally HOLD OK ~1 s
+  (since v3.4: menu → Battle!) and she searches
   for another OpenPET over BLE — Thinking face, Bluetooth glyph
   pulsing top-left. A partner found turns the glyph solid green and
   her mood Excited while the devices exchange info blocks (id +
@@ -240,7 +253,8 @@ Built Dec 10, 2026, at Marcus's direction. Design record:
 
 - **Hold OK ~1 s opens a menu** over a dimmed, desaturated copy of
   her face. Left/right cycle (wrapping), centre activates, ~10 s
-  idle closes it back to the face. **Cancel** is always last.
+  idle closes it back to the face. (**Cancel** was always last;
+  v3.4.29 replaced it with Back/Exit — see that section.)
 - **Battle search moved into the menu** as its first entry
   ("Battle!", default-highlighted; "Stop search" while a search
   runs). The long press no longer toggles the search directly —
@@ -280,8 +294,9 @@ cooldown was considered and ruled unnecessary.
 
 Sound (v3.4.11–14): jingles only on actual mood change; battle
 attack = 1800 Hz plink, defend = 180 Hz bump; menu Mute toggle
-(RAM-only, resets on reboot). Caveat: playJingle blocks with
-delay() per note, briefly pausing the main loop.
+(RAM-only then; persists in NVS since v3.4.29, in Settings).
+playJingle blocked with delay() per note until v3.4.18 made it a
+non-blocking note queue.
 
 Sleep (v3.4.13–16): local sleep only after 5 minutes of real
 idleness or an agent-pushed sleep mood; any mood push bumps her
@@ -320,7 +335,9 @@ Bells on a postcard. Four fixes from that evening, all Marcus's:
   button back to the card.
 
 Compile-verified on both panel envs (`s3minipro_st7789_core40`,
-`s3minipro_gc9a01`); **not yet hardware-tested.** App-only twin:
+`s3minipro_gc9a01`). Hardware status (Dec 23, 2026): Marcus
+confirmed Gallery **Replay jingle works great** on the unit; the
+**Details popup is not yet explicitly confirmed**. App-only twin:
 `sera-vice-v3.4.30-st7789-app.bin` (1,596,464 bytes) at 0x10000 —
 prefer that on a provisioned unit; gallery cards (v1 and v2
 headers), pack, and NVS all survive.
@@ -358,7 +375,9 @@ block at the top of `src/menu.h`, written at Marcus's request
 "in case another agent ever wants to be helpful."
 
 Compile-verified on both panel envs (`s3minipro_st7789_core40`,
-`s3minipro_gc9a01`); **not yet hardware-tested.** App-only twin:
+`s3minipro_gc9a01`); superseded by v3.4.30 the next day, and the
+Settings tree it introduced is what v3.4.30 runs on hardware.
+App-only twin:
 `sera-vice-v3.4.29-st7789-app.bin` (1,594,816 bytes) at 0x10000 —
 prefer that on a provisioned unit; gallery cards, pack, and NVS
 all survive.
@@ -402,7 +421,8 @@ unaffected), else "Postcard". Plugins deposit via
 cards are the designed next caller, and the store's seq/header/CRC
 layout is shaped for someday streaming cards back over PetLink (no
 protocol yet). UI: **Gallery** in the main menu; Left/Right browse,
-OK opens card options (Delete / Back), Delete confirms YES|NO the
+OK opens card options (Delete / Back then; Details / Replay
+jingle / Delete / Back / Exit since v3.4.30), Delete confirms YES|NO the
 authorize way (Left = NO/red, Right = YES/green); hold OK ~1 s or
 30 s idle closes. Authorize and battle preempt the viewer.
 App-only twin: `sera-vice-v3.4.27-st7789-app.bin` (1,590,480 bytes)
@@ -603,28 +623,45 @@ framework first, this unit's own name second.
 
 ## What's stubbed, and why
 
-- **Sound**: the board has *no buzzer*. The chart's RTTTL jingles are
-  embedded verbatim in `src/jingles.h` with a complete RTTTL player
-  that compiles only when `BUZZER_PIN` is defined; otherwise
-  `playJingle()` just logs the tune name to Serial. To add sound
-  later: piezo on a free GPIO (13 is spare), `-DBUZZER_PIN=13` in
-  `platformio.ini`, rebuild. v1 being silent is expected.
+- **Sound**: solved — piezo on GPIO13 (Marcus, Dec 2026),
+  `-DBUZZER_PIN=13` in the ST7789 env; `src/jingles.h` is a
+  non-blocking RTTTL player, hardened for agent-supplied tunes,
+  governed by Settings > Mute. Builds without `BUZZER_PIN` (the
+  GC9A01 env) log jingles to Serial instead of playing them.
+- **Battle resolution**: `resolveBattle()` is still a stub
+  (initiator wins); sprite exchange and the deterministic stat
+  resolver are designed, not built. Battle gallery cards: deposit
+  API designed, not wired. Gallery stream-back to the agent: not
+  built.
 - **IR / digifights**: stub comment only. The board has an IR
-  *transmitter* (GPIO9) but no receiver; battles wait for the VS1838B
-  on the reserved GPIO14 plus the battle-protocol phase.
+  *transmitter* (GPIO9) but no receiver; IR battles would wait for
+  the VS1838B on the reserved GPIO14. BLE is the battle transport.
 - **Muse pairing**: the official Muse Gadget path was dropped
-  (see `../BUILDLOG.md`); v3's PetLink (above) is the pairing story.
-- **Wi-Fi**: v3 uses it for PetLink only — no other network features,
-  nothing listens on any port.
+  (see `../BUILDLOG.md`); PetLink is the pairing story.
+- **Wi-Fi**: used for PetLink only — no other network features,
+  nothing listens on any port. TLS does not yet pin the relay CA
+  (known follow-up; see the v3 section).
 
 ## Flashing
 
-**The working images** — merged full-flash images (bootloader +
-partitions + app) for Marcus's ST7789 board, written at offset 0x0:
+**The working images** — for Marcus's ST7789 board. Current build
+first; the rest is the milestone/rollback shelf. App-only images go
+at **0x10000** (preserve NVS/pack/gallery — the normal update);
+merged full-flash images go at 0x0 and reset provisioning.
+
+- `sera-vice-v3.4.30-st7789-app.bin` — **v3.4.30, current**
+  (1,596,464 bytes). Full twin:
+  `sera-vice-v3.4.30-st7789-dio40-full.bin` (1,662,000 bytes).
+  v3.4.24–v3.4.29 app+full pairs are also in this folder
+  (authorize, local test, postcard fix, gallery, jingle, Settings);
+  v3.4.23–v3.4.23R3 pairs mark the Arduino core 4.0 migration.
+  **v3.4.1–v3.4.22 binaries were removed Dec 17, 2026** (Marcus's
+  cleanup; recoverable from git history) — entries below for those
+  versions describe builds, not files present.
 
 - `sera-vice-st7789-dio40-full.bin` — **v1**, the hardware-verified one.
 - `sera-vice-v2-st7789-dio40-full.bin` — **v2** (544,256 bytes; theme
-  packs, above). Built + host-verified Nov 5; **not yet flashed**.
+  packs, above). Built Nov 5, hardware-confirmed Nov 6.
 - `sera-vice-v3-st7789-dio40-full-usbfix.bin` — **v3** (1,424,448 bytes;
   PetLink, above). Built Dec 1, 2026; **flashed and serial-verified
   the same day** — the `-usbfix` rebuild pins
@@ -719,13 +756,14 @@ partitions + app) for Marcus's ST7789 board, written at offset 0x0:
   scanner — it now goes stale, clears at search start, and
   failed searches self-report (see "What's new in v3.4.7"
   above). Includes the v3.4.5 serial fix and v3.4.6 scanner
-  hardening. **This is the current build.**
+  hardening.
   App-only twin: `sera-vice-v3.4.7-st7789-app.bin`
-  (1,823,376 bytes) at 0x10000 — prefer that on a provisioned
-  unit.
+  (1,823,376 bytes) at 0x10000. (Binary removed in the Dec 17
+  cleanup — see above.)
 
 ```bash
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.7-st7789-app.bin
+# Normal update of a provisioned unit (keeps NVS, pack, gallery):
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x10000 sera-vice-v3.4.30-st7789-app.bin
 ```
 
 (v2's image ends at 0x84E00, well below the themepack partition at
@@ -767,29 +805,43 @@ pip-venv esptool.
   validation + rendering, and the cat-first serial pack receiver
 - `src/petlink.h` — v3: NVS config + provisioning console, Wi-Fi
   state machine, and the PetLink WebSocket client (hello / heartbeat
-  / events / mood.ack out; mood.set / mood.clear / status.get in)
+  / events / acks / approval.answer out; mood.set / mood.clear /
+  status.get / image.* / approval.request in); `FW_VERSION` lives here
 - `src/battle.h` — v3.3: BLE battle search + sprite script
-- `src/menu.h` — v3.4: the menu sub-system + entry registration API
-- `src/jingles.h` — chart RTTTL data + the (currently silent) player
+  (resolver stubbed)
+- `src/menu.h` — v3.4: menu sub-system + entry registration API
+  (`addEntry` / `addSettingsEntry`); MENU BUILDER NOTES at the top
+- `src/settings.h` — v3.4.29: Brightness (PWM, NVS) / Mute (NVS) /
+  Wi-Fi page / About
+- `src/gallery.h` — v3.4.27: 16-card ring at 0x300000, viewer,
+  Details/Replay/Delete (v3.4.30)
+- `src/authorize.h` — v3.4.24: HMAC authorize primitive + local
+  serial test (v3.4.25)
+- `src/jingles.h` — chart RTTTL data + non-blocking player
+  (GPIO13 piezo; silent-logging without `BUZZER_PIN`)
 - `src/board_pins.h` — every pin, with its source
 - `partitions.csv` — v2 flash layout (see the partition map above)
-- `platformio.ini` — both panel envs; display config lives here as
-  build flags transcribed from LOLIN's Setup404/406
-- `../themepacks/` — pack builder (`build_pack.py`), the chibi-sera
-  source art, and `chibi-sera.pack.bin` ready to upload
+- `platformio.ini` — panel envs + `s3minipro_st7789_core40` (the
+  current build env); display config lives here as build flags
+  transcribed from LOLIN's Setup404/406
+- `../themepacks/` — pack builder (`build_pack.py`) and the
+  chibi-sera / winter / christmas packs
 
 ## Knobs worth turning
 
-- `SLEEP_AFTER_MS` (main.cpp) — how long ignored before Sleepy.
-  3 minutes is short for real life but right for testing on a desk.
+- `SLEEP_AFTER_MS` (main.cpp) — 300000 (5 min real idleness →
+  Sleepy, v3.4.13).
 - `LED_BRIGHTNESS` — 0.35 default. The case's diffuser helps too.
-- Shake/flip sensitivity — `jerk > 0.5f` and `az > 0.55f` in `pollImu()`.
+- Backlight brightness is a user setting now (Settings >
+  Brightness, PWM on GPIO33, persisted), not a compile-time knob.
+- Shake/flip sensitivity — shake `jerk > 1.0f`, flip `az > 0.55f`
+  in `pollImu()`.
 
 ## Flashing WITHOUT PlatformIO — other routes
 
 Arduino IDE cannot flash a bare .bin by itself — it only uploads sketches
-it compiles. The merged `sera-vice-st7789-dio40-full.bin` (previous
-section) works with any of these:
+it compiles. A merged full image (previous section; app-only images
+work the same way at offset 0x10000) works with any of these:
 
 - **esptool bundled in Arduino IDE**: look under
   `Arduino15/packages/esp32/tools/esptool_py/`, or `pip install esptool`
@@ -801,9 +853,10 @@ section) works with any of these:
 
 ## Related work
 
-- **Bust (ON HOLD, Nov 5):** `../bust-v0/` — chibi Sera bust designed against
-  THIS firmware's board orientation (landscape, ST7789, DIO/40). Its README
-  carries the cross-reference and fit caveats.
-- **Official Muse Gadget path:** `../muse-gadget/` — exploration of Meta's
-  muse-gadget-sdk firmware for this same board (Nov 5).
+- **Case:** `../case/` — printable enclosures; v1.1 landscape brick
+  (horizontal 18500, push-fit). The earlier chibi bust enclosure
+  was a one-off personal piece and moved out of this repo Dec 4,
+  2026.
+- **Official Muse Gadget path:** explored Nov 5, 2026 and dropped
+  (see `../BUILDLOG.md`); PetLink is the pairing story.
 

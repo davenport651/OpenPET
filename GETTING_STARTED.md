@@ -3,22 +3,26 @@
 PetLink is how an OpenPET device and its agent talk: both sides dial
 **out** to a small WebSocket relay on your own server, and the relay
 pairs them by device ID and forwards a short allow-list of messages
-(moods one way; hello / heartbeat / events the other). Nothing dials
+(moods, postcards, and authorize prompts one way; hello / heartbeat /
+events / acks / signed answers the other). Nothing dials
 in to the device, so it works behind NAT with no port forwards. The
 full design is in [`petlink-relay-design.md`](petlink-relay-design.md);
 this file is the hands-on version.
 
-> **Status (Dec 2026):** the relay is built and running in production
-> for the first OpenPET unit, and its implementation lives in
-> `petlink/` in this repo — the commands below are written against
+> **Status (last verified 2026-12-23):** the relay is built and
+> running in production for the first OpenPET unit, and its
+> implementation lives in `petlink/` in this repo (consolidated to
+> one codebase 2026-12-21) — the commands below are written against
 > it. The firmware side — the Wi-Fi / provisioning console described
-> in step 4 — is firmware v3 (`firmware-s3minipro/src/petlink.h`).
-> First contact with the relay happened Dec 3, 2026; the reference
-> unit now runs **v3.2.1** in daily use, and the agent side runs the
-> resident listener in `petlink/` (see `petlink/LISTENER.md`). The
-> older v2 firmware speaks single-letter mood commands over the same
-> serial port (see `petbridge/`), and v3 keeps those working
-> unchanged alongside the `>` console.
+> in step 4 — is `firmware-s3minipro/src/petlink.h`. First contact
+> with the relay happened Dec 3, 2026; the reference unit now runs
+> **v3.4.30** in daily use, and the agent side runs the resident
+> listener in `petlink/` (see `petlink/LISTENER.md`). Single-letter
+> mood commands still work on the same serial port alongside the
+> `>` console, but since v3.4.30 a letter only counts **alone on
+> its own line** (letter + Enter) — stray text on the port no
+> longer fires moods. The configurator GUI in `tools/` wraps steps
+> 3–4 if you prefer forms to a serial terminal.
 
 ## What you need
 
@@ -29,7 +33,8 @@ this file is the hands-on version.
   (PlatformIO's monitor, `screen`, PuTTY, the Arduino IDE — anything
   that does **115200 baud**)
 - `esptool` for flashing the firmware (step 3) — your distro's
-  package is fine
+  package is fine (with `--no-stub`; see step 3), or use the
+  configurator in `tools/`, whose venv installs it
 
 ## 1. Spin up the relay
 
@@ -99,8 +104,9 @@ key lets someone impersonate the *device* (fake status, fake acks)
 but not push moods; a leaked agent key could push moods — annoying,
 not dangerous, because the message allow-list is tiny and the relay
 reaches nothing else. Either key can be revoked and re-issued with
-the same tool (`petlink_provision.py` also does `revoke` and
-`list`) without touching the other side.
+the same tool (`petlink_provision.py` also does `list`, `remove`,
+`revoke-device`, and `revoke-agent`) without touching the other
+side.
 
 ## 3. Flash the firmware
 
@@ -110,7 +116,7 @@ with the board plugged in by USB:
 
 ```sh
 cd firmware-s3minipro
-esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3-st7789-dio40-full-usbfix.bin
+esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v3.4.30-st7789-dio40-full.bin
 ```
 
 - The image goes at offset **0x0** — it's the whole flash, not
@@ -126,8 +132,14 @@ esptool --chip esp32s3 --port /dev/ttyACM0 --no-stub write_flash 0x0 sera-vice-v
   while plugging in USB to force download mode.
 - **Flash first, provision second** (step 4): a full-image flash
   wipes the device's stored Wi-Fi and relay settings, so anything
-  provisioned before flashing is lost. Later app-only updates can
-  leave provisioning in place.
+  provisioned before flashing is lost. Later updates should be
+  **app-only** — write `sera-vice-v3.4.30-st7789-app.bin` at
+  **0x10000** instead, which preserves NVS provisioning, the theme
+  pack, and gallery cards.
+- Building from source instead:
+  `cd firmware-s3minipro && ~/.platformio/penv/bin/pio run -e s3minipro_st7789_core40`
+  — the `core40` env is the current one; the non-core40 ST7789 env
+  is the old-core fallback and oversized for current features.
 
 ## 4. Provision the device over serial
 
@@ -150,7 +162,12 @@ USB serial console, and stored on the device in NVS.
 
 Use the **same device ID** you registered in step 2, and the
 **device key** — not the agent key. You can save more than one Wi-Fi
-network (repeat `wifi_add` / `wifi_pass`) so the device can roam.
+network (up to 4; repeat `wifi_add` / `wifi_pass`) so the device can
+roam. Optional extras: `>device_name=<name>` sets the boot-splash
+subtitle, and `>approval_secret=<hex>` provisions the separate
+authorize secret (see `petlink/authorize-primitive.md`; the
+configurator's Security tab runs this ceremony with a local test).
+`>link_status` shows what's saved (secrets as set/not-set only).
 To wipe the Wi-Fi and relay configuration and start over:
 
 ```
@@ -164,9 +181,15 @@ itself with a `hello` (device ID, firmware version, current mood).
 Your agent's relay client connects the same way, with the **agent
 key**. From there the agent can push a mood (`mood.set` — it holds
 for a while in its own layer, then the device falls back to its own
-mood engine), clear it, or ask for status. If the device is offline,
-the relay keeps only the newest command and only for ~120 seconds —
-a mood pushed at noon never pops up at 6 PM.
+mood engine), clear it, ask for status, push a postcard
+(`petlink_agent.py postcard <png> --hold 600 --caption "..."
+--jingle "..."` — auto-saved to the on-device gallery), or raise an
+authorize prompt the human answers with the buttons
+(`petlink_agent.py approve ... --secret-file <0600 file>`; see
+`petlink/authorize-primitive.md`). If the device is offline, the
+relay keeps only the newest mood command and only for ~120 seconds —
+a mood pushed at noon never pops up at 6 PM. Postcards and authorize
+requests are live-only: offline, they are refused, never queued.
 
 Local interaction borrows the screen, it doesn't cancel the visit:
 a button press, shake, or pickup shows the device's own reaction

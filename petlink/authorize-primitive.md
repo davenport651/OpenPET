@@ -8,6 +8,12 @@ Firmware: `../firmware-s3minipro/src/authorize.h` (state, crypto,
 prompt UI) + glue in `main.cpp` (preemption policy) + transport in
 `petlink.h`. Agent tool: `petlink_agent.py approve`.
 
+**Proven on hardware** (last verified 2026-12-23, firmware
+v3.4.30): local serial test; relay YES and NO with HMAC-verified
+answers (2026-12-21); and a YES pressed on a foreign network away
+from home, verified through the relay (2026-12-22). Timeout denies
+and invalid-MAC requests are dropped, as specified below.
+
 ## Messages (PetLink JSON, relay forwards, relay never decides)
 
 Agent → device:
@@ -112,12 +118,18 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 #    serial:  >approval_secret=<that value>
 export PETLINK_APPROVAL_SECRET='<that value>'
 
-# 2. Raise a prompt (Right = approve, Left = deny, wait = timeout):
-python3 petlink_agent.py approve "Run the build?" --class shell --timeout 60
+# 2. Raise a prompt (Right = approve, Left = deny, wait = timeout).
+#    --key-file is a global flag (before the subcommand);
+#    --secret-file belongs to approve (or export the env var):
+python3 petlink_agent.py --key-file ~/.config/petlink/agent.key \
+    approve "Run the build?" --class shell --timeout 60 \
+    --secret-file ~/.config/petlink/approval.secret
 echo $?   # 0 approve, 3 deny, 4 timeout/no-answer, 5 busy/offline
 
 # 3. Forgery check: device must silently drop this (no prompt):
-python3 petlink_agent.py approve "Forged?" --bad-mac --timeout 10
+python3 petlink_agent.py --key-file ~/.config/petlink/agent.key \
+    approve "Forged?" --bad-mac --timeout 10 \
+    --secret-file ~/.config/petlink/approval.secret
 ```
 
 ## Open decisions (not blocking v1)

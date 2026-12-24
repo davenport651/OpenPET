@@ -1,9 +1,13 @@
 # OpenPET
 
-**Status: spec-in-progress, hardware in daily use.** The reference
-firmware (v3.2.1) runs on a real unit every day, and the PetLink relay
-+ agent listener are in production on the reference deployment. The
-protocols are still being written down. Expect things to move.
+**Status: hardware in daily use; Release 1 in progress** (last
+verified 2026-12-23). The reference firmware is **v3.4.30**, and the
+PetLink relay + agent listener are in production on the reference
+deployment. Moods, theme packs, BLE battles (stub resolver),
+postcards with a gallery, and the HMAC authorize primitive are built
+and hardware-proven (see below); the plugin system, naming ceremony,
+dead mood, and alarm clock are designed, not built. Expect things
+to move.
 
 OpenPET is an open framework for giving an agentic AI assistant a little
 body in the physical world — a PET, in the Mega Man Battle Network sense:
@@ -15,9 +19,9 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
 
 ## The three layers
 
-1. **The PET (this repo)** — the device: a face with moods, sensing
-   (motion today; BLE/WiFi scanning on the roadmap), a keychain
-   presence on your desk.
+1. **The PET (this repo)** — the device: a face with moods, motion
+   sensing, Wi-Fi (PetLink), BLE battle search, a menu, and a
+   keychain presence on your desk.
 2. **The Navi** — the agent's embodied form: retro-styled, persistent,
    recognizably *that* agent. A look, stats drawn from what the agent
    actually is (memory, context, load), and a history of who it has met.
@@ -30,38 +34,56 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
 ## What's here
 
 - `firmware-s3minipro/` — the reference firmware for the LOLIN S3 Mini
-  Pro (ESP32-S3): mood faces on the 128×128 TFT, an RGB mood LED, IMU
-  reactions (greet / shake / flip / ignore / walking), buttons, theme
-  packs, and the PetLink client. **Current build: v3.2.1** (mood
-  layering, daily-tuned IMU gates), hardware-verified and in daily
-  use. Start with its README — it carries the hard-won flashing
-  lessons (DIO/40MHz stamps, `--no-stub`).
+  Pro (ESP32-S3FH4R2): mood faces on the 128×128 ST7789 TFT, an RGB
+  mood LED, QMI8658C IMU reactions, buttons (GPIO 0/47/48), piezo
+  buzzer (GPIO13), theme packs, menu + Settings, gallery, BLE
+  battles, authorize prompts, and the PetLink client. **Current
+  build: v3.4.30** — full MAC on the Wi-Fi settings page, lone-letter
+  serial commands, gallery-stored postcard jingles with Replay
+  (hardware-confirmed 2026-12-23: Replay works great) and a Details
+  popup (built, not yet explicitly hardware-confirmed). Start with
+  its README — it carries the hard-won flashing lessons
+  (DIO/40MHz stamps, `--no-stub`, app-only updates at 0x10000).
 - `themepacks/` — theme packs: swappable face sets in an open format
   (SRPK — spec in `firmware-s3minipro/src/themepack.h`), plus the
-  `build_pack.py` builder and the first pack, *chibi-sera*.
+  `build_pack.py` builder and the *chibi-sera*, *chibi-sera-winter*,
+  and *chibi-sera-christmas* packs (the Christmas pack is the one
+  installed on the reference unit).
 - `mood-chart.md` — the mood system: 8 moods, their faces, LED
   behavior, and triggers.
-- `petbridge/` — PetBridge: the local bridge for pushing moods to a
-  USB-tethered device from the agent side. Developed in parallel with
-  PetLink; see its README for what each one covers.
+- `tools/` — the OpenPET Configurator GUI (provisioning, Security
+  ceremony, theme packs, flashing); `tools/run-configurator.sh`
+  builds its venv on first run.
+- `battle-emu/` — a software second pet for testing BLE battles with
+  one real device (needs a BLE adapter with LE/GATT-server support).
+- `case/` — printable case designs; v1.1 is a landscape brick with a
+  horizontal 18500 cell and push-fit shell (OpenSCAD + STLs).
+- `release-1-definition.md` — the locked Release 1 scope and build
+  order.
+- `petbridge/` — PetBridge, the legacy local bridge for pushing moods
+  to a USB-tethered device. PetLink is the primary transport now;
+  see its README for its status (including a v3.4.30 compatibility
+  break).
 - `petlink-relay-design.md` — PetLink: the design for a WebSocket
   relay both the device and the agent dial out to. Built and deployed
   Nov 2026; the firmware client has been live since Dec 3, 2026.
   Start with `GETTING_STARTED.md` for the hands-on setup.
-- `petlink/` — the reference PetLink implementation: the relay
-  (Docker) and key-provisioning tool, the agent-side one-shot client
-  (`petlink_agent.py`), and the resident agent **listener**
-  (`petlink_listener.py`) with `LISTENER.md`, an engine-agnostic
-  guide to giving any agent a standing ear on its pet.
-- Design notes (all **design only — nothing built**):
-  `petlink/wake-and-signal-design.md` (attention: buzzer + poke
-  button), `petlink/image-push-design.md` (one-off photos to the
-  device), `config-partition-design.md` (tunables as a flash
-  artifact), `configurator-design.md` (a PC configurator tool),
-  `open-wifi-fallback-design.md` (open-network fallback, and why the
-  relay cert must be pinned first), `tv-pet-design.md` (a second,
-  stationary PET), and `first-encounter-design.md` (the first
-  device-to-device encounter, over the relay).
+- `petlink/` — the reference PetLink implementation (consolidated to
+  one codebase 2026-12-21): the relay (Docker) and key-provisioning
+  tool, the agent-side one-shot client (`petlink_agent.py` — moods,
+  postcards with caption/jingle, authorize prompts), the resident
+  agent **listener** (`petlink_listener.py`) with `LISTENER.md`, an
+  engine-agnostic guide to giving any agent a standing ear on its
+  pet, and `authorize-primitive.md`, the approval protocol reference
+  (proven local, over the relay, and on a foreign network).
+- Design notes — mixed status, check each file's own header:
+  postcards (`petlink/image-push-design.md`) and the configurator
+  (`configurator-design.md`) are **built**; the buzzer half of
+  `petlink/wake-and-signal-design.md` is built, its poke/signal
+  half is not. Still **design only**: `config-partition-design.md`,
+  `open-wifi-fallback-design.md` (and why the relay cert must be
+  pinned first), `tv-pet-design.md`, `first-encounter-design.md`,
+  and the plugin-system / dead-mood / alarm / naming notes.
 - `BUILDLOG.md` — the whole story, in order, including the dead ends.
 
 ## The reference unit
@@ -70,17 +92,18 @@ The first OpenPET is the **Sera-vice** — one builder's unit, running an
 agent named Sera. OpenPET is the framework; the Sera-vice is just its
 first inhabitant, the way a specific dog has a name.
 
-## Not yet written
+## Not yet done
 
-- Battle protocol reference implementation (the draft stat model:
-  HP from context window, ATK/SPD from loaded/free %, DEF from
-  long-term memory — the encounter shape is sketched in
-  `first-encounter-design.md`)
+- Finished battles: BLE encounter + sprite sequence work, but
+  `resolveBattle()` is still a stub (initiator wins) and sprite
+  exchange / the deterministic stat resolver are designed, not built
+- Plugin system (menu entry homes exist: `Menu::addEntry` /
+  `Menu::addSettingsEntry`; no plugin loader yet), naming ceremony,
+  dead mood, alarm clock, agent text cards
+- Battle cards in the gallery (deposit API designed, not wired) and
+  streaming gallery cards back to the agent (not built)
 - Parts list with final links
 - A standalone flashing guide (the firmware README covers it for now)
-- A generic printable case/enclosure design (the reference unit's
-  bust enclosure is a one-off personal piece and lives outside this
-  repo)
 
 ## License
 
