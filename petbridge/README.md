@@ -7,16 +7,11 @@
 > events, acks. PetBridge remains the zero-network, USB-tethered
 > fallback and bench tool described below, and is kept for that.
 >
-> **⚠️ Broken against firmware v3.4.30 as shipped:** v3.4.30 only
-> accepts a serial command letter **alone on its line**
-> (letter + newline), and `petbridge.py` sends the bare letter
-> with no newline — the firmware waits for end-of-line and the
-> mood never fires (the next letter makes the line too long and
-> both are ignored). The one-line fix is appending `"\n"` in
-> `send()`; until that lands, use PetLink or the configurator
-> (`../tools/`, whose mood buttons already send letter + newline)
-> with v3.4.30. Against v3.4.29 and earlier PetBridge works as
-> documented.
+> **v3.4.30 serial rule:** firmware v3.4.30+ only accepts a serial
+> command letter **alone on its line** (letter + newline; the
+> ModemManager AT-probe guard). `petbridge.py` appends `"\n"` in
+> `send()` since 2026-12-23, so it works against v3.4.30 and
+> earlier alike.
 
 **What this is:** PetBridge is OpenPET's local agent channel. It is a
 small Python program that runs on the computer an OpenPET device is

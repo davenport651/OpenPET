@@ -308,7 +308,9 @@ class Bridge:
 
     def send(self, letter):
         try:
-            os.write(self.fd, letter.encode("ascii"))
+            # v3.4.30+ firmware only dispatches a mood letter that arrives
+            # alone on a line (ModemManager AT-probe guard) — newline required.
+            os.write(self.fd, (letter + "\n").encode("ascii"))
         except OSError as exc:
             log(f"serial write failed ({exc}); will reopen port")
             self.close_port()

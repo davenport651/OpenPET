@@ -36,11 +36,12 @@ Requirements:
 - **pyserial** — serial access (see `requirements.txt`). Without
   it the tool still opens and the storage panel works; the serial
   panels say what's missing.
-- **websockets** — *optional, and not in `requirements.txt`*: only
-  the Security tab's **Test through relay** needs it, so on a fresh
-  venv that one button reports it missing until you
-  `.venv/bin/pip install websockets`. Everything else works
-  without it.
+- **websockets** — *optional, and not in `requirements.txt`, by
+  design* (Marcus, Dec 23, 2026): the configurator stays serial-only;
+  relay testing is the agent's job, done with the user over PetLink.
+  The Security tab's **Test through relay** button remains for anyone
+  who installs websockets manually (`.venv/bin/pip install websockets`);
+  everything else works without it.
 - **tkinter** — stdlib. Ships with Python on Windows; on Linux it
   may need the distro package (e.g. `sudo apt install python3-tk`).
 - **esptool** (ROM flashing) — included in `requirements.txt`, so

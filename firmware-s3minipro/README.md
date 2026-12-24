@@ -358,11 +358,13 @@ gallery card options: Delete / Back / Exit
 
 Settings (`src/settings.h`) holds the configure/inspect rows:
 **Brightness** drives the backlight (GPIO33) with LEDC PWM at
-25/50/75/100%, Left/Right adjust with live preview, OK is Back,
-persisted in NVS and applied at boot (splash included). **Mute**
+25/50/75/100% linear steps, Left/Right adjust with live preview, OK is Back,
+persisted in NVS and applied at boot (splash included). Marcus, Dec 23,
+2026: linear steps are a fine simple introduction — functional, with
+room to improve (gamma curve / night mode remain design-doc ideas). **Mute**
 moved in from the main menu and now persists in NVS too.
 **Wi-Fi** is a read-only status page — connected SSID, assigned
-IP, MAC last six hex (for finding her in a router table), relay
+IP, full MAC address (v3.4.30; earlier builds showed last six), relay
 state; provisioning stays on serial. **About** moved in from the
 main menu. Plugin entries get two homes (Marcus, Dec 21):
 `Menu::addEntry` for main-menu do-things,
