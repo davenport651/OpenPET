@@ -8,7 +8,8 @@ Sidetracks get filed as notes, not built, unless Marcus explicitly overrides.
 loop is proven end-to-end (authorize, postcards, gallery, settings,
 relay, foreign Wi-Fi — Dec 22 field test at the in-laws'); what remains
 is listed under "Still remaining" at the bottom. Marcus, Dec 22: "almost
-complete… basically just cleanup," plus agent→device sync (R1.5).
+complete… basically just cleanup," plus agent→device sync (pack push
+moved into R1 Dec 25; agent-pushed config stays R1.5).
 
 "Done" (Marcus): finished with the fun part, then finish the tools and
 documentation for a public release — Facebook AI-agent groups (Hermes Agent,
@@ -79,10 +80,15 @@ follow the pattern. (plugin-system-design.md)
 seam: plugin menu homes `Menu::addEntry` / `Menu::addSettingsEntry`
 (v3.4.29, `622e08a`). Marcus's Dec 22 sequencing: extract battles +
 implement the plugin system, then alarm as the first new module.
-No Battle Chips in Release 1. Agent-pushed config / pack push over
-PetLink is **R1.5**, not Release 1 (see
-pack-format-v2-overlay-design.md — filed Dec 22, undecided pending
-pack size with dead mood + battle sprites).
+No Battle Chips in Release 1. Agent-pushed config is **R1.5**.
+**Pack push over PetLink moved INTO Release 1 (Marcus, Dec 25, 2026):**
+the serial upload path already stages packs in PSRAM and CRC-verifies
+before commit, and faces.h built-ins mean she is never faceless — so
+pack push is a transport chunk (reuse postcard streaming), not a
+staging/atomicity design problem. Marcus's principle: anything that
+makes OpenPET more agent-driven and less human-necessitated belongs
+in R1. (pack-format-v2-overlay-design.md remains a filed size
+optimization, not a prerequisite.)
 
 ### Tools + documentation for public release
 - Home relay deploy (prerequisite for postcards/naming/authorize) —
@@ -161,9 +167,12 @@ research.
 - Case v1.1 (`d5b67cb`), renders approved; caliper pass pending.
 - Configurator: Security tab, Read-from-PET read-back, venv launcher.
 
-## Still remaining for Release 1 (Dec 23, 2026)
+## Still remaining for Release 1 (updated Dec 25, 2026)
 Naming ceremony · agent text cards (multipage) · battle sprite
 exchange + human-timescale queue · dead mood · alarm clock · plugin
 system (extract battles first, then alarm) · case caliper
 verification + print · battery icon · plugin ROM builder in the
-configurator · public docs/polish. Agent-pushed config is R1.5.
+configurator · public docs/polish · **pack push over PetLink**
+(moved in Dec 25, 2026 — transport chunk reusing postcard streaming;
+PSRAM staging + CRC + built-in faces already in firmware).
+Agent-pushed config is R1.5.
