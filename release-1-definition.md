@@ -9,7 +9,7 @@ loop is proven end-to-end (authorize, postcards, gallery, settings,
 relay, foreign Wi-Fi — Dec 22 field test at the in-laws'); what remains
 is listed under "Still remaining" at the bottom. Marcus, Dec 22: "almost
 complete… basically just cleanup," plus agent→device sync (pack push
-moved into R1 Dec 25; agent-pushed config stays R1.5).
+and agent-pushed settings both moved into R1 Dec 25).
 
 "Done" (Marcus): finished with the fun part, then finish the tools and
 documentation for a public release — Facebook AI-agent groups (Hermes Agent,
@@ -80,7 +80,14 @@ follow the pattern. (plugin-system-design.md)
 seam: plugin menu homes `Menu::addEntry` / `Menu::addSettingsEntry`
 (v3.4.29, `622e08a`). Marcus's Dec 22 sequencing: extract battles +
 implement the plugin system, then alarm as the first new module.
-No Battle Chips in Release 1. Agent-pushed config is **R1.5**.
+No Battle Chips in Release 1. Agent-pushed config moved INTO Release 1 too (Marcus, Dec 25, 2026,
+same principle): settings.set over PetLink (mute/brightness), relay
+allow-list + one firmware dispatch branch. **Newest wins** — no
+human/agent locks. Marcus: "If I have everything muted but you know
+I have a court case coming up in an hour, I want you to be able to
+unmute the PET, turn up the brightness, and send me something
+annoying to make sure I'm ready! If I can't trust my agent to work
+with me, I shouldn't share a PET with them." 
 **Pack push over PetLink moved INTO Release 1 (Marcus, Dec 25, 2026):**
 the serial upload path already stages packs in PSRAM and CRC-verifies
 before commit, and faces.h built-ins mean she is never faceless — so
@@ -174,5 +181,6 @@ system (extract battles first, then alarm) · case caliper
 verification + print · battery icon · plugin ROM builder in the
 configurator · public docs/polish · **pack push over PetLink**
 (moved in Dec 25, 2026 — transport chunk reusing postcard streaming;
-PSRAM staging + CRC + built-in faces already in firmware).
-Agent-pushed config is R1.5.
+PSRAM staging + CRC + built-in faces already in firmware) ·
+**agent-pushed settings** (settings.set mute/brightness, newest
+wins — moved in Dec 25, 2026).
