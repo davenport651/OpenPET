@@ -358,3 +358,5 @@ builds firmware from source instead of only downloading binaries.
   1.47B), fed by the same profiles.
 - Can be handed the .bin filename just produced by the compile
   tab — compile -> flash is one flow, no file hunt.
+- Profile format: JSON (Marcus, Dec 27) — human-readable and
+  portable; other agents/tools can read it without Python.
