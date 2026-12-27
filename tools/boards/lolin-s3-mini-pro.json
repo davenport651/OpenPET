@@ -1,0 +1,149 @@
+{
+  "battery": {
+    "_todo_connector": "No onboard charger/connector; external charge module (e.g. TP4056-style) is part of the case build, not the board.",
+    "charger_onboard": false,
+    "connector": null,
+    "note": "Battery + charge module live in the case design, not on this board."
+  },
+  "buttons": {
+    "count": 3,
+    "pins": {
+      "left": 0,
+      "ok": 47,
+      "right": 48
+    },
+    "ux": "three-button",
+    "ux_note": "Left / OK / right, active LOW with internal pull-up. Left is also the BOOT strapping pin: fine as a button once running, do not hold while powering on."
+  },
+  "chip": {
+    "family": "esp32s3",
+    "flash_mb": 4,
+    "psram_mb": 2,
+    "sram_kb": 512,
+    "variant": "ESP32-S3FH4R2"
+  },
+  "dimensions_mm": {
+    "height": 34.3,
+    "width": 25.4
+  },
+  "display": {
+    "backlight_on_level": 1,
+    "driver_note": "Panel variant varies by batch; one PlatformIO env per panel (s3minipro_st7789 / s3minipro_gc9a01).",
+    "drivers": [
+      "ST7789",
+      "GC9A01"
+    ],
+    "height": 128,
+    "interface": "SPI (HSPI)",
+    "pins": {
+      "backlight": 33,
+      "cs": 35,
+      "dc": 36,
+      "miso": 39,
+      "mosi": 38,
+      "rst": 34,
+      "sck": 40
+    },
+    "size_inches": 0.85,
+    "touch": false,
+    "width": 128
+  },
+  "flash": {
+    "app_offset": "0x10000",
+    "chip": "esp32s3",
+    "full_offset": "0x0",
+    "note": "App image at 0x10000 preserves provisioning/NVS/pack/gallery. Full merged image stamped DIO/40 MHz via esptool merge-bin."
+  },
+  "i2c": {
+    "connector": "SH1.0-4P",
+    "scl": 11,
+    "sda": 12
+  },
+  "id": "lolin-s3-mini-pro",
+  "imu": {
+    "address": "0x6B",
+    "int1": 18,
+    "int2": 21,
+    "model": "QMI8658C",
+    "note": "Interrupt lines defined but unused; firmware polls."
+  },
+  "ir": {
+    "rx_pin": 14,
+    "rx_status": "reserved - no receiver populated; future VS1838B OUT here, powered from 3.3V (never 5V). Nothing drives or reads it yet.",
+    "tx_onboard": true,
+    "tx_pin": 9
+  },
+  "model": "S3 Mini Pro V1.0.0",
+  "name": "LOLIN S3 Mini Pro",
+  "partitions": {
+    "entries": [
+      {
+        "name": "nvs",
+        "offset": "0x9000",
+        "size": "0x5000",
+        "subtype": "nvs",
+        "type": "data"
+      },
+      {
+        "name": "phy_init",
+        "offset": "0xf000",
+        "size": "0x1000",
+        "subtype": "phy",
+        "type": "data"
+      },
+      {
+        "name": "factory",
+        "offset": "0x10000",
+        "size": "0x1F0000",
+        "subtype": "factory",
+        "type": "app"
+      },
+      {
+        "name": "themepack",
+        "offset": "0x200000",
+        "size": "0x100000",
+        "subtype": "spiffs",
+        "type": "data"
+      }
+    ],
+    "file": "firmware-s3minipro/partitions.csv",
+    "note": "Single factory app slot (no OTA). Top 1 MB (0x300000-0x400000) is spare in partitions.csv; firmware v3.4.27+ uses it as the raw-flash gallery ring."
+  },
+  "piezo": {
+    "note": "Add-on buzzer wired to GPIO13, enabled via -DBUZZER_PIN=13 build flag (see jingles.h). GPIO13 is the header pin next to the reserved IR RX pin.",
+    "onboard": false,
+    "pin": 13
+  },
+  "platformio": {
+    "board": "lolin_s3_mini",
+    "board_note": "espressif32 has no lolin_s3_mini_pro def; lolin_s3_mini is the same ESP32-S3FH4R2 without Pro peripherals populated. All Pro pins come from board_pins.h / build flags.",
+    "envs": [
+      "s3minipro_st7789",
+      "s3minipro_gc9a01",
+      "s3minipro_st7789_core40"
+    ],
+    "framework": "arduino",
+    "platform": "espressif32 @ 8.0.0",
+    "platform_note": "Pinned Dec 15, 2026 (Arduino core 3.3.12 known-good). Core 4.0 env uses espressif32 @ 9.0.0."
+  },
+  "rgb_led": {
+    "model": "WS2812B-0807",
+    "note": "Power gate must be HIGH or the LED stays dark.",
+    "pin": 8,
+    "power_gate_pin": 7
+  },
+  "sources": [
+    "firmware-s3minipro/src/board_pins.h",
+    "firmware-s3minipro/platformio.ini",
+    "firmware-s3minipro/partitions.csv",
+    "https://www.wemos.cc/en/latest/s3/s3_mini_pro.html"
+  ],
+  "status": "reference",
+  "status_note": "Original OpenPET reference board. US shipping blocked as of Dec 25, 2026 (logistics restriction, not discontinued) - see configurator-design.md.",
+  "usb": {
+    "connector": "USB-C",
+    "native": true,
+    "note": "Native USB Serial/JTAG; firmware requires ARDUINO_USB_CDC_ON_BOOT=1 (see platformio.ini)."
+  },
+  "vendor": "LOLIN"
+}

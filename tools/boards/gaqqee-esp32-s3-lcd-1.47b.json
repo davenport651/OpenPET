@@ -1,0 +1,139 @@
+{
+  "battery": {
+    "_todo_connector": "Probe: battery connector type/pitch/polarity (JST-PH/SH?) - not named in listing. Verify polarity before plugging in a cell.",
+    "charger_onboard": true,
+    "connector": null,
+    "note": "Onboard charge-management circuit; 3.7V Li-ion supported for charge + discharge. No battery included. Charge current and load-sharing behavior unknown - probe."
+  },
+  "buttons": {
+    "count": 0,
+    "pins": {
+      "_todo_single": "Probe: BOOT button GPIO (expected GPIO0 on S3, unconfirmed on this board) and whether it reads cleanly as a runtime button.",
+      "single": null
+    },
+    "ux": "one-button",
+    "ux_note": "No user buttons (RESET/BOOT only). One-button UX (Marcus, Dec 27): hold = YES (filling circle), quick tap = NO; menu tap = next item, long-press = activate. BOOT button is the candidate input if readable at runtime."
+  },
+  "chip": {
+    "family": "esp32s3",
+    "flash_mb": 16,
+    "psram_mb": 8,
+    "sram_kb": 512,
+    "variant": "ESP32-S3R8",
+    "variant_note": "Listing diagram says ESP32-S3R8 + separate 16MB flash; hero-image chip marking looks rendered (two variant lines). Exact silicon (true N16R8 vs S3R8 + external flash) unconfirmed."
+  },
+  "dimensions_mm": {
+    "height": 36.37,
+    "width": 20.32
+  },
+  "display": {
+    "_todo_backlight_on_level": "Probe: backlight active HIGH or LOW.",
+    "backlight_on_level": null,
+    "driver_note": "Listing: ST7789, IPS, 262K color, 3-wire SPI. One feature image says 170x320 vs 172x320 elsewhere - verify visible area on hardware.",
+    "drivers": [
+      "ST7789"
+    ],
+    "height": 320,
+    "interface": "SPI (3-wire)",
+    "pins": {
+      "_todo_backlight": "Probe: find backlight GPIO and whether it supports PWM dimming.",
+      "_todo_cs": "Probe: find display chip-select GPIO (may be tied low / absent).",
+      "_todo_dc": "Probe: find display data/command GPIO.",
+      "_todo_miso": "Probe: is MISO wired at all (3-wire SPI suggests maybe not)?",
+      "_todo_mosi": "Probe: find display SPI MOSI GPIO (continuity / vendor example code / silkscreen).",
+      "_todo_rst": "Probe: find display reset GPIO (may be tied to EN / RC).",
+      "_todo_sck": "Probe: find display SPI clock GPIO.",
+      "backlight": null,
+      "cs": null,
+      "dc": null,
+      "miso": null,
+      "mosi": null,
+      "rst": null,
+      "sck": null
+    },
+    "size_inches": 1.47,
+    "touch": false,
+    "touch_note": "No touch mentioned anywhere in listing; treat as non-touch until hardware says otherwise.",
+    "width": 172
+  },
+  "extras": {
+    "microsd": true,
+    "note": "Onboard Micro SD slot and patch ceramic antenna per listing. Header rows both sides, 2.54mm pitch, M2 mounting holes; welded/unwelded variants."
+  },
+  "flash": {
+    "app_offset": "0x10000",
+    "chip": "esp32s3",
+    "full_offset": "0x0",
+    "note": "Same offsets convention as LOLIN; verify flash mode/frequency on hardware (DIO/40 stamp was a LOLIN rev quirk, may not apply)."
+  },
+  "i2c": {
+    "_todo_connector": "Probe: any I2C breakout connector, or header pins only?",
+    "_todo_scl": "Probe: find I2C SCL GPIO.",
+    "_todo_sda": "Probe: find I2C SDA GPIO (IMU bus; no Grove/QWIIC/STEMMA connector claimed).",
+    "connector": null,
+    "scl": null,
+    "sda": null
+  },
+  "id": "gaqqee-esp32-s3-lcd-1.47b",
+  "imu": {
+    "_todo_address": "Probe: I2C scan for QMI8658 address (0x6A or 0x6B depending on SA0 strapping).",
+    "_todo_int1": "Probe: IMU INT1 wired to a GPIO, or unconnected?",
+    "_todo_int2": "Probe: IMU INT2 wired to a GPIO, or unconnected?",
+    "address": null,
+    "int1": null,
+    "int2": null,
+    "model": "QMI8658"
+  },
+  "ir": {
+    "_todo_rx_pin": "No IR receiver; reserve a spare GPIO in the case/carrier design if digifights want one.",
+    "_todo_tx_pin": "No IR mentioned in listing. Probe/confirm absent; if absent, IR TX becomes an add-on on a spare GPIO.",
+    "rx_pin": null,
+    "rx_status": "not present (per listing)",
+    "tx_onboard": false,
+    "tx_pin": null
+  },
+  "model": "ESP32-S3-LCD-1.47B",
+  "name": "Gaqqee ESP32-S3-LCD-1.47B",
+  "partitions": {
+    "_todo_entries": "No partition entries yet; author partitions-gaqqee.csv when firmware port starts.",
+    "_todo_file": "Design a 16MB partition table (app / themepack / gallery sizing TBD - 4x the LOLIN's flash).",
+    "entries": null,
+    "file": null,
+    "note": "16MB flash vs LOLIN 4MB: themepack and gallery can grow; keep app offset 0x10000 convention."
+  },
+  "piezo": {
+    "_todo_pin": "Piezo is an add-on (always was). Pick a free PWM-capable GPIO once the pin map is probed; wire in case/carrier.",
+    "note": "No buzzer/speaker/microphone in listing.",
+    "onboard": false,
+    "pin": null
+  },
+  "platformio": {
+    "_todo_board": "Pick/define a PlatformIO board def for ESP32-S3R8 16MB/8MB (e.g. esp32-s3-devkitc-1 N16R8 variant) once pins are probed.",
+    "board": null,
+    "envs": [],
+    "framework": "arduino",
+    "platform": "espressif32 @ 8.0.0",
+    "platform_note": "Match the LOLIN pin for reproducible builds unless the port needs newer."
+  },
+  "rgb_led": {
+    "_todo_model": "Probe: RGB LED type (listing says 'RGB colored light beads' only).",
+    "_todo_pin": "Probe: RGB LED data GPIO.",
+    "_todo_power_gate_pin": "Probe: is there a power-gate GPIO like the LOLIN's, or always powered?",
+    "model": null,
+    "pin": null,
+    "power_gate_pin": null
+  },
+  "sources": [
+    "AliExpress item 3256813518012737 (TechHome Meter Store), checked Dec 27, 2026",
+    "eBay equivalent listings (same board shape, $12.98-13.57) - multi-seller commodity",
+    "configurator-design.md, Board profiles section (Dec 27, 2026)"
+  ],
+  "status": "candidate-unprobed",
+  "status_note": "Chosen Dec 27, 2026 as go-to LOLIN replacement; not yet in hand. Every null below is a probing task for when the board arrives - do not invent values.",
+  "usb": {
+    "connector": "USB-C",
+    "native": true,
+    "note": "Listing: Type-C for power, USB communication and firmware download; full-speed USB serial. Verify native USB vs bridge chip on hardware."
+  },
+  "vendor": "Gaqqee"
+}

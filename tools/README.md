@@ -183,3 +183,50 @@ hard-coded — ids, URLs and paths are form fields or defaults.
 python3 configurator.py --selftest   # data-model verification
 python3 configurator.py --smoke      # build the window once (Xvfb)
 ```
+
+## Board profiles (`boards/*.json`, `board_profiles.py`)
+
+One JSON file per supported board — the configurator's board
+dropdown is a directory listing of `boards/`, so adding a board
+means adding one profile file, not forking the firmware (design:
+`../configurator-design.md`, "Board profiles + compile tab",
+Dec 27, 2026). JSON on purpose: human-readable and portable to
+other agents/tools without Python.
+
+A profile is one source of truth for three consumers: the
+firmware build (generated `board_config.h`), the art pipeline
+(display width/height = frame dimensions), and the configurator
+(flash chip/offsets, partition layout, button UX mode).
+
+Current profiles:
+
+- `lolin-s3-mini-pro.json` — the original reference board
+  (ESP32-S3FH4R2, 4 MB flash / 2 MB PSRAM, 128x128, three-button
+  UX). Complete; transcribed from `board_pins.h`,
+  `platformio.ini`, and `partitions.csv`.
+- `gaqqee-esp32-s3-lcd-1.47b.json` — candidate replacement
+  (ESP32-S3R8, 16 MB / 8 MB, 172x320 ST7789, QMI8658, onboard
+  charger, no user buttons -> one-button UX: hold = YES,
+  tap = NO). **Unprobed:** unknown pins are explicit `null`
+  values with `_todo_<field>` notes. Never invent a pin number
+  to fill a null — the TODO report is the probing checklist for
+  when the board arrives.
+
+`board_profiles.py` (stdlib only) loads, validates, and
+generates headers:
+
+```
+python3 board_profiles.py list
+python3 board_profiles.py validate [profile-id]
+python3 board_profiles.py header <profile-id> [-o board_config.h]
+python3 test_board_profiles.py   # smoke test, no hardware
+```
+
+Validation checks required fields and types; a required field
+may be `null` only with a `_todo_` note explaining it, and those
+are reported as TODOs, not errors. The header generator emits
+`#define`s for known values (names match `board_pins.h` and the
+TFT_eSPI build flags) and TODO comments for unknown ones, so an
+unprobed board fails loudly at compile time instead of silently
+using a wrong pin. The smoke test proves the generated LOLIN
+header reproduces every `board_pins.h` define exactly.
