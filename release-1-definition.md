@@ -184,3 +184,14 @@ configurator · public docs/polish · **pack push over PetLink**
 PSRAM staging + CRC + built-in faces already in firmware) ·
 **agent-pushed settings** (settings.set mute/brightness, newest
 wins — moved in Dec 25, 2026).
+
+## Ruling Dec 26, 2026 — Clara mode is R2; R1 center named
+Clara picked up the PET at the in-laws and asked "but DAD! What can
+I do with it?" — first family interest. Marcus ruled: "Clara mode"
+(kid Tamagotchi layer: feed/play/sleep, state-driven moods) is
+**R2**, definitely after the plugin system works and after agent
+mood-pack push. R1 focus is usability and easy assembly for human
+and agent partners to authorize and work together. The center
+features, in Marcus's words: the "here's my report" postcard and
+"do you authorize this action?" — report + authorize are the heart
+of R1; everything else serves them.
