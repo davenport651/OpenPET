@@ -314,3 +314,47 @@ never shown; placeholder sentinel withheld on send), relay URL,
 device id/name, and key set/not-set from `>link_status`
 (`e7d8b5c`/`6441102`, verified in `tools/configurator.py`). Secrets
 themselves are never read back, by design.
+
+## Board profiles + compile tab (Marcus, Dec 27, 2026)
+
+Context: LOLIN S3 Mini Pro US-shipping-blocked (Dec 25); Gaqqee
+ESP32-S3-LCD-1.47B chosen as go-to board (Dec 27) — 8MB PSRAM /
+16MB flash, 172x320 ST7789, QMI8658, built-in charger, no user
+buttons (one-button UX: hold=YES, tap=NO; menu tap=next,
+long-press=activate), buzzer always an add-on. Two boards minimum
+from now on; more will come. Revives the early idea: configurator
+builds firmware from source instead of only downloading binaries.
+
+### Board profiles
+- `boards/` folder of small profile files (JSON/dict): name, chip,
+  flash/PSRAM, display W x H + driver, pin map (the board_pins.h
+  contents as data), button count/UX mode, partition table.
+- The dropdown is a directory listing. Another agent adding a
+  board = adding one profile file, not forking firmware. Plugin
+  philosophy applied to hardware.
+- Auto-selection: esptool chip-ID + flash-size read before flash;
+  firmware reports its board ID once running. Configurator proposes
+  the board, human confirms. Dropdown for first flash, auto after.
+- Profile is one source of truth, three consumers: firmware build
+  flags / generated board_config.h, art pipeline frame dimensions
+  (tall aspect fine — not married to square; text legibility win),
+  configurator flash parameters.
+- Pin the PlatformIO platform version for reproducible builds.
+
+### Compile tab (Marcus's shape, Dec 27)
+- New tab, blank by default, with an activation checkbox.
+- Check it -> confirm dialog naming the download size (x GB
+  toolchain) -> download runs with output tee'd into a progress
+  frame in the tab.
+- Once toolchain present: compiling options (board profile picker,
+  plugin checkboxes — the existing size-projection panel gets its
+  compile integration here).
+- Bare-minimum rule preserved: pyserial+esptool path stays the
+  default; toolchain is opt-in weight for builders. Prebuilt
+  binaries for known boards remain the light path.
+
+### Flash tab changes
+- Board-type dropdown (starts with LOLIN S3 Mini Pro + Gaqqee
+  1.47B), fed by the same profiles.
+- Can be handed the .bin filename just produced by the compile
+  tab — compile -> flash is one flow, no file hunt.
