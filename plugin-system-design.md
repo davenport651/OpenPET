@@ -123,7 +123,7 @@ TV. Packs may ship per-class variants under one name.
 When battles are pulled out into a module, the module must register
 **two** menu entries, not one: **"Battle!"** (start/stop search, as
 today) **and "Stats"** — a page (menu.h drawPage seam, like About)
-showing the PET's current battle stats. Stats today are placeholder
+showing the PET's current battle stats. Menu order ruling (Marcus, Dec 28, 2026): plugin entries come BEFORE built-in settings — "all the doing should be before the setting." Stats leading Settings is correct, not a bug. Stats today are placeholder
 values in battle.h (`g_us = {hp 20, atk 7, spd 5, def 3, lvl 1}`,
 stat model unruled); the Stats page displays whatever the real stat
 model computes once ruled.
