@@ -43,12 +43,16 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    + Replay + Details popup v3.4.30 (`93fb843`; Replay confirmed by
    Marcus Dec 23 — "works GREAT"; Details built, not yet explicitly
    confirmed). **Agent text cards, multipage: NOT DONE.**
-4. **Finished battles** — smaller sprites exchanged over BLE, moving back and
-   forth, deterministic resolver, human-timescale queue (needs authorize
-   structure). (battle-sprite-exchange-design.md)
-   **PARTLY LANDED:** repeat battles clean, coin-flip role resolver
-   kept. **Sprite exchange + human-timescale queue: NOT DONE** — next
-   step is extracting battles into the plugin system (below).
+4. **Battles move OUT of core into a plugin** (Marcus, Dec 28, 2026):
+   "keep R1 and the core app to buzzer, button, authorize, PetLink etc."
+   Core = display/moods, button(s), buzzer, PetLink, authorize, postcards/
+   text cards, settings, pack push. Battles (BLE sprite exchange,
+   deterministic resolver, human-timescale queue) become a plugin module,
+   not core firmware — which also makes the core portable to smaller
+   micros (ESP32-C3 Mini + SSD1306 OLED "PET Lite" tier, filed in
+   board-candidates.md). **PARTLY LANDED in core today:** repeat battles
+   clean, coin-flip resolver kept; extraction into plugin is the move.
+   Sprite exchange + queue land in the plugin, not core.
 5. **Dead mood** — IN (Marcus, 2026-12-10): device-local only, never
    agent-pushable; the only way the PET shows whether the agent side of the
    link is up or down. (dead-mood-design.md) **NOT BUILT** — design only.
@@ -72,7 +76,8 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    v5/v10 sidetrack, not the Release 1 case.
 
 ### Plugin system exemplars (Marcus, 2026-12-10)
-**Alarm Clock and Battles are the reference examples** of how the plugin
+**Alarm Clock and Battles are the reference examples** (battles extraction
+is now explicitly the plugin-system proving move, Marcus Dec 28) of how the plugin
 system works, for other agents to build on. When building them: heavy
 documentation describing what each part does, written so another agent can
 follow the pattern. (plugin-system-design.md)
