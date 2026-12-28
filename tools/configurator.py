@@ -943,6 +943,68 @@ def rom_app_portion_size(path):
     return size
 
 
+# ---------------------------------------------------------------------
+# Embedded build manifest (firmware v3.5.1, Dec 28, 2026).
+# The app image carries a magic-delimited JSON string in .rodata
+# (firmware-s3minipro/src/manifest.h):
+#   OPENPET-MANIFEST-BEGIN {json} OPENPET-MANIFEST-END
+# It lists ONLY what is included - core features and plugins
+# with versions (Marcus's correction: never list excluded
+# plugins; a future plugin would make old manifests look
+# wrong. Absence means not included). Bins from before v3.5.1
+# have no manifest: contents honestly unknown.
+# ---------------------------------------------------------------------
+MANIFEST_BEGIN = b"OPENPET-MANIFEST-BEGIN "
+MANIFEST_END = b" OPENPET-MANIFEST-END"
+MANIFEST_MAX_BYTES = 4096   # manifest JSON bound; ours is ~250 B
+
+
+def extract_manifest(path):
+    """Scan a .bin for the embedded manifest; return dict or None.
+
+    None means no (valid) manifest - older build, wrong file,
+    or corrupt markers. Never raises on a readable file."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    start = data.find(MANIFEST_BEGIN)
+    if start < 0:
+        return None
+    start += len(MANIFEST_BEGIN)
+    end = data.find(MANIFEST_END, start, start + MANIFEST_MAX_BYTES)
+    if end < 0:
+        return None
+    try:
+        doc = json.loads(data[start:end].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(doc, dict) \
+            or doc.get("openpet_manifest") != 1 \
+            or not isinstance(doc.get("plugins", []), list):
+        return None
+    return doc
+
+
+def format_manifest(manifest):
+    """One-line human summary for the flash panel."""
+    if manifest is None:
+        return ("Contents: no manifest in this bin (pre-v3.5.1 "
+                "build?) - included plugins unknown.")
+    plugins = manifest.get("plugins") or []
+    listed = ", ".join(
+        "%s v%s" % (pl.get("id", "?"), pl.get("version", "?"))
+        for pl in plugins if isinstance(pl, dict))
+    return ("Contents (embedded manifest): firmware v%s, "
+            "board %s, panel %s; plugins included: %s. "
+            "(Only included plugins are listed; absence = "
+            "not in this bin.)"
+            % (manifest.get("firmware", "?"),
+               manifest.get("board", "?"),
+               manifest.get("panel", "?"),
+               listed if listed else "none - core only"))
+
+
 def projected_app_size(anchor_size, selected_keys):
     """Estimated app size with the selected modules compiled in.
 
@@ -2264,6 +2326,15 @@ class ConfiguratorApp:
             opt, text="--no-stub (for broken distro esptool builds)",
             variable=self.no_stub_var).pack(side="left", padx=8)
 
+        # Embedded-manifest readout (v3.5.1): what plugins this
+        # exact bin includes, read from the file itself - not
+        # from the checkboxes, which only project a future build.
+        self.manifest_label = ttk.Label(frame, text="", wraplength=900)
+        self.manifest_label.pack(anchor="w", padx=6, pady=(2, 0))
+        self.rom_var.trace_add(
+            "write", lambda *_a: self._refresh_manifest_label())
+        self._refresh_manifest_label()
+
         btn = ttk.Frame(frame)
         btn.pack(fill="x", padx=6, pady=4)
         self.flash_btn = ttk.Button(btn, text="Flash",
@@ -2447,6 +2518,16 @@ class ConfiguratorApp:
 
     def selected_plugins(self):
         return {k for k, v in self.plugin_vars.items() if v.get()}
+
+    def _refresh_manifest_label(self):
+        path = self.rom_var.get().strip()
+        if not path or not Path(path).exists():
+            self.manifest_label.config(
+                text="Contents: select a .bin to see its "
+                     "embedded plugin manifest.")
+            return
+        self.manifest_label.config(
+            text=format_manifest(extract_manifest(path)))
 
     def _flash_mode_changed(self):
         full = self.flash_mode.get() == "full"
@@ -3005,6 +3086,53 @@ def run_selftest():
           and any("Authorize" in f for f in BASE_FEATURES))
     check("projection subtracts deselected included module",
           projected_app_size(anchor, set()) == anchor - 303000)
+    # Embedded manifest: included-only list with versions;
+    # absence = not included; no manifest = honestly unknown.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _doc = {"openpet_manifest": 1, "firmware": "3.5.1",
+                "board": "lolin-s3-mini-pro", "panel": "st7789",
+                "core": ["petlink", "authorize"],
+                "plugins": [{"id": "battles", "version": "1.0"}]}
+        _bin = Path(_td) / "with-manifest.bin"
+        _bin.write_bytes(b"\xe9" + b"\x00" * 100 + MANIFEST_BEGIN
+                         + json.dumps(_doc).encode()
+                         + MANIFEST_END + b"\x00" * 50)
+        _got = extract_manifest(_bin)
+        check("manifest extracted", _got == _doc, str(_got))
+        check("manifest lists included plugin + version",
+              "battles v1.0" in format_manifest(_got)
+              and "firmware v3.5.1" in format_manifest(_got))
+        _core = Path(_td) / "core-only.bin"
+        _doc2 = dict(_doc, plugins=[])
+        _core.write_bytes(MANIFEST_BEGIN
+                          + json.dumps(_doc2).encode()
+                          + MANIFEST_END)
+        check("manifest core-only says none",
+              "none - core only" in format_manifest(
+                  extract_manifest(_core)))
+        _old = Path(_td) / "old.bin"
+        _old.write_bytes(b"\xe9" + b"\x00" * 4096)
+        check("no manifest -> None, honest text",
+              extract_manifest(_old) is None
+              and "unknown" in format_manifest(None))
+        _bad = Path(_td) / "bad.bin"
+        _bad.write_bytes(MANIFEST_BEGIN + b"{not json"
+                         + MANIFEST_END)
+        check("corrupt manifest -> None",
+              extract_manifest(_bad) is None)
+    # Real built bins, when present, must carry a manifest that
+    # matches their env (battles in / out).
+    for _env, _want in (("s3minipro_st7789_core40", ["battles"]),
+                        ("s3minipro_st7789_core40_nobattles", [])):
+        _real = (fw_dir / ".pio" / "build" / _env / "firmware.bin")
+        if _real.exists():
+            _m = extract_manifest(_real)
+            check("real bin manifest (%s)" % _env,
+                  _m is not None
+                  and [pl["id"] for pl in _m["plugins"]] == _want
+                  and _m["board"] == "lolin-s3-mini-pro",
+                  str(_m))
     check("projection over-budget is representable",
           projected_app_size(0x1F0000, {"battles", "alarm"})
           > 0x1F0000)
@@ -3325,6 +3453,9 @@ def run_smoke():
     assert app.board_var.get() in app.board_profiles
     assert app.board_summary.cget("text")
     assert set(app.plugin_vars) == {"battles", "alarm"}
+    # Manifest readout exists and reacts to ROM selection.
+    assert app.manifest_label.winfo_exists()
+    assert "Contents:" in app.manifest_label.cget("text")
     # Security tab: keys start empty, generate fills memory only
     # (settings must not gain the value), clear wipes it.
     assert all(not v.get() for v in app.key_vars.values())
