@@ -72,6 +72,13 @@ except ImportError:
     HAVE_WEBSOCKETS = False
 
 try:
+    import board_profiles  # sibling module: tools/boards/*.json
+    HAVE_BOARD_PROFILES = True
+except ImportError:
+    board_profiles = None
+    HAVE_BOARD_PROFILES = False
+
+try:
     import tkinter as tk
     import tkinter.font  # noqa: F401  (for tk.font.Font measuring)
     from tkinter import filedialog, messagebox, ttk
@@ -111,37 +118,40 @@ FIXED_REGIONS = [
 ]
 
 # Canvas colors per segment kind/name: (fill, used-fill).
-# Plugin panel (../plugin-system-design.md, direction set
-# 2026-12-09): the base ROM is always compiled in and shown
-# locked; modules are checkboxes. Sizes are the module's own
-# code only - shared subsystems (BLE stack, PetLink, mood
-# engine) are base and never charged to a module.
+# Plugin panel (../plugin-system-design.md; recore ruling
+# Dec 28, 2026): CORE is always compiled in and shown locked -
+# display/moods, buttons, buzzer, PetLink, authorize,
+# postcards/text cards, settings, pack push. Everything else is
+# a plugin checkbox. Authorize is core (landed v3.4.24), NOT a
+# module - the old "Approval token" checkbox is retired.
 BASE_FEATURES = [
-    "PetLink (agent link)",
-    "BLE subsystem",
+    "Display + moods",
+    "Buttons",
     "Buzzer / audio",
-    "Mood engine + mood map",
-    "Postcards",
+    "PetLink (agent link)",
+    "Authorize",
+    "Postcards + text cards",
+    "Settings",
+    "Pack push",
 ]
-# size_est: bytes the module adds to the app image.
+# size_est: bytes the plugin adds to the app image.
 # included_now: compiled into the current release firmware, so
 # the projection anchors on the selected ROM and only charges
-# the delta. Battles was measured from the v3.4.2 ELF symbol
-# table (~6.8 KB of Battle:: code); Alarm/Approval are unbuilt
-# and their numbers are estimates, labeled as such in the UI.
+# the delta. Battles (plugin #1, extracted v3.5.0) toggles via
+# OPENPET_PLUGIN_BATTLES in the firmware build; its size is
+# measured from the with/without build delta (see BUILDLOG).
+# Alarm is unbuilt; its number is an estimate, labeled as such.
 MODULES = [
-    {"key": "battles", "label": "Battles", "size_est": 7000,
+    {"key": "battles", "label": "Battles", "size_est": 303000,
      "included_now": True,
-     "note": "measured from firmware symbols"},
+     "note": "plugin #1 (v3.5.0); measured with/without delta, incl. BLE stack"},
     {"key": "alarm", "label": "Alarm clock", "size_est": 8000,
-     "included_now": False, "note": "estimate, not built yet"},
-    {"key": "approval", "label": "Approval token", "size_est": 6000,
      "included_now": False, "note": "estimate, not built yet"},
 ]
 # Projection anchor when no ROM file is selected: the current
 # release app image size. Update per release; the UI labels it.
-DEFAULT_APP_ANCHOR = 1820400   # sera-vice-v3.4.2-st7789-app.bin
-DEFAULT_APP_ANCHOR_LABEL = "v3.4.2 release"
+DEFAULT_APP_ANCHOR = 1596464   # sera-vice-v3.4.30-st7789-app.bin
+DEFAULT_APP_ANCHOR_LABEL = "v3.4.30 release"
 
 SEGMENT_COLORS = {
     "fixed":     ("#8d9db6", "#5f718f"),
@@ -1256,6 +1266,7 @@ class ConfiguratorApp:
         self._build_pack_panel(tab_packs)
         self._build_flash_panel(tab_firmware)
         self._build_device_name_panel(tab_firmware)
+        self._build_board_panel(tab_firmware)
         self._build_plugin_panel(tab_firmware)
         self._build_storage_frame(root)
 
@@ -2314,6 +2325,77 @@ class ConfiguratorApp:
         self.device_name_status.config(text="asking the device...")
 
     # -----------------------------------------------------------------
+    # Firmware tab - board profile dropdown (tools/boards/*.json)
+    # -----------------------------------------------------------------
+    def _build_board_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="Board profile")
+        frame.pack(fill="x", padx=8, pady=4)
+        self.board_profiles = {}
+        if HAVE_BOARD_PROFILES:
+            try:
+                self.board_profiles = board_profiles.load_profiles()
+            except Exception as exc:
+                ttk.Label(frame, text="board profiles failed to "
+                          "load: %s" % exc,
+                          foreground="#b00020").pack(
+                              anchor="w", padx=6, pady=4)
+        if not self.board_profiles:
+            ttk.Label(frame, text="No board profiles found "
+                      "(tools/boards/*.json).").pack(
+                          anchor="w", padx=6, pady=4)
+            self.board_var = tk.StringVar(value="")
+            return
+        # Reference board first, then alphabetical by name.
+        ids = sorted(self.board_profiles,
+                     key=lambda i: (
+                         self.board_profiles[i].get("status")
+                         != "reference",
+                         self.board_profiles[i].get("name", i)))
+        saved = self.settings.get("board_profile", "")
+        self.board_var = tk.StringVar(
+            value=saved if saved in self.board_profiles else ids[0])
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=6, pady=(4, 0))
+        ttk.Label(row, text="Board:").pack(side="left")
+        combo = ttk.Combobox(
+            row, textvariable=self.board_var, state="readonly",
+            values=ids, width=34)
+        combo.pack(side="left", padx=4)
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e: self._board_changed())
+        self.board_summary = ttk.Label(frame, wraplength=900)
+        self.board_summary.pack(anchor="w", padx=6, pady=4)
+        self._board_changed()
+
+    def _board_changed(self):
+        profile = self.board_profiles.get(self.board_var.get())
+        if not profile:
+            return
+        self.settings["board_profile"] = self.board_var.get()
+        save_settings(self.settings)
+        chip = profile.get("chip", {})
+        disp = profile.get("display", {})
+        buttons = profile.get("buttons", {})
+        piezo = profile.get("piezo", {})
+        todos = board_profiles.collect_todos(profile) \
+            if HAVE_BOARD_PROFILES else []
+        self.board_summary.config(text=(
+            "%s [%s] - %s, %s MB flash / %s MB PSRAM, "
+            "%sx%s display (%s), %s buttons (%s), piezo %s. "
+            "%d unknown field(s) still to probe. Selection is "
+            "recorded for the future compile tab; it does not "
+            "change flashing or compile a ROM yet."
+            % (profile.get("name", "?"),
+               profile.get("status", "?"),
+               chip.get("variant", "?"), chip.get("flash_mb", "?"),
+               chip.get("psram_mb", "?"),
+               disp.get("width", "?"), disp.get("height", "?"),
+               ", ".join(disp.get("drivers", [])) or "?",
+               buttons.get("count", "?"), buttons.get("ux", "?"),
+               "onboard" if piezo.get("onboard") else "add-on",
+               len(todos))))
+
+    # -----------------------------------------------------------------
     # Firmware tab - plugin checkboxes (build-time modules)
     # -----------------------------------------------------------------
     def _build_plugin_panel(self, parent):
@@ -2356,10 +2438,11 @@ class ConfiguratorApp:
         # imply the flashed ROM reflects these checkboxes.
         ttk.Label(frame, text="Projected size in the storage bar "
                               "below is an estimate. Selecting "
-                              "modules does not yet compile a "
+                              "plugins does not yet compile a "
                               "custom ROM - the ROM builder compile "
-                              "step is coming; flashing writes the "
-                              "file selected above, unchanged.",
+                              "step (driving OPENPET_PLUGIN_* "
+                              "defines) is coming; flashing writes "
+                              "the file selected above, unchanged.",
                   wraplength=900).pack(anchor="w", padx=6, pady=4)
 
     def selected_plugins(self):
@@ -2915,10 +2998,13 @@ def run_selftest():
     check("projection baseline = anchor",
           projected_app_size(anchor, {"battles"}) == anchor)
     check("projection adds unbuilt modules",
-          projected_app_size(anchor, {"battles", "alarm", "approval"})
-          == anchor + 8000 + 6000)
+          projected_app_size(anchor, {"battles", "alarm"})
+          == anchor + 8000)
+    check("authorize is core, not a plugin checkbox",
+          all(m["key"] != "approval" for m in MODULES)
+          and any("Authorize" in f for f in BASE_FEATURES))
     check("projection subtracts deselected included module",
-          projected_app_size(anchor, set()) == anchor - 7000)
+          projected_app_size(anchor, set()) == anchor - 303000)
     check("projection over-budget is representable",
           projected_app_size(0x1F0000, {"battles", "alarm"})
           > 0x1F0000)
@@ -3234,6 +3320,11 @@ def run_smoke():
     assert tabs == ["Connect", "Configure", "Security",
                     "Theme Packs", "Firmware"], tabs
     assert app.storage_canvas.winfo_exists()
+    # Board dropdown (Dec 28): profiles loaded, reference first,
+    # summary populated; plugin panel is battles+alarm only.
+    assert app.board_var.get() in app.board_profiles
+    assert app.board_summary.cget("text")
+    assert set(app.plugin_vars) == {"battles", "alarm"}
     # Security tab: keys start empty, generate fills memory only
     # (settings must not gain the value), clear wipes it.
     assert all(not v.get() for v in app.key_vars.values())
