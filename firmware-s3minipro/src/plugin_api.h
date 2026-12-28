@@ -1,5 +1,5 @@
 // =====================================================================
-//  plugin_api.h - the OpenPET plugin contract (v3.5.0, Dec 28, 2026)
+//  plugin_api.h - the OpenPET plugin contract (v3.5.1, Dec 28, 2026)
 // ---------------------------------------------------------------------
 //  Marcus's recore ruling (Dec 28, 2026): battles move OUT of core
 //  into the first plugin; the R1 core app is display/moods,
@@ -60,6 +60,35 @@
 //      pulses the top-left badge), 2 = linked/active (solid).
 //      One badge shared by all plugins; highest state wins.
 //
+//  RELAY NAMESPACE (contract v2, v3.5.1, Marcus Dec 28, 2026):
+//  "We can't have plugins changing the relay." So the relay
+//  allow-lists ONE generic pattern, forever:
+//      agent -> device   plugin.<id>.set / plugin.<id>.get
+//      device -> agent   plugin.<id>.reply
+//  Core (petlink.h + plugins.h dispatch) routes by <id> to the
+//  ONE compiled-in plugin whose descriptor id matches, and only
+//  ever to that plugin's own namespace: a plugin cannot claim a
+//  core verb (authorize, mood.set, settings, postcards - those
+//  types never reach dispatch), cannot answer for another
+//  plugin, and a PET without the plugin compiled in replies
+//  ok:false error:"not present" honestly. Live-only: an offline
+//  PET gets a relay-synthesized "device offline" reply, never a
+//  stale queued command. Wire shape:
+//      {"type":"plugin.battles.get","id":"<req id>","data":{...}}
+//      {"type":"plugin.battles.reply","id":"<req id>","ok":true,
+//       "data":{...}}            (or "ok":false,"error":"...")
+//  "data" is optional on requests, always a JSON object when
+//  present, bounded (relay: whole message <= 4096 B; firmware:
+//  serialized data <= 2048 B). The handler receives data as a
+//  JSON-object string ("{}" when absent) and fills RelayReply:
+//  ok + a JSON-object string in data[], or !ok + error[].
+//  Reply data is capped at 511 chars - stats-sized, not a file
+//  channel. Handler is OPTIONAL (nullptr = replies
+//  "not supported"); a get-only plugin answers set with
+//  ok:false error:"set not supported" rather than inventing
+//  fake config. Handlers run in the PetLink receive path: be
+//  quick, never block, never grab the screen from here.
+//
 //  Buttons: plugins do NOT read buttons directly. Menu entries
 //  and menu pages (menu.h pageButton) are the input surface;
 //  core owns button routing and PetLink button events. A plugin
@@ -90,17 +119,39 @@ struct Services {
   void (*sendEvent)(const char* event, const char* detail);
 };
 
+// What a relay handler fills in (contract v2, above). Core
+// pre-zeroes it; handler sets ok and data (JSON object string)
+// or leaves ok false and sets error (short machine-ish string).
+struct RelayReply {
+  bool ok;
+  char data[512];
+  char error[64];
+};
+
+// Optional relay handler: isSet distinguishes plugin.<id>.set
+// (agent pushes config) from plugin.<id>.get (agent pulls
+// stats/data). dataJson is the request's "data" object,
+// serialized ("{}" when the agent sent none).
+typedef void (*RelayHandler)(bool isSet, const char* dataJson,
+                             RelayReply& reply);
+
 // One compiled-in plugin. id is the stable machine name (matches
-// the OPENPET_PLUGIN_<ID> define and the configurator checkbox
-// key); name is for humans (serial log, About page someday).
+// the OPENPET_PLUGIN_<ID> define, the configurator checkbox key,
+// and the relay namespace plugin.<id>.* - so ids are
+// [a-z][a-z0-9_-]{0,23}); name is for humans (serial log,
+// About page someday). relay may be nullptr.
 struct Plugin {
   const char* id;
   const char* name;
+  const char* version;  // plugin's own version, e.g. "1.0" -
+                        // reported in the bin manifest
+                        // (manifest.h, included-only list)
   void (*setup)(const Services& services);
   void (*loop)();
   bool (*displayActive)();
   bool (*busy)();
   int (*iconState)();
+  RelayHandler relay;
 };
 
 }  // namespace PluginApi

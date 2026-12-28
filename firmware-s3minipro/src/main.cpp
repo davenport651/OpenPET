@@ -145,6 +145,7 @@
 #include "faces.h"
 #include "gallery.h"
 #include "jingles.h"
+#include "manifest.h"
 #include "menu.h"
 #include "petlink.h"
 #include "plugins/plugins.h"
@@ -696,6 +697,19 @@ bool pluginBattleFramesHook() { return ThemePack::hasBattleFrames(); }
 void pluginEventHook(const char* event, const char* detail) {
   PetLink::sendEvent(event, detail);
 }
+// Plugin relay namespace (v3.5.1): petlink.h validated the
+// envelope; core dispatch routes to the one matching plugin.
+void pluginRelayHook(const char* pluginId, bool isSet,
+                     const char* dataJson, bool& ok, char* dataOut,
+                     size_t dataCap, char* errorOut, size_t errorCap) {
+  PluginApi::RelayReply reply;
+  Plugins::dispatchRelay(pluginId, isSet, dataJson, reply);
+  ok = reply.ok;
+  strncpy(dataOut, reply.data, dataCap - 1);
+  dataOut[dataCap - 1] = '\0';
+  strncpy(errorOut, reply.error, errorCap - 1);
+  errorOut[errorCap - 1] = '\0';
+}
 
 // ---------------------------------------------------------------------
 //  Buttons - simple polled debounce (LOLIN's example uses interrupts;
@@ -1168,6 +1182,7 @@ void setup() {
   PetLink::onApproval(petlinkApproval);
   PetLink::onApprovalTest(serialApprovalTest);
   PetLink::onApprovalTestCancel(serialApprovalTestCancel);
+  PetLink::onPluginRelay(pluginRelayHook);  // v3.5.1 namespace
   Authorize::init(tft, authorizeRestoreHook, authorizeChirpHook,
                   authorizeSecretHook, authorizeAnswerHook);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
@@ -1197,6 +1212,9 @@ void setup() {
 
   Serial.printf("OpenPET v%s booted (%s).\n", PetLink::FW_VERSION,
                 PetLink::displayName().c_str());
+  // Embedded build manifest (v3.5.1): same string the
+  // configurator reads out of the .bin before flashing.
+  Serial.printf("[manifest] %s\n", Manifest::text());
 #ifdef SERA_PANEL_GC9A01
   Serial.println("Panel build: GC9A01");
 #elif defined(SERA_PANEL_ST7789)

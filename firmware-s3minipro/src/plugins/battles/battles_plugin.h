@@ -1,5 +1,5 @@
 // =====================================================================
-//  battles_plugin.h - Battles, the first OpenPET plugin (v3.5.0)
+//  battles_plugin.h - Battles, the first OpenPET plugin (v3.5.1)
 // ---------------------------------------------------------------------
 //  Registration seam only: the encounter engine is battle.h beside
 //  this file (BLE search, info exchange, sprite script, resolver
@@ -94,10 +94,46 @@ inline bool busy() { return Battle::state() != Battle::IDLE; }
 
 inline int iconState() { return Battle::iconState(); }
 
+// Relay namespace handler (contract v2, v3.5.1): the exemplar
+// for plugin.<id>.get/.set. Battles is GET-ONLY today - there
+// is no agent-settable battle config yet (queue preferences
+// arrive with the sprite-exchange/queue chunk), so set answers
+// honestly instead of inventing fake config:
+//   -> {"type":"plugin.battles.get","id":"r1"}
+//   <- {"type":"plugin.battles.reply","id":"r1","ok":true,
+//       "data":{"state":"idle","level":1,"hp":20,"atk":7,
+//               "def":3,"spd":5,"stats_model":"placeholder"}}
+// Stats are the same placeholder model the Stats page shows
+// (battle-stats-design.md); when the real model is ruled, this
+// reply grows fields - the envelope does not change.
+inline void relay(bool isSet, const char* /*dataJson*/,
+                  PluginApi::RelayReply& reply) {
+  if (isSet) {
+    reply.ok = false;
+    strncpy(reply.error, "set not supported",
+            sizeof(reply.error) - 1);
+    return;
+  }
+  const char* state = "idle";
+  switch (Battle::state()) {
+    case Battle::SEARCHING: state = "searching"; break;
+    case Battle::LINKED:    state = "linked";    break;
+    case Battle::BATTLING:  state = "battling";  break;
+    default: break;
+  }
+  snprintf(reply.data, sizeof(reply.data),
+           "{\"state\":\"%s\",\"level\":%d,\"hp\":%d,"
+           "\"atk\":%d,\"def\":%d,\"spd\":%d,"
+           "\"stats_model\":\"placeholder\"}",
+           state, Battle::g_us.lvl, Battle::g_us.hp,
+           Battle::g_us.atk, Battle::g_us.def, Battle::g_us.spd);
+  reply.ok = true;
+}
+
 inline const PluginApi::Plugin& descriptor() {
   static const PluginApi::Plugin plugin = {
-      "battles", "Battles", setup, loop,
-      displayActive, busy, iconState};
+      "battles", "Battles", "1.0", setup, loop,
+      displayActive, busy, iconState, relay};
   return plugin;
 }
 

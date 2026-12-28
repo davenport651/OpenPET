@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -40,6 +41,43 @@ DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack", "image.ack",
 AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get",
                    "image.begin", "image.chunk", "image.end",
                    "approval.request"}
+
+# Plugin namespace (firmware v3.5.1, Marcus Dec 28, 2026: "We
+# can't have plugins changing the relay"). ONE generic pattern,
+# allow-listed once, forever - a new plugin needs NO relay
+# change. Core firmware dispatch routes by <id> to the matching
+# compiled-in plugin only; a plugin can never claim a core verb
+# (core types have no "plugin." prefix and are matched first on
+# the device). Live-only both ways: no pending-slot queueing,
+# an offline device gets a synthesized ok:false reply.
+#   agent -> device:  plugin.<id>.set / plugin.<id>.get
+#   device -> agent:  plugin.<id>.reply
+# <id>: [a-z][a-z0-9_-]{0,23}. Request "id" (correlation) is a
+# string of 1..64 chars; "data", when present, must be a JSON
+# object (whole message already capped at MAX_MSG_BYTES; the
+# firmware additionally bounds serialized data to 2048 B).
+PLUGIN_ID = r"[a-z][a-z0-9_-]{0,23}"
+PLUGIN_REQUEST_RE = re.compile(rf"^plugin\.({PLUGIN_ID})\.(set|get)$")
+PLUGIN_REPLY_RE = re.compile(rf"^plugin\.({PLUGIN_ID})\.reply$")
+
+
+def plugin_request(mtype):
+    """(plugin_id, verb) if mtype is a valid plugin request."""
+    if not isinstance(mtype, str):
+        return None
+    m = PLUGIN_REQUEST_RE.match(mtype)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def valid_plugin_payload(obj):
+    """Bounds for a plugin request/reply body (either direction)."""
+    req_id = obj.get("id")
+    if not isinstance(req_id, str) or not 1 <= len(req_id) <= 64:
+        return False
+    data = obj.get("data")
+    if data is not None and not isinstance(data, dict):
+        return False
+    return True
 
 # Postcard discipline (v3.3): a postcard is 1-2 raw RGB565 frames of
 # 32768 B, base64-chunked at <= 3072 chars per chunk (which keeps
@@ -126,6 +164,10 @@ class Relay:
         elif mtype in ("event", "mood.ack", "image.ack",
                        "approval.answer"):
             await self.forward_to_agent(device_id, obj)
+        elif (isinstance(mtype, str) and PLUGIN_REPLY_RE.match(mtype)
+              and valid_plugin_payload(obj)
+              and isinstance(obj.get("ok"), bool)):
+            await self.forward_to_agent(device_id, obj)
         # anything else: dropped
 
     # -- agent messages ---------------------------------------------
@@ -202,6 +244,23 @@ class Relay:
                     "id": obj.get("id"),
                     "verdict": "offline",
                     "mac": "",
+                })
+        elif plugin_request(mtype) is not None:
+            # Plugin namespace: live-only, like approval.request.
+            # A set/get must never ride the pending slot and land
+            # stale; offline gets an honest synthesized reply
+            # (ok:false - the relay never fabricates plugin data).
+            plugin_id, _verb = plugin_request(mtype)
+            if not valid_plugin_payload(obj):
+                return  # malformed: dropped
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            else:
+                await self.send(self.agents[device_id], {
+                    "type": f"plugin.{plugin_id}.reply",
+                    "id": obj.get("id"),
+                    "ok": False,
+                    "error": "device offline",
                 })
         # anything else: dropped
 

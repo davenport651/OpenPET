@@ -1,5 +1,5 @@
 // =====================================================================
-//  plugins.h - compiled-in plugin registry (v3.5.0, Dec 28, 2026)
+//  plugins.h - compiled-in plugin registry (v3.5.1, Dec 28, 2026)
 // ---------------------------------------------------------------------
 //  The one place that decides which plugins this ROM carries.
 //  Each plugin has a compile-time toggle:
@@ -17,8 +17,11 @@
 //
 //  Adding a plugin: create src/plugins/<name>/<name>_plugin.h
 //  with a descriptor() (see battles/ for the exemplar), add its
-//  toggle + include + registry line below. Nothing in core
-//  changes - that is the point of the seam (plugin_api.h).
+//  toggle + include + registry line below, AND its conditional
+//  entry in ../manifest.h (the embedded bin manifest lists
+//  included plugins + versions; forgetting under-reports).
+//  Nothing else in core changes - that is the point of the
+//  seam (plugin_api.h).
 // =====================================================================
 #pragma once
 
@@ -93,6 +96,59 @@ inline int iconState() {
     if (st > best) best = st;
   }
   return best;
+}
+
+// ---- relay namespace dispatch (contract v2, v3.5.1) --------------
+// Core-owned routing for plugin.<id>.set/.get (plugin_api.h).
+// The id is validated here AND in petlink.h AND at the relay -
+// containment in depth, because this is the one place agent
+// input reaches plugin code. A plugin only ever sees its own
+// namespace; core verbs never reach this function.
+inline bool validPluginId(const char* id) {
+  if (!id || id[0] < 'a' || id[0] > 'z') return false;
+  size_t n = 0;
+  for (const char* c = id; *c; c++, n++) {
+    bool ok = (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') ||
+              *c == '_' || *c == '-';
+    if (!ok || n >= 24) return false;
+  }
+  return n >= 1;
+}
+
+inline void dispatchRelay(const char* pluginId, bool isSet,
+                          const char* dataJson,
+                          PluginApi::RelayReply& reply) {
+  reply.ok = false;
+  reply.data[0] = '\0';
+  strncpy(reply.error, "not present", sizeof(reply.error) - 1);
+  reply.error[sizeof(reply.error) - 1] = '\0';
+  if (!validPluginId(pluginId)) {
+    strncpy(reply.error, "bad plugin id", sizeof(reply.error) - 1);
+    return;
+  }
+  int count;
+  const PluginApi::Plugin* const* table = registry(count);
+  for (int i = 0; i < count; i++) {
+    if (strcmp(table[i]->id, pluginId) != 0) continue;
+    if (!table[i]->relay) {
+      strncpy(reply.error, "not supported", sizeof(reply.error) - 1);
+      return;
+    }
+    table[i]->relay(isSet, dataJson ? dataJson : "{}", reply);
+    reply.data[sizeof(reply.data) - 1] = '\0';  // handler-proof
+    // A handler that claims ok must hand back a JSON object;
+    // anything else is a plugin bug, reported, never forwarded
+    // as-is into the reply envelope.
+    if (reply.ok && reply.data[0] != '{') {
+      reply.ok = false;
+      strncpy(reply.error, "bad plugin reply", sizeof(reply.error) - 1);
+    }
+    if (!reply.ok && reply.error[0] == '\0')
+      strncpy(reply.error, "plugin error", sizeof(reply.error) - 1);
+    reply.error[sizeof(reply.error) - 1] = '\0';
+    return;
+  }
+  // No compiled-in plugin with that id: "not present" stands.
 }
 
 }  // namespace Plugins

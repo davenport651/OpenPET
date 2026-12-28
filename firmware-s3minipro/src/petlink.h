@@ -23,12 +23,19 @@
 //     We keep server_time as our clock (design: the board gains a
 //     clock from the relay, no NTP work).
 //   * Device -> agent allow-list is ONLY: heartbeat, event, mood.ack,
-//     image.ack (v3.3), approval.answer (v3.4.24). In particular there is no "status" message
+//     image.ack (v3.3), approval.answer (v3.4.24), and the plugin
+//     namespace reply plugin.<id>.reply (v3.5.1, below). In
+//     particular there is no "status" message
 //     from the device: a forwarded "status.get" is answered with a
 //     fresh heartbeat (the relay caches the latest heartbeat for
 //     offline answers).
 //   * Agent -> device (forwarded by the relay): mood.set, mood.clear,
-//     status.get, approval.request (v3.4.24, authorize.h), and
+//     status.get, approval.request (v3.4.24, authorize.h),
+//     plugin.<id>.set / plugin.<id>.get (v3.5.1 - the ONE generic
+//     plugin namespace pattern the relay allow-lists forever, so
+//     plugins never change the relay; core dispatch in
+//     plugins.h routes to the matching plugin only, reply is
+//     plugin.<id>.reply {id, ok, data|error}, live-only), and
 //     (v3.3) image.begin / image.chunk / image.end -
 //     the postcard push: 1-2 raw RGB565 frames (32768 B each, the
 //     theme-pack frame format) arrive base64-chunked, are verified
@@ -109,7 +116,7 @@
 
 namespace PetLink {
 
-const char* const FW_VERSION = "3.5.0";  // recore: battles -> plugin (Dec 28, 2026)
+constexpr const char* FW_VERSION = "3.5.1";  // plugin relay namespace + bin manifest (Dec 28, 2026)
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -167,6 +174,17 @@ typedef void (*ApprovalHandler)(const char* id, const char* prompt,
 // parses the line, authorize.h owns the prompt + signing.
 typedef void (*ApprovalTestHandler)(const char* nonce);
 typedef void (*ApprovalTestCancelHandler)(const char* nonce);
+// Plugin relay namespace (v3.5.1, plugin_api.h contract v2):
+// petlink.h parses/validates plugin.<id>.set/.get and owns the
+// reply envelope; main.cpp glue hands the request to core
+// dispatch (Plugins::dispatchRelay). The handler fills
+// dataJson (JSON object string, <=511 chars) + ok, or error.
+// petlink.h deliberately does not include plugin_api.h - the
+// seam is plain buffers, like every other callback here.
+typedef void (*PluginRelayHandler)(const char* pluginId, bool isSet,
+                                   const char* dataJson, bool& ok,
+                                   char* dataOut, size_t dataCap,
+                                   char* errorOut, size_t errorCap);
 
 MoodProvider g_moodProvider = nullptr;
 MoodSetHandler g_moodSetHandler = nullptr;
@@ -175,6 +193,7 @@ ImageHandler g_imageHandler = nullptr;
 ApprovalHandler g_approvalHandler = nullptr;
 ApprovalTestHandler g_approvalTestHandler = nullptr;
 ApprovalTestCancelHandler g_approvalTestCancelHandler = nullptr;
+PluginRelayHandler g_pluginRelayHandler = nullptr;
 char g_packName[27] = "";
 
 inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
@@ -187,6 +206,9 @@ inline void onApprovalTest(ApprovalTestHandler fn) {
 }
 inline void onApprovalTestCancel(ApprovalTestCancelHandler fn) {
   g_approvalTestCancelHandler = fn;
+}
+inline void onPluginRelay(PluginRelayHandler fn) {
+  g_pluginRelayHandler = fn;
 }
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
@@ -380,6 +402,33 @@ inline void sendImageAck(const char* id, bool shown, const char* reason) {
   doc["id"] = id;
   doc["shown"] = shown;
   if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+
+// Plugin namespace reply (v3.5.1): plugin.<id>.reply, the only
+// device->agent plugin type. dataJson must be a JSON object
+// string (dispatch guarantees it); it is embedded as a real
+// object, not a quoted string.
+inline void sendPluginReply(const char* pluginId, const char* reqId,
+                            bool ok, const char* dataJson,
+                            const char* error) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  char type[40];
+  snprintf(type, sizeof(type), "plugin.%s.reply", pluginId);
+  doc["type"] = type;
+  doc["id"] = reqId ? reqId : "";
+  doc["ok"] = ok;
+  if (ok) {
+    JsonDocument data;
+    if (dataJson && !deserializeJson(data, dataJson) &&
+        data.is<JsonObject>())
+      doc["data"] = data;
+    else
+      doc["data"] = JsonObject();
+  } else {
+    doc["error"] = error ? error : "plugin error";
+  }
   sendJson(doc);
 }
 
@@ -648,6 +697,74 @@ inline void handleText(uint8_t* payload, size_t length) {
     if (g_approvalHandler)
       g_approvalHandler(id ? id : "", prompt ? prompt : "",
                         cls ? cls : "", timeoutS, mac ? mac : "");
+    return;
+  }
+
+  // Plugin namespace (v3.5.1): plugin.<id>.set / plugin.<id>.get.
+  // Checked AFTER every core verb, so a plugin id can never
+  // shadow one (core types have no "plugin." prefix anyway -
+  // belt and suspenders). Validation here mirrors the relay's:
+  // id [a-z][a-z0-9_-]{0,23}, request id <= 64 chars, data an
+  // object whose serialization fits 2048 B. Anything malformed
+  // gets a clean error reply when we can still name the plugin,
+  // else a silent drop - never a crash, never dispatch.
+  if (strncmp(type, "plugin.", 7) == 0) {
+    const char* rest = type + 7;
+    const char* dot = strrchr(rest, '.');
+    bool isSet = dot && strcmp(dot, ".set") == 0;
+    bool isGet = dot && strcmp(dot, ".get") == 0;
+    char pluginId[25] = "";
+    bool idOk = false;
+    if (dot && (isSet || isGet)) {
+      size_t idLen = (size_t)(dot - rest);
+      if (idLen >= 1 && idLen <= 24) {
+        memcpy(pluginId, rest, idLen);
+        pluginId[idLen] = '\0';
+        idOk = pluginId[0] >= 'a' && pluginId[0] <= 'z';
+        for (size_t i = 1; idOk && i < idLen; i++) {
+          char c = pluginId[i];
+          idOk = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '_' || c == '-';
+        }
+      }
+    }
+    if (!idOk) {
+      Serial.printf("[link] malformed plugin type '%s' - dropped\n",
+                    type);
+      return;
+    }
+    const char* reqId = doc["id"];
+    if (!reqId) reqId = "";
+    if (strlen(reqId) > 64) {
+      sendPluginReply(pluginId, "", false, nullptr, "bad request id");
+      return;
+    }
+    // data: optional, object-only, bounded.
+    char dataJson[2049] = "{}";
+    if (!doc["data"].isNull()) {
+      if (!doc["data"].is<JsonObject>()) {
+        sendPluginReply(pluginId, reqId, false, nullptr,
+                        "data must be object");
+        return;
+      }
+      if (measureJson(doc["data"]) >= sizeof(dataJson)) {
+        sendPluginReply(pluginId, reqId, false, nullptr,
+                        "data too large");
+        return;
+      }
+      serializeJson(doc["data"], dataJson, sizeof(dataJson));
+    }
+    bool ok = false;
+    char dataOut[512] = "";
+    char errorOut[64] = "not present";
+    if (g_pluginRelayHandler)
+      g_pluginRelayHandler(pluginId, isSet, dataJson, ok, dataOut,
+                           sizeof(dataOut), errorOut,
+                           sizeof(errorOut));
+    Serial.printf("[link] plugin.%s.%s id=%s -> %s\n", pluginId,
+                  isSet ? "set" : "get", reqId,
+                  ok ? "ok" : errorOut);
+    sendPluginReply(pluginId, reqId, ok, dataOut, errorOut);
     return;
   }
 

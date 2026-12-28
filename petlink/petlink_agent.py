@@ -4,8 +4,9 @@
 The device dials OUT to the relay; this client dials out too, says
 hello with the *agent* key, and the relay forwards an allow-list of
 JSON messages between the pair. It never becomes a generic proxy:
-only hello / mood.set / mood.clear / status.get go out, and only
-heartbeat / event / mood.ack come back.
+only the allow-listed types go out (mood, postcards, authorize,
+and the generic plugin namespace plugin.<id>.set/.get), and only
+allow-listed replies come back.
 
 Protocol: ../petlink-relay-design.md  |  Relay: petlink_relay.py
 Firmware wire names: firmware-s3minipro/src/petlink.h
@@ -17,6 +18,8 @@ Usage (key is NEVER a CLI argument — it would land in shell history):
     python3 petlink_agent.py mood happy [--hold 600] [--reason "build done"]
     python3 petlink_agent.py clear
     python3 petlink_agent.py approve "Run the build?" [--class shell]
+    python3 petlink_agent.py plugin battles get                   # plugin stats
+    python3 petlink_agent.py plugin alarm set '{"wake":"07:00"}'  # plugin config
     python3 petlink_agent.py postcard pic.png [--hold 600]        # still
     python3 petlink_agent.py postcard f1.png f2.png [--hold 600]  # animation
 
@@ -193,6 +196,39 @@ async def cmd_clear(args, key):
         msg_id = str(uuid.uuid4())
         await ws.send(json.dumps({"type": "mood.clear", "id": msg_id}))
         print(f"-> mood.clear id={msg_id}")
+        await listen_for(ws, args.wait)
+    finally:
+        await ws.close()
+
+
+# ---- plugin namespace (firmware v3.5.1) ------------------------------
+# plugin.<id>.set/.get -> plugin.<id>.reply {id, ok, data|error}.
+# One generic pattern in the relay allow-list, forever: new
+# plugins need no relay change. Live-only - an offline device
+# gets a relay-synthesized ok:false "device offline" reply, and
+# a PET without the plugin compiled in replies "not present".
+
+async def cmd_plugin(args, key):
+    data = None
+    if args.data:
+        try:
+            data = json.loads(args.data)
+        except ValueError:
+            print("data must be a JSON object, e.g. '{\"wake\":\"07:00\"}'")
+            return
+        if not isinstance(data, dict):
+            print("data must be a JSON object, e.g. '{\"wake\":\"07:00\"}'")
+            return
+    ws = await connect(args, key)
+    try:
+        msg_id = str(uuid.uuid4())
+        msg = {"type": f"plugin.{args.plugin_id}.{args.verb}",
+               "id": msg_id}
+        if data is not None:
+            msg["data"] = data
+        await ws.send(json.dumps(msg))
+        print(f"-> {msg['type']} id={msg_id}"
+              + (f" data={args.data}" if args.data else ""))
         await listen_for(ws, args.wait)
     finally:
         await ws.close()
@@ -393,6 +429,16 @@ def main():
     p_mood.set_defaults(func=cmd_mood)
 
     sub.add_parser("clear", help="clear a pushed mood").set_defaults(func=cmd_clear)
+
+    p_plugin = sub.add_parser(
+        "plugin", help="plugin namespace: plugin.<id>.set/.get "
+                       "(firmware v3.5.1+)")
+    p_plugin.add_argument("plugin_id", help="plugin id, e.g. battles")
+    p_plugin.add_argument("verb", choices=["get", "set"])
+    p_plugin.add_argument("data", nargs="?", default=None,
+                          help="optional JSON object, "
+                               "e.g. '{\"wake\":\"07:00\"}'")
+    p_plugin.set_defaults(func=cmd_plugin)
 
     p_card = sub.add_parser("postcard",
                             help="push a postcard: 1 image = still, "
