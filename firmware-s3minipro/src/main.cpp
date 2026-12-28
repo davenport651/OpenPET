@@ -1,5 +1,16 @@
 // =====================================================================
-//  Sera-vice firmware v3.4 - LOLIN S3 Mini Pro
+//  Sera-vice firmware v3.5 - LOLIN S3 Mini Pro
+//
+//  v3.5.0 is the recore (Marcus, Dec 28, 2026): battles move OUT
+//  of core into the first plugin (src/plugins/battles/), behind
+//  the plugin contract in plugin_api.h and the registry in
+//  src/plugins/plugins.h. Core is now exactly: display/moods,
+//  buttons, buzzer, PetLink, authorize, postcards/text cards,
+//  settings, pack push. OPENPET_PLUGIN_BATTLES=0 builds core
+//  alone (no BLE at all) - see platformio.ini's nobattles env.
+//  Behaviour with battles compiled in is unchanged from v3.4.30,
+//  plus the Battles plugin registers its Stats page in Settings
+//  (Marcus's Dec 11 requirement, landed with the extraction).
 //
 //  v3.4.29 adds the Settings submenu (settings.h + menu.h,
 //  Marcus 2026-12-22): main menu is Battle! / Gallery / Settings /
@@ -110,8 +121,8 @@
 //    Left / OK / Right      press: green dot at the screen's bottom
 //                           edge (left / centre / right) - feedback
 //                           only, buttons no longer change her mood
-//    OK button, HOLD ~1 s   open the menu (Battle! / Gallery /
-//                           Settings / Exit; Settings holds
+//    OK button, HOLD ~1 s   open the menu (plugin entries, then
+//                           Gallery / Settings / Exit; Settings holds
 //                           Brightness / Mute / Wi-Fi / About /
 //                           Back / Exit); left/right cycle,
 //                           OK activates, ~10 s idle closes it
@@ -130,13 +141,13 @@
 #include <FastIMU.h>
 
 #include "authorize.h"
-#include "battle.h"
 #include "board_pins.h"
 #include "faces.h"
 #include "gallery.h"
 #include "jingles.h"
 #include "menu.h"
 #include "petlink.h"
+#include "plugins/plugins.h"
 #include "settings.h"
 #include "themepack.h"
 
@@ -261,13 +272,14 @@ void drawLinkIcon() {
   tft.fillCircle(cx, cy, 1, col);
 }
 
-// Bluetooth status glyph (v3.3) - a small badge in the top-left
-// corner, opposite the link icon. Battle::iconState() drives it:
-//   searching  blue, pulsing (badge redrawn by loop() on the beat)
-//   linked     solid green while she talks / battles
+// Plugin status glyph (v3.3 as the Bluetooth badge; v3.5.0
+// generalized) - a small badge in the top-left corner, opposite
+// the link icon. Plugins::iconState() drives it:
+//   working    blue, pulsing (badge redrawn by loop() on the beat)
+//   linked     solid green while a plugin is actively engaged
 //   idle       not drawn at all
-void drawBtIcon() {
-  int st = Battle::iconState();
+void drawPluginIcon() {
+  int st = Plugins::iconState();
   if (st == 0) return;
   const int bx = 2, by = 2;
   tft.fillRoundRect(bx, by, 18, 15, 3, tft.color565(25, 25, 25));
@@ -301,11 +313,11 @@ void drawCurrentFace(bool blink = false) {
   if (Authorize::active()) return;  // approval prompt owns the screen
   if (Gallery::active()) return;  // gallery viewer owns the screen
   if (Menu::isOpen()) return;  // menu owns the screen (menu.h)
-  if (Battle::displayActive()) return;  // battle draws its own frames
+  if (Plugins::displayActive()) return;  // battle draws its own frames
   if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
     uint8_t idx = stepPhase ? ThemePack::EXTRA_WALK_1 : ThemePack::EXTRA_WALK_0;
     if (ThemePack::drawExtraFrame(tft, idx)) {
-      drawLinkIcon(); drawBtIcon(); drawButtonDot();
+      drawLinkIcon(); drawPluginIcon(); drawButtonDot();
       return;
     }
   }
@@ -313,7 +325,7 @@ void drawCurrentFace(bool blink = false) {
       ThemePack::active()) {
     int slot = (postcardFrames == 2 && postcardPhase == 1) ? 1 : 0;
     if (ThemePack::drawExtraFrame(tft, ThemePack::postcardFrameIndex(slot))) {
-      drawLinkIcon(); drawBtIcon(); drawButtonDot();
+      drawLinkIcon(); drawPluginIcon(); drawButtonDot();
       return;
     }
     // slot unreadable: fall through to the mood portrait
@@ -321,13 +333,13 @@ void drawCurrentFace(bool blink = false) {
   if (ThemePack::active()) {
     if (blink) return;  // portraits are finished pictures; they don't blink
     if (ThemePack::drawFrame(tft, (uint8_t)mood)) {
-      drawLinkIcon(); drawBtIcon(); drawButtonDot();
+      drawLinkIcon(); drawPluginIcon(); drawButtonDot();
       return;
     }
     // active but unreadable: fall through to the built-in face
   }
   drawFace(tft, mood, blink, animTick);
-  drawLinkIcon(); drawBtIcon(); drawButtonDot();
+  drawLinkIcon(); drawPluginIcon(); drawButtonDot();
 }
 
 // Which pack frame drawCurrentFace() would show right now, or -1
@@ -382,7 +394,7 @@ void drawMenuBackground() {
   }
   if (!spr.created()) {  // out of RAM: plain dark backdrop
     tft.fillScreen(tft.color565(12, 12, 14));
-    drawLinkIcon(); drawBtIcon();
+    drawLinkIcon(); drawPluginIcon();
     return;
   }
   int frame = currentFrameIndex();
@@ -398,7 +410,7 @@ void drawMenuBackground() {
     px[i] = (uint16_t)((dimmed >> 8) | (dimmed << 8));
   }
   spr.pushSprite(0, 0);
-  drawLinkIcon(); drawBtIcon();
+  drawLinkIcon(); drawPluginIcon();
 }
 
 Mood restMood();  // defined just below; enterMood's auto path needs it
@@ -610,7 +622,7 @@ void petlinkApproval(const char* id, const char* prompt, const char* cls,
     Serial.println("[authorize] request dropped: bad HMAC");
     return;  // silent: an attacker learns nothing
   }
-  if (Authorize::active() || Battle::displayActive()) {
+  if (Authorize::active() || Plugins::displayActive()) {
     Serial.println("[authorize] busy - answering busy, agent queues");
     Authorize::sendSignedAnswer(id, "busy");
     return;
@@ -651,7 +663,7 @@ void serialApprovalTest(const char* nonce) {
                   nonce);
     return;
   }
-  if (Authorize::active() || Battle::displayActive()) {
+  if (Authorize::active() || Plugins::displayActive()) {
     Authorize::sendLocalTestError(nonce, "busy");
     return;
   }
@@ -668,30 +680,21 @@ void serialApprovalTestCancel(const char* nonce) {
 }
 
 // ---------------------------------------------------------------------
-//  Battle glue (v3.3) - battle.h runs the encounter; these hooks are
-//  its hands on the mood engine and the display.
+//  Plugin services (v3.5.0) - core's hands, offered to plugins
+//  through the PluginApi::Services table (plugin_api.h). These
+//  were the battle hooks before the recore; they are generic now
+//  and battles consume them like any future plugin will.
 // ---------------------------------------------------------------------
-void battleMoodHook(Mood m) { enterMood(m, 0); }        // sticky local
-void battleRestHook() { enterMood(MOOD_CONTENT, 0); }   // back to auto
-void battleDrawHook(uint8_t frameIndex) {
+void pluginMoodHook(Mood m) { enterMood(m, 0); }        // sticky local
+void pluginRestHook() { enterMood(MOOD_CONTENT, 0); }   // back to auto
+void pluginDrawHook(uint8_t frameIndex) {
   ThemePack::drawExtraFrame(tft, frameIndex);
   drawLinkIcon();
-  drawBtIcon();
+  drawPluginIcon();
 }
-bool battleFramesHook() { return ThemePack::hasBattleFrames(); }
-void battleEventHook(const char* event, const char* detail) {
+bool pluginBattleFramesHook() { return ThemePack::hasBattleFrames(); }
+void pluginEventHook(const char* event, const char* detail) {
   PetLink::sendEvent(event, detail);
-}
-
-// The menu's Battle entry (v3.4): the label follows the search
-// state, so the old long-press toggle survives as a menu choice -
-// "Battle!" starts a search, "Stop search" cancels the running
-// one (user-cancel: no grumpy face, as before).
-const char* battleMenuLabel() {
-  return (Battle::state() == Battle::SEARCHING ||
-          Battle::state() == Battle::LINKED)
-             ? "Stop search"
-             : "Battle!";
 }
 
 // ---------------------------------------------------------------------
@@ -746,8 +749,8 @@ void printHelp() {
                 "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help\n",
                 PetLink::FW_VERSION);
   Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
-                 "(Battle!/Gallery/Settings/Exit; left/right cycle, OK "
-                 "activates, idle ~10 s closes).");
+                 "(plugin entries + Gallery/Settings/Exit; left/right "
+                 "cycle, OK activates, idle ~10 s closes).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
   Serial.println("PetLink provisioning (one per line, values stored in NVS, "
@@ -1170,24 +1173,19 @@ void setup() {
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
   PetLink::init();
 
-  // Battle (v3.3): hooks only - the radio stays off until a search
-  // starts. Her battle identity is her PetLink device id when she
-  // has one, else a plain "openpet".
-  Battle::init(PetLink::g_cfg.deviceId.length()
-                   ? PetLink::g_cfg.deviceId.c_str()
-                   : "openpet",
-               battleMoodHook, battleRestHook, battleDrawHook,
-               battleFramesHook, battleEventHook);
-
-  // Menu (v3.4; two homes v3.4.29): core owns the tails
-  // (Settings/Exit on main, Back/Exit in settings); modules
-  // register into the home that fits - main for things you do,
-  // settings for things you configure (see menu.h header).
+  // Plugins (v3.5.0): core offers its services; each compiled-in
+  // plugin registers its menu entries (Battles: Battle! on main,
+  // Stats in settings). Menu::init first - registration needs it.
+  // Plugin order is registry order, so Battle! stays first.
+  // Menu tails stay core-owned (Settings/Exit, Back/Exit).
   Menu::init(tft, drawMenuBackground, []() { drawCurrentFace(); });
-  Menu::Entry battleEntry = {nullptr, battleMenuLabel,
-                             []() { Battle::toggleSearch(); },
-                             nullptr, nullptr, nullptr, false, nullptr};
-  Menu::addEntry(battleEntry);
+  PluginApi::Services pluginServices = {
+      PetLink::g_cfg.deviceId.length()
+          ? PetLink::g_cfg.deviceId.c_str()
+          : "openpet",
+      pluginMoodHook, pluginRestHook, pluginDrawHook,
+      pluginBattleFramesHook, pluginEventHook};
+  Plugins::setupAll(pluginServices);
   // Gallery (v3.4.27): main-menu material (Marcus) - opens the card
   // viewer; the menu closes first (activate() mechanics), then the
   // viewer takes the screen.
@@ -1272,15 +1270,15 @@ void loop() {
   }
   if (!okLongFired && !Menu::isOpen() && !Gallery::active() &&
       btnOk.heldFor(1000) &&
-      !Battle::displayActive() && !Authorize::active()) {
+      !Plugins::displayActive() && !Authorize::active()) {
     okLongFired = true;
     noteActivity();
     Menu::open();
   }
   Authorize::loop();  // countdown + timeout=deny
-  Battle::loop();
-  if (Menu::isOpen() && Battle::displayActive()) Menu::preempt();
-  if (Gallery::active() && Battle::displayActive()) Gallery::preempt();
+  Plugins::loop();
+  if (Menu::isOpen() && Plugins::displayActive()) Menu::preempt();
+  if (Gallery::active() && Plugins::displayActive()) Gallery::preempt();
   Menu::loop();  // idle timeout
   Gallery::loop();  // idle timeout
 
@@ -1290,19 +1288,19 @@ void loop() {
     drawCurrentFace();
   }
 
-  // Bluetooth glyph: repaint on its pulse beat while searching, and
-  // whenever the battle state changes (face draws repaint it too).
-  static int lastBtIcon = 0;
-  static unsigned long lastBtBeat = 0;
-  int btIcon = Battle::iconState();
-  if (btIcon != lastBtIcon || (btIcon == 1 && now - lastBtBeat >= 250)) {
-    lastBtIcon = btIcon;
-    lastBtBeat = now;
+  // Plugin glyph: repaint on its pulse beat while working, and
+  // whenever the plugin state changes (face draws repaint it too).
+  static int lastPluginIcon = 0;
+  static unsigned long lastPluginBeat = 0;
+  int pluginIcon = Plugins::iconState();
+  if (pluginIcon != lastPluginIcon || (pluginIcon == 1 && now - lastPluginBeat >= 250)) {
+    lastPluginIcon = pluginIcon;
+    lastPluginBeat = now;
     if (Menu::isOpen() || Gallery::active()) {
       // The menu background repainted the badge bright on open;
       // don't pulse over the panel. Close repaints everything.
-    } else if (btIcon == 0) drawCurrentFace();  // badge gone: wipe it
-    else drawBtIcon();
+    } else if (pluginIcon == 0) drawCurrentFace();  // badge gone: wipe it
+    else drawPluginIcon();
   }
   // Serial: '>' provisioning lines, SRPK pack uploads and single-
   // letter commands share the port - see pollSerial() for the rules.
@@ -1384,7 +1382,7 @@ void loop() {
   if (idleMs < 0) idleMs = 0;
   if (mood != MOOD_SLEEPY && !agentActive &&
       !(localInForce && !moodSticky) &&
-      Battle::state() == Battle::IDLE && !Menu::isOpen() &&
+      !Plugins::busy() && !Menu::isOpen() &&
       !Gallery::active() && !Authorize::active() &&
       idleMs > (long)SLEEP_AFTER_MS) {
     g_moodReason = "idle-sleep";

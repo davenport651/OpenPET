@@ -32,11 +32,12 @@
 //  DO (Battle!, Gallery), or the settings submenu
 //  (addSettingsEntry) for things you CONFIGURE or inspect
 //  (Brightness, Mute, Wi-Fi, About - registered by settings.h).
-//  A future plugin picks its home at registration time; its entry
-//  lands after the built-ins of that list and before the core
-//  tail, so Back/Exit are always reachable past it. That is the
-//  whole plugin-menu contract for now - no plugin system is built
-//  on top of it yet.
+//  A plugin picks its home at registration time; entries appear
+//  in registration order before the core tail, so Back/Exit are
+//  always reachable past them. (v3.5.0: the plugin system is
+//  built on this seam - plugin_api.h + src/plugins/; Battles
+//  registers first, so Battle! leads the main list and Stats
+//  leads Settings.)
 //
 //  Entry flavours: ACTION (close, then run), ACTION+stayOpen (run,
 //  stay in the list, repaint - the Mute toggle), and PAGE
@@ -57,12 +58,11 @@
 //  painting is suppressed (drawCurrentFace() stands down), so they
 //  simply show when the menu closes.
 //
-//  PREEMPTION POINT: two future features outrank the menu -
-//  approval mode (../approval-token-design.md) and the dead mood
-//  (../dead-mood-design.md). Neither exists in firmware yet. When
-//  they land, they call Menu::preempt() before taking the screen;
-//  the battle sprite script and the authorize prompt already do
-//  exactly this today. preempt() never runs an entry's action.
+//  PREEMPTION POINT: the authorize prompt (core, v3.4.24) and
+//  any plugin owning the screen (Plugins::displayActive(), e.g.
+//  the Battles sprite script) outrank the menu and call
+//  Menu::preempt() before taking it; the dead mood will too when
+//  it lands. preempt() never runs an entry's action.
 //
 //  What the menu does NOT do (deliberately): deeper nesting than
 //  main -> settings, auto-repeat on held buttons, icons. Entry

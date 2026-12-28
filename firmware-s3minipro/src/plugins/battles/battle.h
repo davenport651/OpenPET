@@ -1,5 +1,14 @@
 // =====================================================================
-//  battle.h - OpenPET encounters: BLE battle search (v3.3)
+//  battle.h - Battles plugin: BLE battle search (v3.3; plugin since v3.5.0)
+// ---------------------------------------------------------------------
+//  PLUGIN, NOT CORE (Marcus, Dec 28, 2026): battles moved out of the
+//  core app into the first plugin. Core = display/moods, buttons,
+//  buzzer, PetLink, authorize, postcards/text cards, settings, pack
+//  push. This file is the encounter engine; battles_plugin.h beside
+//  it is the registration seam (menu entries, setup/loop, status).
+//  Compile-time toggle: OPENPET_PLUGIN_BATTLES (see ../plugins.h);
+//  core builds and runs with battles compiled out entirely.
+//  Exemplar documentation: README.md in this directory.
 // ---------------------------------------------------------------------
 //  Marcus's design (2026-12-07): moods should be tied to something
 //  real. A BATTLE SEARCH (v3.3: hold OK; v3.4: the menu's Battle!
@@ -122,7 +131,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include "jingles.h"
+#include "../../jingles.h"
 #include <Preferences.h>
 #include <esp_arduino_version.h>
 
@@ -163,8 +172,8 @@
 // NimBLE GAP headers come in via BLEDevice.h
 #endif
 
-#include "faces.h"  // Mood enum
-#include "themepack.h"  // EXTRA_BATTLE_* frame indices
+#include "../../faces.h"  // Mood enum
+#include "../../themepack.h"  // EXTRA_BATTLE_* frame indices
 
 namespace Battle {
 
