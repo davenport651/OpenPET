@@ -31,6 +31,21 @@ to inhabit an OpenPET device, the way any Navi can live in a PET.
    engine, the [shadis_hp](https://github.com/ShaDisNX255/shadis_hp)
    server, and [milk.PET](https://github.com/allilk/milk-pet).
 
+## What this is and isn't
+
+OpenPET's authorize feature is a cooperative human-in-the-loop channel —
+a confirmation request, not a secure authorization. It protects
+against: a compromised relay or network, and anyone trying to forge
+your answer or raise fake prompts remotely (a leaked agent key can
+raise prompts, but cannot forge your answer without the approval
+secret). It does not protect against a prompt-injected or compromised
+agent or agent host. Such an agent can skip asking, ask for something
+other than what it does, or read the approval secret and sign its own
+answer. Treat it as a reliable way to be asked, not a lock. For
+enforcement, run the approval check in your harness's pre-tool-use
+hook under a separate user from the agent so the harness (not the
+agent) executes the action. See `approval-token-design.md`.
+
 ## What's here
 
 - `firmware-s3minipro/` — the reference firmware for the LOLIN S3 Mini
