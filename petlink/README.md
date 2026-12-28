@@ -55,10 +55,25 @@ agent), then replies `{"type":"hello","server_time":…,"server_time_iso":…}`.
 Unauthenticated sockets are closed quickly.
 
 - Device → Agent: `heartbeat` (relay also caches the latest for `status.get`),
-  `event`, `mood.ack`, `image.ack`, `approval.answer` (signed).
+  `event`, `mood.ack`, `image.ack`, `approval.answer` (signed),
+  `plugin.<id>.reply` (v3.5.1, below).
 - Agent → Device: `mood.set`, `mood.clear`, `status.get`,
   `image.begin`, `image.chunk`, `image.end` (postcards),
-  `approval.request` (signed; see `authorize-primitive.md`).
+  `approval.request` (signed; see `authorize-primitive.md`),
+  `plugin.<id>.set`, `plugin.<id>.get` (v3.5.1, below).
+- Plugin namespace (firmware v3.5.1): ONE generic pattern,
+  allow-listed once so plugins never change the relay.
+  `plugin.<id>.set` pushes config to a plugin,
+  `plugin.<id>.get` pulls stats/data; the device answers
+  `plugin.<id>.reply` with `{id, ok, data|error}`. `<id>` is
+  `[a-z][a-z0-9_-]{0,23}`; request `id` 1–64 chars; `data`
+  optional, object-only, bounded. Live-only: offline device →
+  relay-synthesized `ok:false "device offline"`; plugin not
+  compiled into that PET → device replies `"not present"`.
+  Core firmware dispatch routes only to the matching plugin —
+  a plugin can never claim a core verb. Try it:
+  `petlink_agent.py plugin battles get`. Design:
+  `../plugin-system-design.md`.
 - Postcards are live-only and strictly bounded: 1–2 frames of 32,768 B,
   base64 chunks of at most 3,072 chars, at most 64 chunks; anything outside
   those bounds is dropped, never forwarded. `image.begin` may carry

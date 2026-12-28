@@ -1,10 +1,12 @@
 # OpenPET
 
 **Status: hardware in daily use; Release 1 in progress** (last
-hardware-verified 2026-12-23). The reference firmware is **v3.5.0**
-(the Dec 28, 2026 recore: battles extracted from core into the
-first plugin — built and compile-verified with and without the
-plugin, not yet hardware-flashed), and the PetLink relay + agent
+hardware-verified 2026-12-23). The reference firmware is **v3.5.1**
+(Dec 28, 2026: recore — battles extracted from core into the
+first plugin — plus the plugin relay namespace
+`plugin.<id>.set/.get` and an embedded .bin manifest listing
+included plugins with versions; compile-verified with and
+without the plugin, not yet hardware-flashed), and the PetLink relay + agent
 listener are in production on the reference deployment. Core is
 display/moods, buttons, buzzer, PetLink, authorize, postcards/text
 cards, settings, and pack push; battles (stub resolver) are a
@@ -56,7 +58,7 @@ agent) executes the action. See `approval-token-design.md`.
   buzzer (GPIO13), theme packs, menu + Settings, gallery, authorize
   prompts, the PetLink client, and plugins (`src/plugins/` —
   Battles is plugin #1, compile-time toggle
-  `OPENPET_PLUGIN_BATTLES`). **Current build: v3.5.0** (recore;
+  `OPENPET_PLUGIN_BATTLES`). **Current build: v3.5.1** (recore + plugin namespace/manifest;
   v3.4.30 was the last hardware-flashed build) — full MAC on the Wi-Fi settings page, lone-letter
   serial commands, gallery-stored postcard jingles with Replay
   (hardware-confirmed 2026-12-23: Replay works great) and a Details

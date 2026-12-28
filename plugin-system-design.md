@@ -1,7 +1,8 @@
 # OpenPET plugin system — build-time modules + named-asset packs (DIRECTION)
 
-**Status: BUILT Dec 28, 2026 (firmware v3.5.0, Marcus's recore
-ruling)** for the build-time-module core of this design: plugin
+**Status: BUILT Dec 28, 2026 (firmware v3.5.0 recore; v3.5.1
+adds the plugin relay namespace + embedded bin manifest below,
+Marcus's rulings same day)** for the build-time-module core of this design: plugin
 contract (`firmware-s3minipro/src/plugin_api.h`), registry +
 compile-time toggles (`src/plugins/plugins.h`,
 `OPENPET_PLUGIN_BATTLES`), Battles extracted as plugin #1 with
@@ -65,6 +66,90 @@ assembles the C sources → builds → produces the app bin. The
 firmware source is already most of the way shaped for this:
 battle, themepack, and PetLink are separate header modules with
 hook seams between them.
+
+## Plugin relay namespace (contract v2, BUILT v3.5.1)
+
+Marcus, Dec 28, 2026: "We can't have plugins changing the
+relay." So the relay allow-lists ONE generic pattern, once,
+forever — a new plugin needs no relay change, ever:
+
+    agent -> device   plugin.<id>.set / plugin.<id>.get
+    device -> agent   plugin.<id>.reply
+    {"type":"plugin.battles.get","id":"r1"}
+    {"type":"plugin.battles.reply","id":"r1","ok":true,
+     "data":{"state":"idle","level":1,...}}
+
+- `<id>` is `[a-z][a-z0-9_-]{0,23}`, matching the descriptor id
+  / configurator checkbox key. Request `id` (correlation) is a
+  1–64 char string; `data` is optional, object-only, bounded
+  (relay message cap 4096 B; firmware serialized-data cap
+  2048 B; reply data cap 511 chars — stats-sized, not a file
+  channel).
+- Core dispatch (`Plugins::dispatchRelay`) routes to the ONE
+  compiled-in plugin with that id. A plugin only ever sees its
+  own namespace and can never claim a core verb (authorize,
+  mood.set, settings, postcards — core types have no
+  `plugin.` prefix and are matched first on-device). Note
+  `plugin.mood.set` would be a plugin *named* "mood", routed
+  to it alone — it cannot reach the core mood handler.
+- Honest failures, always a clean reply (never a crash, never
+  silence when the plugin can be named): plugin not compiled
+  in → `ok:false, error:"not present"`; plugin has no relay
+  handler → `"not supported"`; get-only plugin answering set
+  → `"set not supported"` (Battles today — no agent-settable
+  config exists yet, and fake config is worse than none).
+- Live-only, like `approval.request`: plugin set/get never
+  rides the relay's pending-command slot (a stale alarm set
+  landing hours later is a bug, not a feature). Offline PET →
+  relay-synthesized `ok:false, error:"device offline"`; the
+  relay never fabricates plugin data.
+- Plugin side: optional `relay` handler in the descriptor
+  (`plugin_api.h` contract v2) — `isSet` + request data as a
+  JSON-object string in, `RelayReply` (ok + data object, or
+  error) out. Runs in the PetLink receive path: quick, no
+  blocking, no screen grabs. Plugins still report up
+  unsolicited via `sendEvent`.
+- Agent side: `petlink_agent.py plugin battles get` /
+  `plugin alarm set '{"wake":"07:00"}'`.
+- Validation is layered (relay regex+bounds, firmware
+  parse+bounds, dispatch id check) because this is the one
+  place agent input reaches plugin code. Authorize is
+  untouched and unreachable from here.
+
+Alarm Clock (plugin #2) is the first consumer that *needs*
+set (agent-pushed schedule); Battles get (stats) proves the
+path in v3.5.1.
+
+## Embedded bin manifest (BUILT v3.5.1)
+
+Marcus, Dec 28, 2026: the compiled .bin carries plugin-list
+metadata so the configurator shows exactly what a bin
+includes before flashing — with his correction: **only
+included plugins are listed, each with its version.** Excluded
+plugins are never listed (a future plugin would make old
+manifests look wrong); absence means not included.
+
+Format: one magic-delimited JSON string in `.rodata`
+(`firmware-s3minipro/src/manifest.h`), inside the app image —
+never an appended trailer, so esptool/bootloader image
+validation sees only linker-placed bytes; app-only flashing
+at 0x10000 and merged full images both carry it unchanged.
+
+    OPENPET-MANIFEST-BEGIN {"openpet_manifest":1,
+      "firmware":"3.5.1","board":"lolin-s3-mini-pro",
+      "panel":"st7789","core":["display-moods","buttons",
+      "buzzer","petlink","authorize","postcards","settings",
+      "pack-push"],"plugins":[{"id":"battles","version":"1.0"}]}
+    OPENPET-MANIFEST-END
+
+Generated from the `OPENPET_PLUGIN_*` defines + descriptor
+versions; adding a plugin includes adding its conditional
+manifest entry (checklist in `plugins.h`). The configurator
+scans the selected bin (`extract_manifest`) and displays
+firmware/board/panel + included plugins with versions under
+the ROM picker; pre-v3.5.1 bins show "no manifest — included
+plugins unknown". The device also prints the same string at
+boot (`[manifest] ...` serial line).
 
 ## Named-asset manifest — the centerpiece
 

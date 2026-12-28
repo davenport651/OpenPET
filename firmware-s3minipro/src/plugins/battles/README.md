@@ -38,6 +38,22 @@ the guided tour; the contract itself is `../../plugin_api.h`.
    main menu **Battle! / Stop search** (stateful label, DO home)
    and Settings **Stats** page (INSPECT home; placeholder stat
    model until ruled — `../../../../battle-stats-design.md`).
+   Plugin entries register before built-in settings (Marcus
+   Dec 28: "all the doing should be before the setting").
+6. **Relay namespace (contract v2, v3.5.1):** descriptor carries
+   a `relay` handler + `version` ("1.0"). Battles answers
+   `plugin.battles.get` with state + stats (same placeholder
+   model as the Stats page) and `plugin.battles.set` with an
+   honest `ok:false "set not supported"` — no agent-settable
+   battle config exists yet. Copy this shape: quick handler,
+   JSON-object reply, never invent fake config. Full protocol
+   in `../../../../plugin-system-design.md`.
+7. **Bin manifest (v3.5.1):** when compiled in, battles appears
+   in the embedded `.bin` manifest as
+   `{"id":"battles","version":"1.0"}` (included-only list,
+   `../../manifest.h`); the configurator shows it before
+   flashing. Keep descriptor version and manifest entry in
+   sync when bumping.
 
 ## Rules this plugin demonstrates (follow them)
 
@@ -58,6 +74,10 @@ the guided tour; the contract itself is `../../plugin_api.h`.
   The plugin never polls GPIOs or emits button events.
 - **Identity is core's:** battle id = provisioned PetLink device
   id, passed in via Services. Plugins don't invent identities.
+- **Relay containment:** the handler only ever sees its own
+  `plugin.battles.*` namespace. It cannot claim core verbs,
+  answer for another plugin, or change the relay — the relay
+  allow-lists the generic pattern once, forever.
 
 ## Known unfinished pieces (filed, not hidden)
 

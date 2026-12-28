@@ -1,7 +1,10 @@
 # OpenPET Configurator — design note (filed 2026-12-04; BUILD ORDERED by Marcus 2026-12-05 — first in the roadmap, ahead of the local battle system; storage/partition visualizer panel added to scope per his Dec 5 spec)
 
 **Status Dec 28, 2026: built and in daily use** (`tools/configurator.py`).
-Dec 28 recore updates: plugin panel now shows the core list
+Dec 28 v3.5.1 updates: flash panel reads the selected bin's
+embedded manifest (included plugins + versions only; absence =
+not included; pre-v3.5.1 bins show contents unknown) and
+displays it under the ROM picker. Dec 28 recore updates: plugin panel now shows the core list
 (display/moods, buttons, buzzer, PetLink, authorize, postcards/text
 cards, settings, pack push) locked-on with Battles (plugin #1,
 measured 303 KB with/without delta incl. BLE stack) + Alarm clock

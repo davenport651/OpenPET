@@ -4,8 +4,9 @@ Set by Marcus, 2026-12-10. Standing discipline: every OpenPET discussion,
 Sera asks "does this get us closer to Release 1, or is this a sidetrack?"
 Sidetracks get filed as notes, not built, unless Marcus explicitly overrides.
 
-**Status as of Dec 28, 2026: firmware v3.5.0 (the recore — battles
-extracted from core into plugin #1; compile-verified with and
+**Status as of Dec 28, 2026: firmware v3.5.1 (recore — battles
+extracted from core into plugin #1 — plus plugin relay namespace
+and embedded bin manifest, below; compile-verified with and
 without battles, not yet hardware-flashed; v3.4.30 `93fb843` was
 the last hardware-verified build).** The core
 loop is proven end-to-end (authorize, postcards, gallery, settings,
@@ -93,9 +94,23 @@ documentation describing what each part does, written so another agent can
 follow the pattern. (plugin-system-design.md)
 **Plugin system IMPLEMENTED Dec 28, 2026 (v3.5.0)** for the
 build-time-module shape: contract + registry + toggle, Battles
-extracted as plugin #1. Remaining plugin-system pieces: Alarm
-Clock as first new module, configurator ROM-builder compile step
-(checkboxes still project size only), named-asset manifest.
+extracted as plugin #1. **Contract v2 LANDED same day (v3.5.1,
+Marcus: "make that relay core logic for plugins" + "We can't
+have plugins changing the relay"):** one generic relay pattern
+`plugin.<id>.set/.get` → `plugin.<id>.reply`, allow-listed once
+forever; core dispatch routes only to the matching plugin
+(never a core verb); Battles get = stats, set = honest
+not-supported. **Embedded bin manifest LANDED v3.5.1:** the
+.bin lists included plugins with versions (only included —
+absence means not in the bin; Marcus's correction), plus
+firmware/board/panel/core; configurator displays it when a bin
+is selected for flashing, older bins show contents unknown.
+Relay source updated + tested in-repo; **home relay deploy of
+the new allow-list pattern is still Marcus's step** (not
+deployed by Sera). Remaining plugin-system pieces: Alarm
+Clock as first new module (first real `set` consumer),
+configurator ROM-builder compile step (checkboxes still
+project size only), named-asset manifest.
 No Battle Chips in Release 1. Agent-pushed config moved INTO Release 1 too (Marcus, Dec 25, 2026,
 same principle): settings.set over PetLink (mute/brightness), relay
 allow-list + one firmware dispatch branch. **Newest wins** — no
@@ -193,7 +208,7 @@ research.
 ## Still remaining for Release 1 (updated Dec 28, 2026)
 Naming ceremony · agent text cards (multipage) · battle sprite
 exchange + human-timescale queue (in the Battles plugin) · dead
-mood · alarm clock (plugin #2) · v3.5.0 hardware flash/verify ·
+mood · alarm clock (plugin #2) · v3.5.1 hardware flash/verify + relay deploy ·
 case caliper
 verification + print · battery icon · plugin ROM builder in the
 configurator · public docs/polish · **pack push over PetLink**

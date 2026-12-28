@@ -5,9 +5,11 @@ TFT, the RGB LED breathes her mood color, and the IMU lets her react to
 being greeted, shaken, flipped, and ignored. Mood design is the chart in
 [`../mood-chart.md`](../mood-chart.md); this is the engine that runs it.
 
-**Status — current build v3.5.0** (the Dec 28, 2026 recore:
-battles extracted from core into plugin #1; compile-verified with
-and without the plugin, **not yet hardware-flashed** — v3.4.30,
+**Status — current build v3.5.1** (Dec 28, 2026: recore —
+battles extracted from core into plugin #1 — plus plugin relay
+namespace `plugin.<id>.set/.get` and embedded bin manifest;
+compile-verified with and without the plugin, **not yet
+hardware-flashed** — v3.4.30,
 last verified 2026-12-23, is what runs on Marcus's board, the
 **ST7789** panel variant, in daily use). Build it with
 `~/.platformio/penv/bin/pio run -e s3minipro_st7789_core40` from
@@ -816,9 +818,13 @@ pip-venv esptool.
 - `src/petlink.h` — v3: NVS config + provisioning console, Wi-Fi
   state machine, and the PetLink WebSocket client (hello / heartbeat
   / events / acks / approval.answer out; mood.set / mood.clear /
-  status.get / image.* / approval.request in); `FW_VERSION` lives here
-- `src/plugin_api.h` — v3.5.0: the plugin contract (Services in,
-  status out); `src/plugins/plugins.h` — registry + toggles
+  status.get / image.* / approval.request / plugin.<id>.set|.get
+  in, plugin.<id>.reply out); `FW_VERSION` lives here
+- `src/plugin_api.h` — v3.5.1: the plugin contract (Services in,
+  status out, optional relay handler); `src/plugins/plugins.h`
+  — registry + toggles + relay dispatch; `src/manifest.h` —
+  embedded .bin manifest (included plugins + versions only,
+  read by the configurator before flashing)
 - `src/plugins/battles/` — plugin #1 (v3.5.0; engine v3.3): BLE
   battle search + sprite script (resolver stubbed), exemplar README
 - `src/menu.h` — v3.4: menu sub-system + entry registration API

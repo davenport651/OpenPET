@@ -35,6 +35,10 @@ actually paired with one.
    - `approval.answer` — signed authorize verdicts (the reference
      listener logs them; the one-shot `approve` command normally
      collects its own answer, but slot sharing can land it here).
+   - `plugin.<id>.reply` — answers to plugin namespace
+     set/get (firmware v3.5.1; normally collected by the
+     one-shot `petlink_agent.py plugin ...` command, slot
+     sharing can land them here).
    - `image.ack` — postcard confirmations. The reference listener
      does not log these (only `last_message_at` moves); the
      one-shot `postcard` command is their record.
