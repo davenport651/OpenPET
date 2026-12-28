@@ -13,7 +13,7 @@ over BLE. That future system grows out of this protocol work; this
 emulator itself stays a test harness.
 
 `pet_battle_emu.py` plays the device side of the encounter protocol
-in `../firmware-s3minipro/src/battle.h`: it advertises the OpenPET
+in `../firmware-s3minipro/src/plugins/battles/battle.h`: it advertises the OpenPET
 battle service, holds an info block (id + battle stats) in a GATT
 characteristic, scans for another searcher, applies the same
 lower-address-initiates rule as the firmware, exchanges info, and

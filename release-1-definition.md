@@ -4,7 +4,10 @@ Set by Marcus, 2026-12-10. Standing discipline: every OpenPET discussion,
 Sera asks "does this get us closer to Release 1, or is this a sidetrack?"
 Sidetracks get filed as notes, not built, unless Marcus explicitly overrides.
 
-**Status as of Dec 23, 2026: firmware v3.4.30 (`93fb843`).** The core
+**Status as of Dec 28, 2026: firmware v3.5.0 (the recore — battles
+extracted from core into plugin #1; compile-verified with and
+without battles, not yet hardware-flashed; v3.4.30 `93fb843` was
+the last hardware-verified build).** The core
 loop is proven end-to-end (authorize, postcards, gallery, settings,
 relay, foreign Wi-Fi — Dec 22 field test at the in-laws'); what remains
 is listed under "Still remaining" at the bottom. Marcus, Dec 22: "almost
@@ -53,6 +56,13 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    board-candidates.md). **PARTLY LANDED in core today:** repeat battles
    clean, coin-flip resolver kept; extraction into plugin is the move.
    Sprite exchange + queue land in the plugin, not core.
+   **EXTRACTION LANDED Dec 28, 2026 (v3.5.0):** plugin contract
+   (`firmware-s3minipro/src/plugin_api.h`), registry + compile-time
+   toggle (`src/plugins/plugins.h`, `OPENPET_PLUGIN_BATTLES`),
+   Battles plugin with Battle! (main) + Stats (settings) entries
+   and exemplar README (`src/plugins/battles/`). Core builds alone
+   (`s3minipro_st7789_core40_nobattles` env; −302,980 B flash,
+   BLE stack leaves with the plugin). Hardware flash pending.
 5. **Dead mood** — IN (Marcus, 2026-12-10): device-local only, never
    agent-pushable; the only way the PET shows whether the agent side of the
    link is up or down. (dead-mood-design.md) **NOT BUILT** — design only.
@@ -81,10 +91,11 @@ is now explicitly the plugin-system proving move, Marcus Dec 28) of how the plug
 system works, for other agents to build on. When building them: heavy
 documentation describing what each part does, written so another agent can
 follow the pattern. (plugin-system-design.md)
-**Plugin system NOT implemented.** Landed so far is only its menu
-seam: plugin menu homes `Menu::addEntry` / `Menu::addSettingsEntry`
-(v3.4.29, `622e08a`). Marcus's Dec 22 sequencing: extract battles +
-implement the plugin system, then alarm as the first new module.
+**Plugin system IMPLEMENTED Dec 28, 2026 (v3.5.0)** for the
+build-time-module shape: contract + registry + toggle, Battles
+extracted as plugin #1. Remaining plugin-system pieces: Alarm
+Clock as first new module, configurator ROM-builder compile step
+(checkboxes still project size only), named-asset manifest.
 No Battle Chips in Release 1. Agent-pushed config moved INTO Release 1 too (Marcus, Dec 25, 2026,
 same principle): settings.set over PetLink (mute/brightness), relay
 allow-list + one firmware dispatch branch. **Newest wins** — no
@@ -179,10 +190,11 @@ research.
 - Case v1.1 (`d5b67cb`), renders approved; caliper pass pending.
 - Configurator: Security tab, Read-from-PET read-back, venv launcher.
 
-## Still remaining for Release 1 (updated Dec 25, 2026)
+## Still remaining for Release 1 (updated Dec 28, 2026)
 Naming ceremony · agent text cards (multipage) · battle sprite
-exchange + human-timescale queue · dead mood · alarm clock · plugin
-system (extract battles first, then alarm) · case caliper
+exchange + human-timescale queue (in the Battles plugin) · dead
+mood · alarm clock (plugin #2) · v3.5.0 hardware flash/verify ·
+case caliper
 verification + print · battery icon · plugin ROM builder in the
 configurator · public docs/polish · **pack push over PetLink**
 (moved in Dec 25, 2026 — transport chunk reusing postcard streaming;

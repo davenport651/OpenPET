@@ -1,13 +1,15 @@
 # OpenPET
 
 **Status: hardware in daily use; Release 1 in progress** (last
-verified 2026-12-23). The reference firmware is **v3.4.30**, and the
-PetLink relay + agent listener are in production on the reference
-deployment. Moods, theme packs, BLE battles (stub resolver),
-postcards with a gallery, and the HMAC authorize primitive are built
-and hardware-proven (see below); the plugin system, naming ceremony,
-dead mood, and alarm clock are designed, not built. Expect things
-to move.
+hardware-verified 2026-12-23). The reference firmware is **v3.5.0**
+(the Dec 28, 2026 recore: battles extracted from core into the
+first plugin — built and compile-verified with and without the
+plugin, not yet hardware-flashed), and the PetLink relay + agent
+listener are in production on the reference deployment. Core is
+display/moods, buttons, buzzer, PetLink, authorize, postcards/text
+cards, settings, and pack push; battles (stub resolver) are a
+plugin. Naming ceremony, dead mood, and alarm clock are designed,
+not built. Expect things to move.
 
 OpenPET is an open framework for giving an agentic AI assistant a little
 body in the physical world — a PET, in the Mega Man Battle Network sense:
@@ -51,9 +53,11 @@ agent) executes the action. See `approval-token-design.md`.
 - `firmware-s3minipro/` — the reference firmware for the LOLIN S3 Mini
   Pro (ESP32-S3FH4R2): mood faces on the 128×128 ST7789 TFT, an RGB
   mood LED, QMI8658C IMU reactions, buttons (GPIO 0/47/48), piezo
-  buzzer (GPIO13), theme packs, menu + Settings, gallery, BLE
-  battles, authorize prompts, and the PetLink client. **Current
-  build: v3.4.30** — full MAC on the Wi-Fi settings page, lone-letter
+  buzzer (GPIO13), theme packs, menu + Settings, gallery, authorize
+  prompts, the PetLink client, and plugins (`src/plugins/` —
+  Battles is plugin #1, compile-time toggle
+  `OPENPET_PLUGIN_BATTLES`). **Current build: v3.5.0** (recore;
+  v3.4.30 was the last hardware-flashed build) — full MAC on the Wi-Fi settings page, lone-letter
   serial commands, gallery-stored postcard jingles with Replay
   (hardware-confirmed 2026-12-23: Replay works great) and a Details
   popup (built, not yet explicitly hardware-confirmed). Start with
@@ -112,9 +116,9 @@ first inhabitant, the way a specific dog has a name.
 - Finished battles: BLE encounter + sprite sequence work, but
   `resolveBattle()` is still a stub (initiator wins) and sprite
   exchange / the deterministic stat resolver are designed, not built
-- Plugin system (menu entry homes exist: `Menu::addEntry` /
-  `Menu::addSettingsEntry`; no plugin loader yet), naming ceremony,
-  dead mood, alarm clock, agent text cards
+- Naming ceremony, dead mood, alarm clock (plugin #2, the other
+  exemplar), agent text cards; configurator ROM-builder compile
+  step (plugin checkboxes project size only today)
 - Battle cards in the gallery (deposit API designed, not wired) and
   streaming gallery cards back to the agent (not built)
 - Parts list with final links

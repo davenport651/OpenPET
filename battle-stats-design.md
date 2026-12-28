@@ -1,7 +1,7 @@
 # Battle stats design — agent vital signs
 
 Started 2026-12-23 (Marcus + Sera design session). **Design doc, not
-built.** `resolveBattle()` in `firmware-s3minipro/src/battle.h` is still
+built.** `resolveBattle()` in `firmware-s3minipro/src/plugins/battles/battle.h` is still
 the initiator-wins stub; the Stats struct (HP/ATK/SPD/DEF/Level,
 placeholder 20/7/5/3/1) is exchanged over BLE but nothing reads it yet.
 This doc is the ruling-in-progress for what those numbers mean.

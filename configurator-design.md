@@ -1,6 +1,13 @@
 # OpenPET Configurator — design note (filed 2026-12-04; BUILD ORDERED by Marcus 2026-12-05 — first in the roadmap, ahead of the local battle system; storage/partition visualizer panel added to scope per his Dec 5 spec)
 
-**Status Dec 23, 2026: built and in daily use** (`tools/configurator.py`).
+**Status Dec 28, 2026: built and in daily use** (`tools/configurator.py`).
+Dec 28 recore updates: plugin panel now shows the core list
+(display/moods, buttons, buzzer, PetLink, authorize, postcards/text
+cards, settings, pack push) locked-on with Battles (plugin #1,
+measured 303 KB with/without delta incl. BLE stack) + Alarm clock
+checkboxes — "Approval token" retired, authorize is core; board-
+profile dropdown wired on the Firmware tab (selection recorded,
+compile integration still future).
 Landed since this note was filed: tabs + live storage bar + plugin
 checkbox panel + full-vs-app guard (Dec 10), Security tab +
 provisioning ceremony + Read-from-PET config read-back (Dec 17, see
@@ -149,14 +156,15 @@ the size consequence in real time.
   state kept visible (used bytes are no longer silently clamped
   away; the segment records requested vs clamped and paints
   red).
-- **Plugin panel:** base features (PetLink, BLE, buzzer/audio,
-  mood map, postcards) shown locked-on; modules Battles / Alarm
-  clock / Approval token as checkboxes per
-  plugin-system-design.md. Battles' size (~7 KB) is measured
-  from the v3.4.2 ELF symbol table; Alarm (~8 KB) and Approval
-  (~6 KB) are labeled estimates. Projection anchors on the
+- **Plugin panel:** core features shown locked-on; plugins
+  Battles / Alarm clock as checkboxes per plugin-system-design.md
+  (Dec 28, 2026 recore list — see status note at top; the original
+  Dec 10 panel listed BLE as base and Approval token as a module,
+  both superseded). Battles' size (303 KB) is the measured
+  v3.5.0 with/without build delta including the BLE stack; Alarm
+  (~8 KB) is a labeled estimate. Projection anchors on the
   selected ROM (or the current release size) and charges only
-  the delta from the modules already in that image.
+  the delta from the plugins already in that image.
 - **Honesty rule:** selecting modules does **not** compile a
   custom ROM yet. The panel says so in plain text; the bar
   labels the number "estimated"; flashing writes the selected
@@ -355,7 +363,9 @@ builds firmware from source instead of only downloading binaries.
 
 ### Flash tab changes
 - Board-type dropdown (starts with LOLIN S3 Mini Pro + Gaqqee
-  1.47B), fed by the same profiles.
+  1.47B), fed by the same profiles. **Dropdown landed Dec 28,
+  2026** on the Firmware tab (summary + probing-TODO count;
+  selection persisted; does not yet drive compile/flash).
 - Can be handed the .bin filename just produced by the compile
   tab — compile -> flash is one flow, no file hunt.
 - Profile format: JSON (Marcus, Dec 27) — human-readable and

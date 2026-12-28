@@ -5,18 +5,26 @@ TFT, the RGB LED breathes her mood color, and the IMU lets her react to
 being greeted, shaken, flipped, and ignored. Mood design is the chart in
 [`../mood-chart.md`](../mood-chart.md); this is the engine that runs it.
 
-**Status — current build v3.4.30** (last verified 2026-12-23), running
-on Marcus's board (the **ST7789** panel variant) in daily use. Build
-it with `~/.platformio/penv/bin/pio run -e s3minipro_st7789_core40`
-from this folder — the non-core40 env is the old-core fallback and
-oversized for current features. Proven on hardware: moods/theme
-packs, PetLink, BLE battles (repeat battles; resolver still a stub),
-authorize (local serial, relay YES/NO HMAC-verified Dec 21, and on a
-foreign network Dec 22), postcards + gallery, postcard jingles, and
-Gallery **Replay jingle** (Marcus, Dec 23: works great). Built but
-not yet explicitly hardware-confirmed: the gallery **Details**
-popup. Designed, not built: plugin loader, naming ceremony, dead
-mood, alarm clock, battle gallery cards, gallery stream-back.
+**Status — current build v3.5.0** (the Dec 28, 2026 recore:
+battles extracted from core into plugin #1; compile-verified with
+and without the plugin, **not yet hardware-flashed** — v3.4.30,
+last verified 2026-12-23, is what runs on Marcus's board, the
+**ST7789** panel variant, in daily use). Build it with
+`~/.platformio/penv/bin/pio run -e s3minipro_st7789_core40` from
+this folder; `-e s3minipro_st7789_core40_nobattles` builds core
+alone (no BLE, −302,980 B flash). Core = display/moods, buttons,
+buzzer, PetLink, authorize, postcards/text cards, settings, pack
+push (`src/plugin_api.h` is the plugin contract,
+`src/plugins/battles/README.md` the exemplar). Proven on hardware
+(v3.4.30): moods/theme packs, PetLink, BLE battles (repeat
+battles; resolver still a stub), authorize (local serial, relay
+YES/NO HMAC-verified Dec 21, and on a foreign network Dec 22),
+postcards + gallery, postcard jingles, and Gallery **Replay
+jingle** (Marcus, Dec 23: works great). Built but not yet
+explicitly hardware-confirmed: the gallery **Details** popup and
+all of v3.5.0. Designed, not built: naming ceremony, dead mood,
+alarm clock (plugin #2), battle gallery cards, gallery
+stream-back.
 The version-by-version sections below are the historical record;
 where a later release superseded one, it says so. See "Flashing"
 for why file names carry DIO/40.
@@ -809,8 +817,10 @@ pip-venv esptool.
   state machine, and the PetLink WebSocket client (hello / heartbeat
   / events / acks / approval.answer out; mood.set / mood.clear /
   status.get / image.* / approval.request in); `FW_VERSION` lives here
-- `src/battle.h` — v3.3: BLE battle search + sprite script
-  (resolver stubbed)
+- `src/plugin_api.h` — v3.5.0: the plugin contract (Services in,
+  status out); `src/plugins/plugins.h` — registry + toggles
+- `src/plugins/battles/` — plugin #1 (v3.5.0; engine v3.3): BLE
+  battle search + sprite script (resolver stubbed), exemplar README
 - `src/menu.h` — v3.4: menu sub-system + entry registration API
   (`addEntry` / `addSettingsEntry`); MENU BUILDER NOTES at the top
 - `src/settings.h` — v3.4.29: Brightness (PWM, NVS) / Mute (NVS) /
