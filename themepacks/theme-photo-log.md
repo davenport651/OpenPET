@@ -79,3 +79,20 @@ dress, black lace shawl, party hat, white headband). Sheets in
 Extras layout extended: dead = frame 15, working = frame 16.
 Dead: X eyes, mouth hanging open, clouds + stars circling head.
 Working: focused at a laptop. Preview: `chibi-sera-newyear-preview.png`.
+
+## Theme: potato — COMPLETE (default/generic pack, NOT deployed)
+
+Built Dec 29, 2026. Marcus's pick for the shipped default theme:
+a potato — agent-neutral placeholder that invites making a real
+theme. Source sheets in `potato-src/` (4x3 mood grid + 2-panel
+walk), sliced panels `potato-src/panel-*.png`, slot frames in
+`potato/`, pack `potato.pack.bin` (19 frames, 622,732 B,
+CRC 0xec993237, postcard slots 17/18 blank reserved).
+Mapping: content=neutral, happy, thinking=headphones+ellipsis,
+excited=star eyes, smug=sunglasses, worried=sweat, grumpy=
+headband, sleepy=Zzz; battle_ready/attack=headband (reuse),
+battle_damage=surprised, battle_win=heart eyes, battle_lose=sad;
+walk_1/2 from walk sheet; dead (15)=wrinkly shriveled X-eyes
+halo; working (16)=headphones (reuse of thinking).
+Preview: `potato-preview.png`. Not pushed to any device/relay
+per Marcus Dec 29 — build only.
