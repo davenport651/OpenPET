@@ -105,13 +105,20 @@ def valid_plugin_payload(obj):
         return False
     return True
 
-# Postcard discipline (v3.3): a postcard is 1-2 raw RGB565 frames of
-# 32768 B, base64-chunked at <= 3072 chars per chunk (which keeps
+# Postcard discipline (v3.3; multipage v3.5.7): a postcard is
+# 1-8 raw RGB565 frames of 32768 B (1 still / 2 animation / 3-8
+# pages - multipage postcards are agent text cards, Marcus ruling
+# Dec 29), base64-chunked at <= 3072 chars per chunk (which keeps
 # every message under MAX_MSG_BYTES). Anything outside these bounds
 # is dropped, never forwarded - the relay stays a rendezvous, not a
-# file channel.
+# file channel. The relay stays dumb about display class too:
+# 1-bit ports will need simplified postcards, but that choice is
+# the AGENT's, keyed off the device's advertised display class
+# (future hello/heartbeat field, parallel to storage class) -
+# the relay passes whatever it is given within these bounds.
 IMAGE_FRAME_BYTES = 32768
-IMAGE_MAX_CHUNKS = 64
+IMAGE_MAX_FRAMES = 8
+IMAGE_MAX_CHUNKS = 120  # 8 frames * 15 chunks
 IMAGE_MAX_CHUNK_CHARS = 3072
 
 # Session bundle (v3.5.3, Marcus Dec 29: "have the agent hold the
@@ -330,10 +337,18 @@ class Relay:
             # a bad agent can't stream junk through the relay.
             if mtype == "image.begin":
                 frames = obj.get("frames")
-                if (frames not in (1, 2)
+                captions = obj.get("captions")
+                if (not isinstance(frames, int)
+                        or not 1 <= frames <= IMAGE_MAX_FRAMES
                         or obj.get("bytes") != frames * IMAGE_FRAME_BYTES
                         or not isinstance(obj.get("chunks"), int)
-                        or not 1 <= obj["chunks"] <= IMAGE_MAX_CHUNKS):
+                        or not 1 <= obj["chunks"] <= IMAGE_MAX_CHUNKS
+                        or obj.get("mode") not in (None, "pages")
+                        or (captions is not None and not (
+                            isinstance(captions, list)
+                            and len(captions) <= IMAGE_MAX_FRAMES
+                            and all(isinstance(c, str) and len(c) <= 47
+                                    for c in captions)))):
                     return  # malformed begin: dropped
             elif mtype == "image.chunk":
                 data = obj.get("data")

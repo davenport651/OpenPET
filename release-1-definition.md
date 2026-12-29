@@ -46,7 +46,14 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    not wired; stream-back not built), gallery header v2 stored jingle
    + Replay + Details popup v3.4.30 (`93fb843`; Replay confirmed by
    Marcus Dec 23 — "works GREAT"; Details built, not yet explicitly
-   confirmed). **Agent text cards, multipage: NOT DONE.**
+   confirmed). **Agent text cards = multipage postcards (Marcus ruling Dec 29,
+   2026): BUILT v3.5.7** — no separate text-card system; 1-8 frame
+   postcards, tap Right/Left flip pages, per-page captions in the
+   caption frame, pure text = black bg + caption. Relay redeploy
+   required for frames>2. Future: 1-bit display ports need
+   simplified postcards, chosen agent-side from a device-advertised
+   display class (hello/heartbeat, parallel to storage class);
+   relay stays dumb and passes whatever it is given.
 4. **Battles move OUT of core into a plugin** (Marcus, Dec 28, 2026):
    "keep R1 and the core app to buzzer, button, authorize, PetLink etc."
    Core = display/moods, button(s), buzzer, PetLink, authorize, postcards/
@@ -218,7 +225,7 @@ research.
 - Configurator: Security tab, Read-from-PET read-back, venv launcher.
 
 ## Still remaining for Release 1 (updated Dec 28, 2026)
-Naming ceremony · agent text cards (multipage) · battle sprite
+Naming ceremony · battle sprite
 exchange + human-timescale queue (in the Battles plugin) · dead
 mood · alarm clock (plugin #2) · v3.5.1 hardware flash/verify + relay deploy ·
 case caliper

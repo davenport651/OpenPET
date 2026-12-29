@@ -298,6 +298,10 @@ inline bool readFrame(uint8_t frameIndex, uint16_t* buf) {
 }
 
 inline uint8_t frameCount() { return g_frameCount; }
+// The frame most recently drawn by drawExtraFrame, still staged in
+// PSRAM - lets overlays (postcard caption blend) read source
+// pixels without a second partition read. nullptr before first draw.
+inline const uint16_t* lastFrameBuf() { return g_frameBuf; }
 
 // True when the pack carries the standard extras layout far enough
 // for the walk cycle / battle sprites (frames are positional).

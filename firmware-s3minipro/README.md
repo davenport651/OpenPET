@@ -652,6 +652,42 @@ framework first, this unit's own name second.
   nothing listens on any port. TLS does not yet pin the relay CA
   (known follow-up; see the v3 section).
 
+## What's new in v3.5.7 — multipage postcards = text cards (Dec 29, 2026)
+
+Marcus ruling: agent text cards are just multipage postcards —
+no separate text-card system. A postcard is now 1-8 frames:
+1 = still, 2 = animation, 3-8 (or `mode:"pages"` at any count)
+= pages the user flips through. Pure text card = black/null
+background image per page + words in the caption frame overlay.
+
+- **UI**: tap Right = next page (blue `->` badge bottom-right),
+  tap Left = back a page, tap Left on page 1 = exit. Hold Right
+  ~0.9 s still dismisses from any page (arrow grows, as v3.5.5);
+  single-page dismiss unchanged. Center/OK stays menu. Page
+  indicator `n/N` top-center; Left badge bottom-left. Dismissal
+  event reports pages viewed (`dismissed pages=2/4`).
+- **Storage, honestly**: pages live in a PSRAM buffer (max 8
+  pages = 256 KB), display-session only — reboot/new push drops
+  them. Page 1 also lands in pack postcard slot 0 (menu
+  background) and is the Gallery card; pages 2+ are not archived.
+  No pack required to show pages. Per-page captions via
+  `captions:[...]` in image.begin (page 1 falls back to the card
+  caption).
+- **Caption fill** (Marcus hardware feedback on v3.5.6: text not
+  totally clear over art): the caption box now blends source
+  pixels 50% toward light grey (`CAPTION_FILL_BLEND_PCT`) inside
+  the border — calm ground, image still visible through it.
+- **Agent CLI**: `postcard p1 p2 p3 --pages --captions "One"
+  "Two" "Three"`; `--animate` forces 2-frame animation.
+- **Relay**: bounds widened (frames 1-8, chunks <=120, mode,
+  captions) — **relay redeploy required** before multipage
+  postcards pass (old relay drops frames>2 begins). Relay stays
+  dumb about display class: 1-bit ports will need simplified
+  postcards, chosen agent-side from the device's advertised
+  display class (future hello/heartbeat field, parallel to the
+  existing storage class); the relay passes whatever it is given.
+- Compile-verified all 4 envs; petlink tests 32/32.
+
 ## What's new in v3.5.6 — postcard caption overlay (Dec 29, 2026)
 
 Marcus: the caption shouldn't hide in Gallery Details until
@@ -777,7 +813,15 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.6-st7789-app.bin` — **v3.5.6, current build**
+- `sera-vice-v3.5.7-st7789-app.bin` — **v3.5.7, current build**
+  (1,621,632 bytes; multipage postcards = agent text cards,
+  per-page captions, semi-transparent caption fill; needs relay
+  redeploy for multipage). Full twin:
+  `sera-vice-v3.5.7-st7789-dio40-full.bin` (1,687,168 bytes).
+  No-battles variant:
+  `sera-vice-v3.5.7-st7789-nobattles-app.bin` (1,310,000 bytes)
+  + `-nobattles-dio40-full.bin` (1,375,536).
+- `sera-vice-v3.5.6-st7789-app.bin` — **v3.5.6**
   (1,619,536 bytes; postcard caption overlay — transparent
   bordered box bottom-left, dismiss arrow clear bottom-right).
   Full twin: `sera-vice-v3.5.6-st7789-dio40-full.bin`

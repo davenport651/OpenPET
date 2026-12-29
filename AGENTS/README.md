@@ -101,6 +101,7 @@ python3 petlink/petlink_agent.py clear          # back to device's own mood engi
 # Caption max 47 chars. Waits for shown-ack; nonzero exit = not shown.
 python3 petlink/petlink_agent.py postcard photo.jpg --caption "look at this"
 python3 petlink/petlink_agent.py postcard a.jpg b.jpg --hold 900
+python3 petlink/petlink_agent.py postcard p1.jpg p2.jpg p3.jpg --pages --captions "One" "Two" "Three"  # multipage = text card; black bg + captions for pure text
 
 # Authorize: human presses a button; you wait. Timeout = deny.
 python3 petlink/petlink_agent.py approve --class send --timeout 120 \

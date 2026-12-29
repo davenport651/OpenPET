@@ -314,3 +314,39 @@ class SessionBundleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultipagePostcardTest(unittest.TestCase):
+    """v3.5.7: multipage postcards (agent text cards). Relay bounds
+    frames 1-8 / chunks <=120, mode pages, per-page captions."""
+    def setUp(self):
+        self.relay = relay_mod.Relay()
+        self.device = FakeWs()
+        self.agent = FakeWs()
+        self.relay.devices["pet-1"] = self.device
+        self.relay.agents["pet-1"] = self.agent
+
+    def begin(self, **kw):
+        msg = {"type": "image.begin", "id": "p1", "frames": 4,
+               "bytes": 4 * 32768, "chunks": 58, "mode": "pages",
+               "captions": ["one", "two", "three", "four"]}
+        msg.update(kw)
+        run(self.relay.on_agent_message("pet-1", msg))
+        return msg
+
+    def test_multipage_begin_forwarded(self):
+        msg = self.begin()
+        self.assertEqual(self.device.sent, [msg])
+
+    def test_eight_pages_ok_nine_dropped(self):
+        self.begin(frames=8, bytes=8 * 32768, chunks=120,
+                   captions=["x"] * 8)
+        self.assertEqual(len(self.device.sent), 1)
+        self.begin(frames=9, bytes=9 * 32768, chunks=121)
+        self.assertEqual(len(self.device.sent), 1)
+
+    def test_bad_mode_and_captions_dropped(self):
+        self.begin(mode="slideshow")
+        self.begin(captions=["x" * 48])
+        self.begin(captions="not-a-list")
+        self.assertEqual(self.device.sent, [])

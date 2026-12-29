@@ -25,6 +25,7 @@ Usage (key is NEVER a CLI argument — it would land in shell history):
     python3 petlink_agent.py mood smug --pack theme.pack.bin      # negotiated
     python3 petlink_agent.py settings --unmute --brightness 100   # session
     python3 petlink_agent.py postcard f1.png f2.png [--hold 600]  # animation
+    python3 petlink_agent.py postcard p1.png p2.png p3.png --pages --captions "One" "Two" "Three"  # multipage/text card
 
 The defaults below are placeholders — pass --relay and --device for
 your deployment, and use the exact relay URL your deployment expects,
@@ -736,10 +737,17 @@ async def cmd_settings(args, key):
 
 
 
-# ---- postcards (v3.3) ---------------------------------------------------
-# A postcard is 1-2 one-off pictures pushed into the theme pack's
-# reserved postcard slots: one image = a still, two = a two-frame
-# animation. The conversion matches themepacks/build_pack.py exactly
+# ---- postcards (v3.3; multipage v3.5.7) -------------------------------
+# A postcard is 1-8 one-off pictures: one image = a still, two =
+# a two-frame animation, three+ (or --pages at any count) = a
+# multipage postcard the user flips through (tap Right next, tap
+# Left back/exit, hold Right dismiss). Multipage postcards ARE
+# agent text cards (Marcus ruling Dec 29, 2026): no separate
+# text-card system - for pure text, send a black/null background
+# image per page and put the words in --captions (the caption
+# frame overlays the image). --animate forces animation semantics
+# (exactly 2 images). The conversion matches
+# themepacks/build_pack.py exactly
 # (center-crop, resize 128x128, RGB565 stored high byte first) so the
 # device reuses its pack draw path. Transfer follows
 # image-push-design.md: begin/chunk/end, base64 chunks of 2304 raw
@@ -768,8 +776,19 @@ def image_to_frame(path):
 async def cmd_postcard(args, key):
     import base64
     import hashlib
-    if len(args.images) not in (1, 2):
-        print("A postcard is one image (still) or two (animation).")
+    if not 1 <= len(args.images) <= 8:
+        print("A postcard is 1 image (still), 2 (animation), or "
+              "up to 8 pages (--pages).")
+        return
+    if args.animate and len(args.images) != 2:
+        print("--animate needs exactly two images.")
+        return
+    pages = args.pages or len(args.images) > 2
+    if args.animate:
+        pages = False
+    captions = [c[:47] for c in (args.captions or [])]
+    if captions and not pages:
+        print("--captions is per-page; add --pages.")
         return
     payload = b"".join(image_to_frame(p) for p in args.images)
     frames = len(args.images)
@@ -781,10 +800,14 @@ async def cmd_postcard(args, key):
             "type": "image.begin", "id": msg_id, "slot": 0,
             "frames": frames, "bytes": len(payload), "chunks": chunks,
             "hold_s": args.hold,
-            **({"caption": args.caption[:47]} if args.caption else {}),
+            **({"mode": "pages"} if pages else {}),
+            **({"captions": captions} if captions else {}),
+            **({"caption": args.caption[:47]} if args.caption
+               else {"caption": captions[0]} if captions else {}),
             **({"jingle": args.jingle[:96]} if args.jingle else {}),
         }))
-        print(f"-> image.begin id={msg_id} frames={frames} "
+        print(f"-> image.begin id={msg_id} frames={frames}"
+              f"{' pages' if pages else ''} "
               f"bytes={len(payload)} chunks={chunks} hold={args.hold}s")
         for seq in range(chunks):
             part = payload[seq * POSTCARD_CHUNK_RAW:
@@ -904,10 +927,22 @@ def main():
 
     p_card = sub.add_parser("postcard",
                             help="push a postcard: 1 image = still, "
-                                 "2 = two-frame animation")
+                                 "2 = animation, 3-8 = multipage "
+                                 "(agent text cards)")
     p_card.add_argument("images", nargs="+", metavar="IMAGE",
-                        help="image file(s): one for a still postcard, "
-                             "two for an animation")
+                        help="image file(s): one still, two animation, "
+                             "up to eight pages")
+    p_card.add_argument("--pages", action="store_true",
+                        help="treat images as pages to flip through "
+                             "(default for 3+ images; use for 2-page "
+                             "cards). Pure text card: black bg image "
+                             "+ --captions")
+    p_card.add_argument("--animate", action="store_true",
+                        help="force two-frame animation semantics")
+    p_card.add_argument("--captions", nargs="+", default=None,
+                        metavar="TEXT",
+                        help="one caption per page (max 47 chars "
+                             "each), overlaid in the caption frame")
     p_card.add_argument("--caption", default=None,
                         help="gallery card caption (max 47 chars; "
                              "firmware v3.4.27+, ignored by older)")

@@ -37,9 +37,13 @@
 //     plugins.h routes to the matching plugin only, reply is
 //     plugin.<id>.reply {id, ok, data|error}, live-only), and
 //     (v3.3) image.begin / image.chunk / image.end -
-//     the postcard push: 1-2 raw RGB565 frames (32768 B each, the
+//     the postcard push: 1-8 raw RGB565 frames (32768 B each, the
 //     theme-pack frame format) arrive base64-chunked, are verified
-//     (byte count + SHA-256) and land in the pack's postcard slots.
+//     (byte count + SHA-256). 1 frame = still, 2 = animation (or
+//     2 pages with mode:"pages"), 3-8 = multipage postcard - which
+//     IS the agent text-card system (Marcus ruling Dec 29: no
+//     separate text cards; pure text = black bg + caption frame).
+//     Optional captions:[...] carries one caption per page.
 //     Mood names on the wire are lowercase:
 //     content happy thinking excited smug worried grumpy sleepy.
 //   * mood.set holds for hold_s seconds, then the local mood engine
@@ -117,7 +121,7 @@
 
 namespace PetLink {
 
-constexpr const char* FW_VERSION = "3.5.6";  // postcard caption overlay, transparent bordered box (Dec 29, 2026)
+constexpr const char* FW_VERSION = "3.5.7";  // multipage postcards = agent text cards (Marcus ruling Dec 29, 2026)
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -150,8 +154,12 @@ inline bool moodFromWireName(const char* s, Mood& out) {
 typedef Mood (*MoodProvider)();  // current mood, for hello/heartbeat
 typedef Mood (*MoodSetHandler)(Mood mood, unsigned long holdMs, const char* id);
 typedef Mood (*MoodClearHandler)(const char* id);
-// A verified postcard (1-2 RGB565 frames, frames*32768 bytes) is
-// ready: main.cpp stores it in the pack slots and displays it.
+// A verified postcard (1-8 RGB565 frames, frames*32768 bytes) is
+// ready: main.cpp stores/displays it. pages=true means multipage
+// (frames are pages the user flips through), false = still (1) or
+// two-frame animation (2). captions points at IMAGE_MAX_FRAMES
+// 49-byte rows, one caption per page ("" = none); caption is the
+// card-level/gallery caption.
 // caption: optional image.begin field (v3.4.27, gallery card
 // caption); "" when the agent sent none. Old agents unaffected.
 // jingle: optional image.begin field (v3.4.28, Marcus: "can you
@@ -160,9 +168,10 @@ typedef Mood (*MoodClearHandler)(const char* id);
 // it is length-capped here (96 chars, truncated), the RTTTL player
 // is hardened against garbage (jingles.h), and the menu Mute
 // toggle governs it like every other jingle.
-typedef bool (*ImageHandler)(const char* id, int frames,
+typedef bool (*ImageHandler)(const char* id, int frames, bool pages,
                              const uint8_t* data, size_t len,
                              unsigned long holdMs, const char* caption,
+                             const char (*captions)[49],
                              const char* jingle, bool* displayedOut);
 // Authorize primitive (v3.4.24, authorize.h): an approval.request
 // arrived. main.cpp glue verifies the HMAC + preemption policy and
@@ -581,15 +590,21 @@ inline void sendPluginReply(const char* pluginId, const char* reqId,
   sendJson(doc);
 }
 
-// ---- postcard receiver (v3.3) ----------------------------------------
-// image.begin announces 1-2 frames (32768 B each, RGB565 - the pack
+// ---- postcard receiver (v3.3; multipage v3.5.7) ----------------------
+// image.begin announces 1-8 frames (32768 B each, RGB565 - the pack
 // frame format) and a chunk count; image.chunk messages carry
 // base64 (<= 3072 chars each) in seq order; image.end carries the
 // first 16 hex chars of the payload's SHA-256. Only a complete,
 // hash-verified image reaches the handler - anything else is a
 // silent drop plus a reject ack, never a partial draw.
+// Multipage (Marcus Dec 29): frames>2, or mode:"pages" at any
+// count, means pages to flip through - agent text cards are just
+// multipage postcards (black/null bg + caption frame for pure
+// text). Max 8 pages = 256 KB staging in PSRAM, 120 chunks.
 const size_t IMAGE_FRAME_BYTES = 32768;
-const size_t IMAGE_MAX_BYTES = 2 * IMAGE_FRAME_BYTES;
+const int IMAGE_MAX_FRAMES = 8;
+const size_t IMAGE_MAX_BYTES = IMAGE_MAX_FRAMES * IMAGE_FRAME_BYTES;
+const int IMAGE_MAX_CHUNKS = 120;  // 8 frames * 15 chunks
 const unsigned long IMAGE_RX_TIMEOUT_MS = 30000UL;
 
 bool g_imgActive = false;
@@ -601,6 +616,8 @@ int g_imgChunks = 0;
 int g_imgNextSeq = 0;
 unsigned long g_imgHoldMs = 0;
 char g_imgCaption[49] = "";  // optional, for the gallery card
+char g_imgCaptions[IMAGE_MAX_FRAMES][49] = {};  // per-page captions
+bool g_imgPages = false;     // multipage vs still/animation
 char g_imgJingle[97] = "";   // optional RTTTL, played on landing
 unsigned long g_imgLastAt = 0;
 uint8_t* g_imgBuf = nullptr;
@@ -610,6 +627,8 @@ inline void imageReset() {
   g_imgReceived = 0;
   g_imgNextSeq = 0;
   g_imgCaption[0] = '\0';
+  for (int i = 0; i < IMAGE_MAX_FRAMES; i++) g_imgCaptions[i][0] = '\0';
+  g_imgPages = false;
   g_imgJingle[0] = '\0';
   if (g_imgBuf) {
     free(g_imgBuf);
@@ -659,9 +678,11 @@ inline void handleImageBegin(JsonDocument& doc) {
   if (g_imgActive)  // v3.5.3: old session ends honestly, not silently
     sendImageAck(g_imgId, false, "superseded");
   imageReset();
-  if ((frames != 1 && frames != 2) ||
+  const char* mode = doc["mode"];
+  bool pages = frames > 2 || (mode && strcmp(mode, "pages") == 0);
+  if (frames < 1 || frames > IMAGE_MAX_FRAMES ||
       bytes != (size_t)frames * IMAGE_FRAME_BYTES || chunks < 1 ||
-      chunks > 64) {
+      chunks > IMAGE_MAX_CHUNKS) {
     Serial.printf("[link] image.begin rejected (frames=%d bytes=%u chunks=%d)\n",
                   frames, (unsigned)bytes, chunks);
     sendImageAck(id, false, "bad begin");
@@ -676,6 +697,20 @@ inline void handleImageBegin(JsonDocument& doc) {
   const char* caption = doc["caption"];
   strncpy(g_imgCaption, caption ? caption : "", sizeof(g_imgCaption) - 1);
   g_imgCaption[sizeof(g_imgCaption) - 1] = '\0';
+  // Per-page captions (v3.5.7): captions[i] overlays page i. A page
+  // with no entry falls back to the card caption on page 0 only -
+  // repeating one caption on every page would be noise.
+  JsonArray caps = doc["captions"].as<JsonArray>();
+  for (int i = 0; i < frames && i < (int)caps.size(); i++) {
+    const char* c = caps[i];
+    if (c) {
+      strncpy(g_imgCaptions[i], c, sizeof(g_imgCaptions[i]) - 1);
+      g_imgCaptions[i][sizeof(g_imgCaptions[i]) - 1] = '\0';
+    }
+  }
+  if (!g_imgCaptions[0][0] && g_imgCaption[0])
+    strncpy(g_imgCaptions[0], g_imgCaption, sizeof(g_imgCaptions[0]) - 1);
+  g_imgPages = pages;
   const char* jingle = doc["jingle"];
   strncpy(g_imgJingle, jingle ? jingle : "", sizeof(g_imgJingle) - 1);
   g_imgJingle[sizeof(g_imgJingle) - 1] = '\0';
@@ -687,8 +722,9 @@ inline void handleImageBegin(JsonDocument& doc) {
   g_imgHoldMs = holdS * 1000UL;
   g_imgActive = true;
   g_imgLastAt = millis();
-  Serial.printf("[link] image.begin id=%s frames=%d bytes=%u chunks=%d hold=%lus\n",
-                g_imgId, frames, (unsigned)bytes, chunks, holdS);
+  Serial.printf("[link] image.begin id=%s frames=%d%s bytes=%u chunks=%d hold=%lus\n",
+                g_imgId, frames, pages ? " pages" : "", (unsigned)bytes,
+                chunks, holdS);
 }
 
 inline void handleImageChunk(JsonDocument& doc) {
@@ -752,9 +788,9 @@ inline void handleImageEnd(JsonDocument& doc) {
   bool shown = false;
   bool displayed = false;
   if (g_imageHandler) {
-    shown = g_imageHandler(idCopy, g_imgFrames, g_imgBuf, g_imgExpected,
-                           g_imgHoldMs, g_imgCaption, g_imgJingle,
-                           &displayed);
+    shown = g_imageHandler(idCopy, g_imgFrames, g_imgPages, g_imgBuf,
+                           g_imgExpected, g_imgHoldMs, g_imgCaption,
+                           g_imgCaptions, g_imgJingle, &displayed);
   }
   Serial.printf("[link] image.end id=%s verified, shown=%d displayed=%d\n",
                 idCopy, shown ? 1 : 0, displayed ? 1 : 0);
