@@ -25,9 +25,11 @@ this script must match it byte for byte:
     enum order (see MOODS below - it mirrors faces.h). Extra frames
     (battle sprites, walk cycle) may follow the 8 moods; the firmware
     accepts 8..32 frames total and ignores extras it doesn't know.
-    The standard extras layout (v3.3) is: battle_ready, battle_attack,
-    battle_damage, battle_win, battle_lose, walk_1, walk_2, then the
-    postcard slots.
+    The standard extras layout (v3.3, extended v3.5.2) is:
+    battle_ready, battle_attack, battle_damage, battle_win,
+    battle_lose, walk_1, walk_2, dead, working, then the
+    postcard slots. Dead/working are positional extras (15/16);
+    older packs without them are detected by non-postcard count.
 
     Postcard slots are reserved, writable frame slots: the agent can
     push one-off pictures into them over PetLink at runtime. Because

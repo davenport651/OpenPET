@@ -69,3 +69,13 @@ is made. A theme is not packable until all 8 rows say generated.
   new row here before any generation.
 - **Seasonal/holiday themes:** each is a whole new theme = 8 photos,
   logged as its own section when proposed.
+
+## Theme: chibi-sera-newyear — COMPLETE (8 moods + battle x5 + walk x2 + dead + working)
+
+Built Dec 29, 2026 from Sera's Dec 27 New Year avatar (sequined green
+dress, black lace shawl, party hat, white headband). Sheets in
+`chibi-sera-newyear-src/`, frames in `chibi-sera-newyear/`, pack
+`chibi-sera-newyear.pack.bin` (19 frames, postcard slots at 17/18).
+Extras layout extended: dead = frame 15, working = frame 16.
+Dead: X eyes, mouth hanging open, clouds + stars circling head.
+Working: focused at a laptop. Preview: `chibi-sera-newyear-preview.png`.
