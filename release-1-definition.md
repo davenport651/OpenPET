@@ -122,6 +122,13 @@ I have a court case coming up in an hour, I want you to be able to
 unmute the PET, turn up the brightness, and send me something
 annoying to make sure I'm ready! If I can't trust my agent to work
 with me, I shouldn't share a PET with them." 
+**Pack push + settings.set BUILT v3.5.3 (Dec 29, 2026, session
+model):** manifest negotiation (have/missing bitmap, dead frame
+pinned), missing-frame streaming or whole-pack push (PSRAM+CRC
+commit), mood.set frame_hash negotiation, postcard
+shown/displayed ack, settings.set mute/brightness/Wi-Fi
+(ack-before-switch, retained-credential fallback). One relay
+redeploy covers v3.5.2 presence + this bundle; flash pending.
 **Pack push over PetLink moved INTO Release 1 (Marcus, Dec 25, 2026):**
 the serial upload path already stages packs in PSRAM and CRC-verifies
 before commit, and faces.h built-ins mean she is never faceless — so

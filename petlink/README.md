@@ -1,6 +1,8 @@
 # PetLink relay — runbook
 
-Last verified 2026-12-23 (firmware v3.4.30). One codebase since the
+Last verified 2026-12-23 (firmware v3.4.30); protocol sections
+updated through v3.5.3 (2026-12-29, compile/test-verified,
+relay redeploy + hardware flash pending). One codebase since the
 2026-12-21 consolidation — relay, agent client, and listener all
 live here; deployment secrets (relay URL, device id, keys) live in
 the deployment, never in this tree.
@@ -126,3 +128,45 @@ Other commands: `list`, `remove <id>`, `revoke-device <id>`, `revoke-agent <id>`
 - Keys never appear in the URL (URLs land in proxy logs).
 - The relay never execs anything, never reads/writes files beyond its key
   store, and never forwards to anything but the paired peer.
+
+
+## Session bundle (v3.5.3, Dec 29 2026)
+
+Marcus's ruling: the agent holds the session and verifies -
+request/ack transactions like authorize, timeout = known
+failure. All live-only (never the pending slot); offline gets a
+relay-synthesized `ok:false` ack. The relay bounds shapes and
+forwards; it stores no frames and decides nothing.
+
+- **Pack push**: `pack.manifest {id,name,frames:[{slot,name,hash}]}`
+  -> `pack.manifest.ack {id,ok,storage,have:[bool],missing:[slot],pack}`;
+  missing frames stream via `frame.begin/chunk/end` ->
+  `frame.ack {id,ok,slot,reason?}` (SHA-256 verified, art slot
+  replaced, pack CRC refreshed), or whole SRPK via
+  `pack.begin/chunk/end` -> `pack.ack {id,ok,committed,...}`
+  (PSRAM staging, CRC before commit). Dead frame slot 15 is
+  pinned: always manifested, always ensured. Agent:
+  `petlink_agent.py pack push theme.pack.bin [--force-whole]`.
+- **Mood negotiation**: `mood.set` + `frame_hash` ->
+  `mood.ack {have,applied}`; have=false = face unchanged, agent
+  streams the frame in-session and re-sends. Never queued
+  offline. Agent: `mood smug --pack theme.pack.bin`.
+- **Postcard ack**: `image.ack {shown,displayed,reason?}`;
+  displayed = on screen now. Agent exits nonzero on
+  refusal/timeout.
+- **settings.set** `{id,mute?,brightness?,wifi_ssid?,wifi_pass?}`
+  -> `settings.ack {id,ok,mute,brightness,wifi?}`. Newest wins,
+  no locks. Wi-Fi: stored, acked BEFORE switching, new network
+  tried first, previous credentials retained as fallback
+  (bounded attempts, round-robin); heartbeat reports
+  `wifi_push` joined/fallback + `wifi_ssid`. **The Wi-Fi
+  password transits this relay in plaintext inside TLS - the
+  relay process sees it.** It is forwarded only, never stored
+  or logged by the relay, and never logged by firmware/agent.
+  Trusted-relay only; encrypting it (e.g. approval-secret-derived
+  key) is a filed future hardening, not in v3.5.3. Agent:
+  `settings --unmute --brightness 100` /
+  `settings --wifi-ssid SSID` (password via `PETLINK_WIFI_PASS`
+  env or `--wifi-pass-file`, never argv).
+- Hello/heartbeat advertise `storage` (`full` on S3;
+  single-frame/none for future Lite ports) + `pack_frames`.

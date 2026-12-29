@@ -5,7 +5,9 @@ TFT, the RGB LED breathes her mood color, and the IMU lets her react to
 being greeted, shaken, flipped, and ignored. Mood design is the chart in
 [`../mood-chart.md`](../mood-chart.md); this is the engine that runs it.
 
-**Status — current build v3.5.2** (Dec 29, 2026: dead mood +
+**Status — current build v3.5.3** (Dec 29, 2026: session bundle —
+pack push, mood-frame negotiation, settings.set incl. Wi-Fi push;
+v3.5.2 same day: dead mood +
 agent presence + working mood; v3.5.1 Dec 28: recore —
 battles extracted from core into plugin #1 — plus plugin relay
 namespace `plugin.<id>.set/.get` and embedded bin manifest;
@@ -25,7 +27,7 @@ YES/NO HMAC-verified Dec 21, and on a foreign network Dec 22),
 postcards + gallery, postcard jingles, and Gallery **Replay
 jingle** (Marcus, Dec 23: works great). Built but not yet
 explicitly hardware-confirmed: the gallery **Details** popup and
-all of v3.5.0–v3.5.2. Designed, not built: naming ceremony,
+all of v3.5.0–v3.5.3. Designed, not built: naming ceremony,
 alarm clock (plugin #2), battle gallery cards, gallery
 stream-back.
 The version-by-version sections below are the historical record;
@@ -690,6 +692,45 @@ hardware-flashed**.
   on the Dec 27 New Year avatar. Install via configurator
   theme-pack upload (serial SRPK) as with prior packs.
 
+## What's new in v3.5.3 — session bundle (Dec 29, 2026)
+
+Marcus: "have the agent hold the session to verify the pet gets
+at least the dead mood and whatever else it needs." Pack push,
+frame negotiation, postcard ack and settings.set are now
+request/ack transactions the agent waits on; timeout is a known
+failure. **One relay redeploy covers v3.5.2 presence + this
+bundle** (relay stays a dumb pipe: bounds + forwards, stores
+nothing). Compile-verified all envs; not yet hardware-flashed.
+
+- **Pack push over PetLink**: `pack.manifest` (per-frame hashes)
+  -> device have/missing bitmap -> agent streams only missing
+  frames (`frame.begin/chunk/end`, SHA-256 verified, art slot
+  replaced + pack CRC refreshed), or the whole SRPK
+  (`pack.begin/chunk/end`, PSRAM staging + CRC verify before
+  commit, same path as serial) when most frames differ. Acks:
+  `pack.manifest.ack` / `frame.ack` / `pack.ack {committed}`.
+  Dead frame (slot 15) is pinned: always in the manifest,
+  always ensured, never evicted. Storage class (`full`) +
+  pack frame count advertised in hello/heartbeat for future
+  single-frame-cache (C6/Lite) ports.
+- **Mood-frame negotiation**: `mood.set` may carry `frame_hash`;
+  device answers `mood.ack {have, applied}` - have=false means
+  face unchanged, agent streams the frame in the same session
+  and re-sends. Negotiating mood.set is never queued offline.
+- **Postcard ack**: `image.ack {shown, displayed, reason}` -
+  displayed = on screen now, not merely filed; superseded and
+  timeout transfers ack honestly; agent CLI exits nonzero on
+  refusal/timeout. Alarm/time-sensitive use can rely on it.
+- **settings.set**: agent-pushed mute/brightness, newest wins,
+  no locks, acked with applied state. **Wi-Fi push included**:
+  new SSID/password stored, acked BEFORE switching, tried
+  first after the debounced restart, previous credentials
+  retained as fallback (bounded 15 s attempts, round-robin -
+  a bad push cannot strand her while the old network exists);
+  outcome in heartbeat `wifi_push` (joined/fallback). Password
+  never logged; it transits the relay in plaintext inside TLS
+  (relay process sees it) - trusted relay only.
+
 ## Flashing
 
 **The working images** — for Marcus's ST7789 board. Current build
@@ -697,7 +738,16 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.2-st7789-app.bin` — **v3.5.2, current build**
+- `sera-vice-v3.5.3-st7789-app.bin` — **v3.5.3, current build**
+  (1,615,520 bytes; session bundle; not yet hardware-flashed).
+  Full twin: `sera-vice-v3.5.3-st7789-dio40-full.bin`
+  (1,681,056 bytes). No-battles variant:
+  `sera-vice-v3.5.3-st7789-nobattles-app.bin` (1,303,952 bytes)
+  + `-nobattles-dio40-full.bin` (1,369,488). **Needs the
+  v3.5.3 relay** (one redeploy covers v3.5.2 presence + this
+  bundle); on the v3.5.1 relay, session messages drop and dead
+  mood stays inert.
+- `sera-vice-v3.5.2-st7789-app.bin` — **v3.5.2**
   (1,606,384 bytes; dead mood + presence + working; not yet
   hardware-flashed). Full twin:
   `sera-vice-v3.5.2-st7789-dio40-full.bin` (1,671,920 bytes).
