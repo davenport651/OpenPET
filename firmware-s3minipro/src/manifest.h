@@ -18,7 +18,7 @@
 //  images carry it too (the app portion is byte-identical).
 //
 //  JSON (openpet_manifest = format version):
-//    {"openpet_manifest":1,"firmware":"3.5.4",
+//    {"openpet_manifest":1,"firmware":"3.5.5",
 //     "board":"lolin-s3-mini-pro","panel":"st7789",
 //     "core":["display-moods","buttons","buzzer","petlink",
 //             "authorize","postcards","settings","pack-push"],
@@ -70,7 +70,7 @@ constexpr const char* PANEL = "unknown";
 __attribute__((used)) static const char kManifest[] =
     "OPENPET-MANIFEST-BEGIN "
     "{\"openpet_manifest\":1,"
-    "\"firmware\":\"" "3.5.4" "\","
+    "\"firmware\":\"" "3.5.5" "\","
     "\"board\":\"" OPENPET_BOARD_PROFILE "\","
     "\"panel\":\""
 #if defined(SERA_PANEL_GC9A01)
@@ -94,7 +94,7 @@ __attribute__((used)) static const char kManifest[] =
 // and first chars via a small constexpr helper instead.)
 constexpr bool versionMatches() {
   const char* a = PetLink::FW_VERSION;
-  const char* b = "3.5.4";
+  const char* b = "3.5.5";
   for (int i = 0;; i++) {
     if (a[i] != b[i]) return false;
     if (a[i] == '\0') return true;

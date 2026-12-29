@@ -652,6 +652,33 @@ framework first, this unit's own name second.
   nothing listens on any port. TLS does not yet pin the relay CA
   (known follow-up; see the v3 section).
 
+## What's new in v3.5.5 — growing hold dot + postcard dismiss (Dec 29, 2026)
+
+Marcus, after living with v3.5.4 for an afternoon: the green
+button dot should grow while a button is held, and a postcard
+should be dismissable instead of holding the screen for its whole
+timeout. Compile-verified all 4 envs; not yet hardware-flashed.
+(v3.5.4 was the pack-push stack-canary fix, hardware-verified
+same day: potato + New Year packs pushed clean.)
+
+- **Growing green dot**: radius 4 at press, +1 per 150 ms held,
+  capped at 8 (~0.6 s, before the ~1 s menu threshold, so an
+  OK-hold visibly approaches its trigger). Dot lingers 500 ms
+  after release, then the face redraw wipes it.
+- **Postcard hold-to-dismiss**: while a postcard shows, a blue
+  `<-` badge sits in the bottom-right corner — the Right
+  button's corner, because center/OK must stay free for the
+  menu. Holding Right grows the arrow; at ~0.9 s the postcard
+  clears early and she settles at rest. The Gallery card
+  deposited on arrival is untouched, the shown/displayed ack
+  already sent stays honest, and dismissal reports as a plain
+  `postcard/dismissed` PetLink event. OK-hold still opens the
+  menu over a postcard (closing returns to the card); in
+  menu/gallery/authorize Right keeps its navigation/approve
+  meaning; buttons still never revive the dead face (no
+  postcard is "showing" while worried/dead, so no dismiss can
+  fire then).
+
 ## What's new in v3.5.2 — dead mood, presence, working (Dec 29, 2026)
 
 Built at Marcus's direction ("she needs dead mood added and she
@@ -734,7 +761,14 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.4-st7789-app.bin` — **v3.5.4, current build**
+- `sera-vice-v3.5.5-st7789-app.bin` — **v3.5.5, current build**
+  (1,618,160 bytes; growing hold dot + postcard hold-to-dismiss
+  on Right, OK-hold menu unchanged). Full twin:
+  `sera-vice-v3.5.5-st7789-dio40-full.bin` (1,683,696 bytes).
+  No-battles variant:
+  `sera-vice-v3.5.5-st7789-nobattles-app.bin` (1,306,544 bytes)
+  + `-nobattles-dio40-full.bin` (1,372,080).
+- `sera-vice-v3.5.4-st7789-app.bin` — **v3.5.4**
   (1,617,184 bytes; pack-push stack-canary fix: static CRC
   buffers + 16 KB loop stack. v3.5.3 crashed on hardware during
   pack commit verify-after-write, Dec 29 — pack had landed, ack

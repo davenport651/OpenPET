@@ -120,7 +120,17 @@
 //  Controls:
 //    Left / OK / Right      press: green dot at the screen's bottom
 //                           edge (left / centre / right) - feedback
-//                           only, buttons no longer change her mood
+//                           only, buttons no longer change her mood.
+//                           The dot grows while the button is held
+//                           (v3.5.5), so a hold visibly registers.
+//    Right, HOLD ~0.9 s     while a postcard is showing: dismiss it
+//                           early (v3.5.5). A blue <- in the bottom-
+//                           right corner (the Right button's corner)
+//                           grows during the hold. The card stays
+//                           in the Gallery; only the display hold
+//                           ends. OK-hold still opens the menu -
+//                           dismiss lives on Right precisely so the
+//                           two holds never fight.
 //    OK button, HOLD ~1 s   open the menu (plugin entries, then
 //                           Gallery / Settings / Exit; Settings holds
 //                           Brightness / Mute / Wi-Fi / About /
@@ -230,6 +240,19 @@ bool agentWorking = false;  // agent layer holds a "working" push
 
 int dotPos = -1;
 unsigned long dotUntil = 0;
+unsigned long dotHoldStart = 0;  // v3.5.5: when the dot's press began
+int dotRadiusDrawn = 0;          // last radius painted (grow-only redraws)
+
+// v3.5.5 postcard hold-to-dismiss (Marcus Dec 29): while a postcard
+// is on screen, holding Right ~0.9 s clears it early instead of
+// waiting out the agent's hold timeout. Right, not OK: OK-hold is
+// the menu gesture and stays the menu gesture even over a postcard
+// (menu closes back onto the card). The blue arrow sits in the
+// bottom-right corner - the Right button's corner - and grows
+// during the hold, same language as the growing green dot.
+const unsigned long POSTCARD_DISMISS_HOLD_MS = 900;
+unsigned long dismissHoldStart = 0;  // 0 = Right not currently held
+int dismissArrowDrawn = -1;          // last arrow size painted
 
 // Walking state (v3.2, local-only): step cadence tracking lives in
 // pollImu(); the overlay step phase is shared with drawWalkingOverlay.
@@ -320,11 +343,69 @@ void drawPluginIcon() {
   tft.drawLine(cx + 5, mid + 3, cx, bot, col);
 }
 
-// The button feedback dot, if one is currently lit (v3.3).
+// Is a postcard what the screen is actually showing right now?
+// (Agent layer holds one, no local mood over it, vital faces and
+// the screen-owning UIs not preempting.) Dismiss + arrow key off
+// this, so a hold can never clear a card the user isn't looking at.
+bool postcardShowing() {
+  return agentKind == AGENT_POSTCARD && postcardActive && agentActive &&
+         !localInForce && agentVital != VITAL_DEAD &&
+         agentVital != VITAL_WORRIED && agentVital != VITAL_REVIVING &&
+         !Menu::isOpen() && !Gallery::active() && !Authorize::active() &&
+         !Plugins::displayActive();
+}
+
+// The button feedback dot, if one is currently lit (v3.3). v3.5.5:
+// the dot grows while its button is held - radius 4 at press,
+// +1 per 150 ms of hold, capped at 8 (reached ~0.6 s, before the
+// ~1 s menu threshold, so OK-hold visibly approaches its trigger).
+// loop() repaints only when the radius steps up; growth covers the
+// previous circle, and the face redraw on expiry wipes the rest.
+int buttonDotRadius() {
+  unsigned long held = millis() - dotHoldStart;
+  int r = 4 + (int)(held / 150);
+  return r > 8 ? 8 : r;
+}
 void drawButtonDot() {
   if (dotPos < 0 || millis() >= dotUntil) return;
+  // Over a postcard the Right corner belongs to the dismiss arrow;
+  // a green dot growing underneath it would just be noise.
+  if (dotPos == 2 && postcardShowing()) return;
   int x = (dotPos == 0) ? 12 : (dotPos == 1) ? 64 : 116;
-  tft.fillCircle(x, 118, 5, tft.color565(40, 230, 90));
+  dotRadiusDrawn = buttonDotRadius();
+  tft.fillCircle(x, 118, dotRadiusDrawn, tft.color565(40, 230, 90));
+}
+
+// v3.5.5: the postcard dismiss hint - a blue <- on a dark badge in
+// the bottom-right corner. Idle size is a quiet hint; while Right
+// is held it grows (size steps with hold time, full at the 0.9 s
+// dismiss threshold) so the hold-to-dismiss progress is visible.
+// The badge repaint erases the previous size.
+void drawDismissArrow() {
+  if (!postcardShowing()) return;
+  int size = 0;  // 0 = idle hint, 1..6 = growing during the hold
+  if (dismissHoldStart) {
+    size = 1 + (int)((millis() - dismissHoldStart) * 6 /
+                     POSTCARD_DISMISS_HOLD_MS);
+    if (size > 6) size = 6;
+  }
+  dismissArrowDrawn = size;
+  const int bx = 128 - 26, by = 128 - 18;  // badge top-left
+  tft.fillRoundRect(bx, by, 24, 16, 3, tft.color565(20, 25, 45));
+  uint16_t col = tft.color565(80, 150, 255);
+  const int cy = by + 8;
+  const int tipX = bx + 5 - size / 2;        // arrow tip (points left)
+  const int tailX = bx + 17 + size / 2;      // shaft end
+  const int head = 4 + size / 2;             // arrowhead half-height
+  const int thick = size >= 4 ? 2 : 1;       // shaft thickness
+  for (int i = 0; i < thick; i++)
+    tft.drawLine(tipX, cy + i - thick / 2, tailX, cy + i - thick / 2, col);
+  tft.drawLine(tipX, cy, tipX + head, cy - head, col);
+  tft.drawLine(tipX, cy, tipX + head, cy + head, col);
+  if (size >= 3) {  // bold head once the hold is well underway
+    tft.drawLine(tipX + 1, cy, tipX + 1 + head, cy - head, col);
+    tft.drawLine(tipX + 1, cy, tipX + 1 + head, cy + head, col);
+  }
 }
 
 // A valid theme pack wins over the drawn faces for normal display.
@@ -375,6 +456,7 @@ void drawCurrentFace(bool blink = false) {
     int slot = (postcardFrames == 2 && postcardPhase == 1) ? 1 : 0;
     if (ThemePack::drawExtraFrame(tft, ThemePack::postcardFrameIndex(slot))) {
       drawLinkIcon(); drawPluginIcon(); drawButtonDot();
+      drawDismissArrow();  // v3.5.5 hold-to-dismiss hint
       return;
     }
     // slot unreadable: fall through to the mood portrait
@@ -895,6 +977,7 @@ void onButtonPress(const char* which, int dot) {
   noteActivity();
   if (mood == MOOD_SLEEPY) enterMood(MOOD_CONTENT, 0);
   dotPos = dot;
+  dotHoldStart = millis();
   dotUntil = millis() + 900;
   drawButtonDot();
 }
@@ -907,9 +990,11 @@ void printHelp() {
                 "line, then Enter): c=Content h=Happy t=Thinking "
                 "e=Excited s=Smug w=Worried g=Grumpy z=Sleepy i=IMU dump ?=help\n",
                 PetLink::FW_VERSION);
-  Serial.println("Buttons: press = green dot feedback; HOLD OK ~1 s = menu "
-                 "(plugin entries + Gallery/Settings/Exit; left/right "
-                 "cycle, OK activates, idle ~10 s closes).");
+  Serial.println("Buttons: press = green dot feedback (grows while held); "
+                 "HOLD OK ~1 s = menu (plugin entries + Gallery/Settings/"
+                 "Exit; left/right cycle, OK activates, idle ~10 s closes); "
+                 "postcard showing: HOLD Right ~0.9 s = dismiss it early "
+                 "(card stays in Gallery).");
   Serial.println("Theme pack: send an SRPK .pack.bin file over this port "
                  "(e.g. cat pack.bin > /dev/ttyACM0) to install it.");
   Serial.println("PetLink provisioning (one per line, values stored in NVS, "
@@ -1445,6 +1530,58 @@ void loop() {
     noteActivity();
     Menu::open();
   }
+  // v3.5.5 growing dot: while the dot's button stays held, keep the
+  // dot alive (it lingers 500 ms after release, then the expiry
+  // redraw below wipes it) and repaint when the radius steps up.
+  // Screen-owning UIs (menu/gallery/authorize) never get dots.
+  if (dotPos >= 0 && !Menu::isOpen() && !Gallery::active() &&
+      !Authorize::active()) {
+    Button& held = (dotPos == 0) ? btnLeft : (dotPos == 1) ? btnOk : btnRight;
+    if (held.stable == LOW) {
+      dotUntil = now + 500;
+      if (buttonDotRadius() != dotRadiusDrawn) drawButtonDot();
+    }
+  }
+
+  // v3.5.5 postcard hold-to-dismiss: Right held ~0.9 s while a
+  // postcard is showing clears the display hold early. Conflict
+  // resolution, explicit: OK-hold = menu ALWAYS (even over a
+  // postcard; closing the menu returns to the card), Right-hold =
+  // dismiss ONLY while a postcard shows (otherwise Right is plain
+  // feedback), and in menu/gallery/authorize Right keeps its
+  // navigation/approve meaning - postcardShowing() is false there.
+  // Buttons still never revive the dead face: postcardShowing()
+  // is false while VITAL_DEAD/WORRIED, so no dismiss can fire.
+  // The Gallery card deposited on arrival is untouched; the ack
+  // already sent (shown/displayed) stays honest - dismissal is a
+  // local display event, reported as a plain PetLink event.
+  if (postcardShowing() && btnRight.stable == LOW) {
+    if (!dismissHoldStart) dismissHoldStart = now;
+    if (now - dismissHoldStart >= POSTCARD_DISMISS_HOLD_MS) {
+      dismissHoldStart = 0;
+      dismissArrowDrawn = -1;
+      agentActive = false;
+      postcardActive = false;
+      agentKind = AGENT_MOOD;
+      noteActivity();
+      PetLink::sendEvent("postcard", "dismissed");
+      Serial.println("[postcard] dismissed by Right-hold (card kept in Gallery)");
+      g_moodReason = "postcard-dismiss";
+      showMood(restMood(), true, 0);
+    } else {
+      // Repaint the arrow only when its size step changes.
+      int size = 1 + (int)((now - dismissHoldStart) * 6 /
+                           POSTCARD_DISMISS_HOLD_MS);
+      if (size > 6) size = 6;
+      if (size != dismissArrowDrawn) drawDismissArrow();
+    }
+  } else if (dismissHoldStart) {
+    // Released early (or card left the screen): arrow back to hint.
+    dismissHoldStart = 0;
+    if (postcardShowing()) drawDismissArrow();
+    else dismissArrowDrawn = -1;
+  }
+
   Authorize::loop();  // countdown + timeout=deny
   Plugins::loop();
   if (Menu::isOpen() && Plugins::displayActive()) Menu::preempt();
@@ -1508,14 +1645,14 @@ void loop() {
   // they hold the display, and the postcard's own expiry settles
   // her at rest (the mood-expiry block below is stood down while a
   // postcard is up - petlinkImage() pinned moodSticky for this). ---
-  bool postcardShowing = agentKind == AGENT_POSTCARD && postcardActive &&
-                         agentActive && !localInForce;
-  if (postcardShowing && postcardFrames == 2 && now >= postcardNextFlipAt) {
+  bool postcardUp = agentKind == AGENT_POSTCARD && postcardActive &&
+                    agentActive && !localInForce;
+  if (postcardUp && postcardFrames == 2 && now >= postcardNextFlipAt) {
     postcardPhase ^= 1;
     postcardNextFlipAt = now + POSTCARD_FLIP_MS;
     drawCurrentFace();
   }
-  if (postcardShowing && !agentSticky && now >= agentExpiresAt) {
+  if (postcardUp && !agentSticky && now >= agentExpiresAt) {
     agentActive = false;
     postcardActive = false;
     showMood(restMood(), true, 0);
@@ -1525,7 +1662,7 @@ void loop() {
   // display back to a still-held push; a lapsed push on the display
   // settles at rest; a push expiring UNDER a local mood just drops
   // off the file. ---
-  if (!postcardShowing && !moodSticky && now >= moodExpiresAt) {
+  if (!postcardUp && !moodSticky && now >= moodExpiresAt) {
     if (mood == MOOD_THINKING) playJingle(Jingles::DONE);  // chart: Done chirp on completion
     if (localInForce) {
       releaseLocal();
