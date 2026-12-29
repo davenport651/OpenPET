@@ -211,6 +211,7 @@ bool localInForce = false;         // the displayed mood is a local one
 enum AgentKind : uint8_t { AGENT_MOOD, AGENT_POSTCARD };
 AgentKind agentKind = AGENT_MOOD;
 bool postcardActive = false;
+char postcardCaption[48] = "";     // v3.5.6: overlay caption ("" = none)
 int postcardFrames = 0;            // 1 = still, 2 = animation
 int postcardPhase = 0;             // animation phase (0/1)
 unsigned long postcardNextFlipAt = 0;
@@ -408,6 +409,76 @@ void drawDismissArrow() {
   }
 }
 
+// v3.5.6 postcard caption overlay (Marcus Dec 29): the caption
+// lives ON the card, menu-style text inside a border frame with a
+// transparent background - the art shows through around and behind
+// the words. No fill; readability over arbitrary art comes from a
+// dark text outline (offset copies) and a double border (dark
+// outer, light inner), so it survives bright and dark images.
+// Bottom-left box, width capped at 96 so the bottom-right corner
+// stays clear for the dismiss arrow. Font 2 (menu size) wraps
+// word-aware to <=3 lines; longer captions shrink to font 1
+// (<=4 lines), same shrink language as menu labels. The Gallery
+// viewer stays clean - Details still carries the caption there.
+void drawPostcardCaption() {
+  if (!postcardCaption[0]) return;
+  const int boxX = 4, boxW = 96, textW = boxW - 12;
+  String lines[4];
+  int nLines = 0, font = 2;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    font = attempt == 0 ? 2 : 1;
+    const int maxLines = attempt == 0 ? 3 : 4;
+    nLines = 0;
+    String rest = postcardCaption;
+    bool fits = true;
+    while (rest.length() > 0) {
+      if (nLines >= maxLines) { fits = false; break; }
+      if (tft.textWidth(rest, font) <= textW) {
+        lines[nLines++] = rest;
+        break;
+      }
+      int cut = rest.length();
+      while (cut > 1 && tft.textWidth(rest.substring(0, cut), font) > textW)
+        cut--;
+      int sp = rest.lastIndexOf(' ', cut - 1);
+      if (sp > 0) cut = sp;
+      lines[nLines++] = rest.substring(0, cut);
+      rest = rest.substring(cut);
+      rest.trim();
+    }
+    if (fits) break;
+    if (attempt == 1 && nLines == 4) {
+      // Still overflowing at font 1: ellipsize the last line.
+      String last = lines[3];
+      while (last.length() > 1 &&
+             tft.textWidth(last + "...", 1) > textW)
+        last.remove(last.length() - 1);
+      lines[3] = last + "...";
+    }
+  }
+  const int lineH = font == 2 ? 15 : 11;
+  const int boxH = nLines * lineH + 8;
+  const int boxY = 128 - 4 - boxH;
+  // Transparent box: border only, art visible inside.
+  tft.drawRoundRect(boxX, boxY, boxW, boxH, 4, tft.color565(10, 10, 12));
+  tft.drawRoundRect(boxX + 1, boxY + 1, boxW - 2, boxH - 2, 3,
+                    tft.color565(200, 205, 215));
+  tft.setTextDatum(MC_DATUM);
+  const uint16_t fg = tft.color565(240, 240, 240);  // menu fg
+  const uint16_t outline = tft.color565(10, 10, 12);
+  for (int i = 0; i < nLines; i++) {
+    int cy = boxY + 4 + lineH / 2 + i * lineH;
+    int cx = boxX + boxW / 2;
+    tft.setTextColor(outline);  // single-arg = transparent bg
+    tft.drawString(lines[i], cx - 1, cy, font);
+    tft.drawString(lines[i], cx + 1, cy, font);
+    tft.drawString(lines[i], cx, cy - 1, font);
+    tft.drawString(lines[i], cx, cy + 1, font);
+    tft.setTextColor(fg);
+    tft.drawString(lines[i], cx, cy, font);
+  }
+}
+
 // A valid theme pack wins over the drawn faces for normal display.
 // Blinks and animation ticks are fallback-face business: a portrait
 // is a finished picture, so while a pack is active we only redraw on
@@ -456,7 +527,8 @@ void drawCurrentFace(bool blink = false) {
     int slot = (postcardFrames == 2 && postcardPhase == 1) ? 1 : 0;
     if (ThemePack::drawExtraFrame(tft, ThemePack::postcardFrameIndex(slot))) {
       drawLinkIcon(); drawPluginIcon(); drawButtonDot();
-      drawDismissArrow();  // v3.5.5 hold-to-dismiss hint
+      drawPostcardCaption();  // v3.5.6 transparent caption overlay
+      drawDismissArrow();  // v3.5.5 hold-to-dismiss hint (on top)
       return;
     }
     // slot unreadable: fall through to the mood portrait
@@ -784,6 +856,11 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
   agentKind = AGENT_POSTCARD;
   agentWorking = false;
   postcardActive = true;
+  // Overlay caption: only a real agent caption, never the gallery
+  // "Postcard" fallback label.
+  strncpy(postcardCaption, caption ? caption : "",
+          sizeof(postcardCaption) - 1);
+  postcardCaption[sizeof(postcardCaption) - 1] = '\0';
   postcardFrames = frames;
   postcardPhase = 0;
   postcardNextFlipAt = millis() + POSTCARD_FLIP_MS;

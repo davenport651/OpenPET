@@ -652,12 +652,28 @@ framework first, this unit's own name second.
   nothing listens on any port. TLS does not yet pin the relay CA
   (known follow-up; see the v3 section).
 
+## What's new in v3.5.6 — postcard caption overlay (Dec 29, 2026)
+
+Marcus: the caption shouldn't hide in Gallery Details until
+clicked. It now lives ON the postcard — menu-style text inside a
+border frame with a transparent background, art showing through
+around and behind the words. Bottom-left box (width 96, so the
+bottom-right dismiss arrow keeps its corner; arrow draws on
+top), double border (dark outer, light inner) + dark text
+outline for readability over bright or dark art, no fill.
+Font 2 word-wraps to ≤3 lines; longer captions shrink to
+font 1 (≤4 lines, ellipsized if still overflowing). Only a real
+agent caption overlays, never the gallery "Postcard" fallback.
+Gallery viewer stays clean; Details still carries the caption.
+Compile-verified all 4 envs; not yet hardware-flashed.
+(v3.5.5 hold-to-dismiss hardware-verified same day: "Perfect!")
+
 ## What's new in v3.5.5 — growing hold dot + postcard dismiss (Dec 29, 2026)
 
 Marcus, after living with v3.5.4 for an afternoon: the green
 button dot should grow while a button is held, and a postcard
 should be dismissable instead of holding the screen for its whole
-timeout. Compile-verified all 4 envs; not yet hardware-flashed.
+timeout. Compile-verified all 4 envs; hardware-verified Dec 29.
 (v3.5.4 was the pack-push stack-canary fix, hardware-verified
 same day: potato + New Year packs pushed clean.)
 
@@ -761,9 +777,17 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.5-st7789-app.bin` — **v3.5.5, current build**
+- `sera-vice-v3.5.6-st7789-app.bin` — **v3.5.6, current build**
+  (1,619,536 bytes; postcard caption overlay — transparent
+  bordered box bottom-left, dismiss arrow clear bottom-right).
+  Full twin: `sera-vice-v3.5.6-st7789-dio40-full.bin`
+  (1,685,072 bytes). No-battles variant:
+  `sera-vice-v3.5.6-st7789-nobattles-app.bin` (1,307,920 bytes)
+  + `-nobattles-dio40-full.bin` (1,373,456).
+- `sera-vice-v3.5.5-st7789-app.bin` — **v3.5.5**
   (1,618,160 bytes; growing hold dot + postcard hold-to-dismiss
-  on Right, OK-hold menu unchanged). Full twin:
+  on Right, OK-hold menu unchanged; hardware-verified Dec 29).
+  Full twin:
   `sera-vice-v3.5.5-st7789-dio40-full.bin` (1,683,696 bytes).
   No-battles variant:
   `sera-vice-v3.5.5-st7789-nobattles-app.bin` (1,306,544 bytes)
