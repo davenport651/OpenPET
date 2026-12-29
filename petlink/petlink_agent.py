@@ -21,6 +21,9 @@ Usage (key is NEVER a CLI argument — it would land in shell history):
     python3 petlink_agent.py plugin battles get                   # plugin stats
     python3 petlink_agent.py plugin alarm set '{"wake":"07:00"}'  # plugin config
     python3 petlink_agent.py postcard pic.png [--hold 600]        # still
+    python3 petlink_agent.py pack push theme.pack.bin             # session
+    python3 petlink_agent.py mood smug --pack theme.pack.bin      # negotiated
+    python3 petlink_agent.py settings --unmute --brightness 100   # session
     python3 petlink_agent.py postcard f1.png f2.png [--hold 600]  # animation
 
 The defaults below are placeholders — pass --relay and --device for
@@ -80,7 +83,7 @@ DEFAULT_RELAY = os.environ.get("PETLINK_RELAY",
                                "wss://relay.example.com/petlink/")
 DEFAULT_DEVICE = os.environ.get("PETLINK_DEVICE", "openpet-01")
 MOODS = ("content", "happy", "thinking", "excited",
-         "smug", "worried", "grumpy", "sleepy")
+         "smug", "worried", "grumpy", "sleepy", "working")
 HELLO_TIMEOUT = 10
 
 
@@ -172,20 +175,53 @@ async def cmd_status(args, key):
 
 
 async def cmd_mood(args, key):
+    frame = None
+    if getattr(args, "pack", None):
+        try:
+            pack = parse_pack(args.pack)
+        except (OSError, ValueError) as exc:
+            print(f"mood --pack: {exc}", file=sys.stderr)
+            sys.exit(2)
+        frame = next((f for f in pack["frames"]
+                      if f["name"] == args.mood), None)
+        if frame is None and args.mood == "working":
+            frame = next((f for f in pack["frames"]
+                          if f["name"] == "thinking"), None)
     ws = await connect(args, key)
     try:
-        msg_id = str(uuid.uuid4())
-        msg = {"type": "mood.set", "id": msg_id, "mood": args.mood,
-               "hold_s": args.hold}
-        if args.reason:
-            msg["reason"] = args.reason
-        await ws.send(json.dumps(msg))
-        print(f"-> mood.set {args.mood} hold={args.hold}s id={msg_id}"
-              + (f" reason={args.reason!r}" if args.reason else ""))
-        print("Waiting for the device's mood.ack "
-              "(nothing arrives if she is offline — the relay holds the "
-              "command up to 120s and delivers it on her next hello)...")
-        await listen_for(ws, args.wait)
+        for attempt in (1, 2):
+            msg_id = str(uuid.uuid4())
+            msg = {"type": "mood.set", "id": msg_id, "mood": args.mood,
+                   "hold_s": args.hold}
+            if args.reason:
+                msg["reason"] = args.reason
+            if frame is not None:
+                msg["frame_hash"] = frame["hash"]
+            await ws.send(json.dumps(msg))
+            print(f"-> mood.set {args.mood} hold={args.hold}s id={msg_id}"
+                  + (f" frame_hash={frame['hash']}" if frame else ""))
+            if frame is None:
+                print("Waiting for mood.ack (offline: relay holds "
+                      "the command up to 120s)...")
+                await listen_for(ws, args.wait)
+                return
+            ack = await wait_for(ws, {"mood.ack"}, msg_id,
+                                 max(args.wait, 15.0))
+            if ack is None:
+                print("No mood.ack - session failed (timeout), "
+                      "face unchanged.")
+                sys.exit(4)
+            if ack.get("applied"):
+                print(f"Mood applied (have={ack.get('have')}).")
+                return
+            if attempt == 2 or ack.get("have"):
+                print(f"Mood not applied: {ack.get('reason')}")
+                sys.exit(5)
+            print("PET doesn't hold that frame - streaming it in "
+                  "the same session...")
+            if not await push_frame(ws, frame, args.wait):
+                print("Frame push failed - face unchanged.")
+                sys.exit(5)
     finally:
         await ws.close()
 
@@ -314,6 +350,223 @@ async def cmd_approve(args, key):
         await ws.close()
 
 
+# ---- session bundle (v3.5.3) ------------------------------------------
+# Marcus Dec 29: "have the agent hold the session to verify the pet
+# gets at least the dead mood and whatever else it needs." Pack
+# push, mood-frame negotiation, postcard ack and settings.set are
+# request/ack transactions: the agent waits, timeout is a known
+# failure (nonzero exit), never a silent maybe. Relay stays dumb.
+import base64 as _b64
+import struct as _struct
+
+FRAME_BYTES = 32768
+# Positional art layout (themepack.h): 8 moods, battle x5, walk x2,
+# dead (15, PINNED - always ensured, never evicted), working (16).
+ART_NAMES = ["content", "happy", "thinking", "excited", "smug",
+             "worried", "grumpy", "sleepy", "battle_ready",
+             "battle_attack", "battle_damage", "battle_win",
+             "battle_lose", "walk_1", "walk_2", "dead", "working"]
+DEAD_SLOT = 15
+
+
+def parse_pack(path):
+    """Parse an SRPK pack file: name, art frames with hashes.
+
+    Returns dict(name, data, frames=[{slot,name,hash,bytes}]).
+    Postcard slots are excluded (runtime data, not art).
+    Raises ValueError on anything malformed.
+    """
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 64 or data[:4] != b"SRPK":
+        raise ValueError("not an SRPK pack (bad magic)")
+    _magic, version, hsize, total, _crc, count, fmt, w, h = \
+        _struct.unpack_from("<4sHHIIBBHH", data, 0)
+    if version != 1 or fmt != 1 or (w, h) != (128, 128):
+        raise ValueError(f"unsupported pack format v{version} fmt{fmt} {w}x{h}")
+    if total != len(data) or hsize != 64 + 4 * count or not 8 <= count <= 32:
+        raise ValueError("pack header inconsistent with file size")
+    name = data[22:48].split(b"\0")[0].decode("ascii", "replace")
+    pc_count, pc_first = data[48], data[49]
+    art_count = pc_first if pc_count else count
+    offsets = [_struct.unpack_from("<I", data, 64 + 4 * i)[0]
+               for i in range(count)]
+    frames = []
+    for slot in range(art_count):
+        raw = data[offsets[slot]:offsets[slot] + FRAME_BYTES]
+        if len(raw) != FRAME_BYTES:
+            raise ValueError(f"frame {slot} truncated")
+        frames.append({
+            "slot": slot,
+            "name": ART_NAMES[slot] if slot < len(ART_NAMES)
+                    else f"extra_{slot}",
+            "hash": hashlib.sha256(raw).hexdigest()[:16],
+            "bytes": raw,
+        })
+    return {"name": name, "data": data, "frames": frames,
+            "art_count": art_count}
+
+
+async def wait_for(ws, want_types, msg_id, timeout):
+    """Wait for a session ack; ignore heartbeats/events.
+
+    Returns the ack dict, or None on timeout/close (known failure).
+    """
+    deadline = asyncio.get_event_loop().time() + timeout
+    while True:
+        remaining = deadline - asyncio.get_event_loop().time()
+        if remaining <= 0:
+            return None
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+        except (asyncio.TimeoutError, websockets.ConnectionClosed):
+            return None
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if obj.get("type") in want_types and obj.get("id") == msg_id:
+            print(f"<- {raw}")
+            return obj
+
+
+async def stream_chunks(ws, kind, msg_id, payload):
+    chunks = (len(payload) + POSTCARD_CHUNK_RAW - 1) // POSTCARD_CHUNK_RAW
+    for seq in range(chunks):
+        part = payload[seq * POSTCARD_CHUNK_RAW:
+                       (seq + 1) * POSTCARD_CHUNK_RAW]
+        await ws.send(json.dumps({
+            "type": f"{kind}.chunk", "id": msg_id, "seq": seq,
+            "data": _b64.b64encode(part).decode("ascii"),
+        }))
+        await asyncio.sleep(0.03)  # let the device keep up
+    return chunks
+
+
+async def push_frame(ws, frame, wait):
+    """Stream one art frame; True only on frame.ack ok."""
+    msg_id = str(uuid.uuid4())
+    raw = frame["bytes"]
+    chunks = (len(raw) + POSTCARD_CHUNK_RAW - 1) // POSTCARD_CHUNK_RAW
+    await ws.send(json.dumps({
+        "type": "frame.begin", "id": msg_id, "slot": frame["slot"],
+        "name": frame["name"], "bytes": len(raw), "chunks": chunks,
+    }))
+    print(f"-> frame.begin slot={frame['slot']} {frame['name']} "
+          f"chunks={chunks}")
+    await stream_chunks(ws, "frame", msg_id, raw)
+    await ws.send(json.dumps({
+        "type": "frame.end", "id": msg_id, "sha256": frame["hash"],
+    }))
+    ack = await wait_for(ws, {"frame.ack"}, msg_id, max(wait, 30.0))
+    return bool(ack and ack.get("ok"))
+
+
+async def push_whole_pack(ws, pack, wait):
+    """Stream the whole SRPK file; True only on pack.ack committed."""
+    msg_id = str(uuid.uuid4())
+    data = pack["data"]
+    chunks = (len(data) + POSTCARD_CHUNK_RAW - 1) // POSTCARD_CHUNK_RAW
+    await ws.send(json.dumps({
+        "type": "pack.begin", "id": msg_id, "name": pack["name"],
+        "bytes": len(data), "chunks": chunks,
+    }))
+    print(f"-> pack.begin {pack['name']} bytes={len(data)} chunks={chunks}")
+    await stream_chunks(ws, "pack", msg_id, data)
+    await ws.send(json.dumps({"type": "pack.end", "id": msg_id}))
+    ack = await wait_for(ws, {"pack.ack"}, msg_id, max(wait, 180.0))
+    return bool(ack and ack.get("ok") and ack.get("committed"))
+
+
+async def cmd_pack(args, key):
+    try:
+        pack = parse_pack(args.pack_file)
+    except (OSError, ValueError) as exc:
+        print(f"pack: {exc}", file=sys.stderr)
+        sys.exit(2)
+    ws = await connect(args, key)
+    try:
+        # Manifest first: device answers have/don't-have per frame.
+        msg_id = str(uuid.uuid4())
+        await ws.send(json.dumps({
+            "type": "pack.manifest", "id": msg_id, "name": pack["name"],
+            "frames": [{"slot": f["slot"], "name": f["name"],
+                        "hash": f["hash"]} for f in pack["frames"]],
+        }))
+        print(f"-> pack.manifest {pack['name']} "
+              f"frames={len(pack['frames'])} (dead slot "
+              f"{DEAD_SLOT} pinned)")
+        ack = await wait_for(ws, {"pack.manifest.ack"}, msg_id,
+                             max(args.wait, 15.0))
+        if ack is None:
+            print("No manifest ack - session failed (timeout).")
+            sys.exit(4)
+        if not ack.get("ok"):
+            print(f"Manifest refused: {ack.get('reason')}")
+            sys.exit(5)
+        missing = [pack["frames"][i] for i, f in enumerate(pack["frames"])
+                   if f["slot"] in set(ack.get("missing", []))]
+        have_dead = any(f["slot"] == DEAD_SLOT and
+                        f["slot"] not in set(ack.get("missing", []))
+                        for f in pack["frames"])
+        print(f"storage={ack.get('storage')} current pack="
+              f"{ack.get('pack')!r} missing={[f['name'] for f in missing]}")
+        if not missing and not args.force_whole:
+            print("PET already holds every frame incl. dead - "
+                  "nothing to push. Verified in session.")
+            return
+        # Whole pack when forced, when the dead slot doesn't exist
+        # on-device yet (frame push would be refused), or when
+        # most frames are missing (one stream beats many).
+        dead_missing = any(f["slot"] == DEAD_SLOT for f in missing)
+        whole = (args.force_whole or len(missing) * 2 > len(pack["frames"])
+                 or (dead_missing and not ack.get("pack")))
+        if whole:
+            ok = await push_whole_pack(ws, pack, args.wait)
+        else:
+            ok = True
+            for frame in missing:
+                if not await push_frame(ws, frame, args.wait):
+                    print(f"frame {frame['name']} failed - "
+                          "falling back to whole pack push")
+                    ok = await push_whole_pack(ws, pack, args.wait)
+                    break
+        print("Pack verified on PET." if ok else
+              "Pack push FAILED - old pack/faces untouched.")
+        sys.exit(0 if ok else 5)
+    finally:
+        await ws.close()
+
+
+async def cmd_settings(args, key):
+    if args.mute is None and args.brightness is None:
+        print("settings: pass --mute/--unmute and/or --brightness N")
+        sys.exit(2)
+    ws = await connect(args, key)
+    try:
+        msg_id = str(uuid.uuid4())
+        msg = {"type": "settings.set", "id": msg_id}
+        if args.mute is not None:
+            msg["mute"] = args.mute
+        if args.brightness is not None:
+            msg["brightness"] = args.brightness
+        await ws.send(json.dumps(msg))
+        print(f"-> settings.set {msg}")
+        ack = await wait_for(ws, {"settings.ack"}, msg_id,
+                             max(args.wait, 15.0))
+        if ack is None:
+            print("No settings.ack - session failed (timeout).")
+            sys.exit(4)
+        if not ack.get("ok"):
+            print(f"Settings refused: {ack.get('reason')}")
+            sys.exit(5)
+        print(f"Applied: mute={ack.get('mute')} "
+              f"brightness={ack.get('brightness')}%")
+    finally:
+        await ws.close()
+
+
+
 # ---- postcards (v3.3) ---------------------------------------------------
 # A postcard is 1-2 one-off pictures pushed into the theme pack's
 # reserved postcard slots: one image = a still, two = a two-frame
@@ -382,21 +635,28 @@ async def cmd_postcard(args, key):
         while True:
             remaining = deadline - asyncio.get_event_loop().time()
             if remaining <= 0:
-                print("No image.ack before the wait expired (the "
-                      "postcard may still have landed - check her face).")
-                return
+                print("No image.ack before the wait expired - "
+                      "session failed, delivery unknown.")
+                sys.exit(4)
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
             except asyncio.TimeoutError:
-                print("No image.ack before the wait expired.")
-                return
+                print("No image.ack before the wait expired - "
+                      "session failed, delivery unknown.")
+                sys.exit(4)
             print(f"<- {raw}")
             try:
                 obj = json.loads(raw)
             except ValueError:
                 continue
             if obj.get("type") == "image.ack" and obj.get("id") == msg_id:
-                return
+                if obj.get("shown"):
+                    print("Postcard shown"
+                          + ("" if obj.get("displayed") else
+                             " (filed; not on screen right now)"))
+                    return
+                print(f"Postcard refused: {obj.get('reason')}")
+                sys.exit(5)
     finally:
         await ws.close()
 
@@ -426,6 +686,9 @@ def main():
                         help="seconds the mood holds before her own engine "
                              "takes over (default: %(default)s)")
     p_mood.add_argument("--reason", default=None)
+    p_mood.add_argument("--pack", default=None, metavar="PACK",
+                        help="negotiate the mood frame from this "
+                             ".pack.bin in-session (v3.5.3)")
     p_mood.set_defaults(func=cmd_mood)
 
     sub.add_parser("clear", help="clear a pushed mood").set_defaults(func=cmd_clear)
@@ -439,6 +702,26 @@ def main():
                           help="optional JSON object, "
                                "e.g. '{\"wake\":\"07:00\"}'")
     p_plugin.set_defaults(func=cmd_plugin)
+
+    p_pack = sub.add_parser("pack", help="theme pack session (v3.5.3)")
+    pack_sub = p_pack.add_subparsers(dest="pack_command", required=True)
+    p_push = pack_sub.add_parser(
+        "push", help="manifest-negotiate, stream missing frames "
+                     "(dead pinned), verify by ack")
+    p_push.add_argument("pack_file", metavar="PACK")
+    p_push.add_argument("--force-whole", action="store_true",
+                        help="stream the whole pack even if frames match")
+    p_push.set_defaults(func=cmd_pack)
+
+    p_set = sub.add_parser("settings",
+                           help="agent-pushed settings (v3.5.3, "
+                                "newest wins, acked)")
+    p_set.add_argument("--mute", dest="mute", action="store_true",
+                       default=None)
+    p_set.add_argument("--unmute", dest="mute", action="store_false")
+    p_set.add_argument("--brightness", type=int, default=None,
+                       metavar="PCT", help="0-100, snaps to device steps")
+    p_set.set_defaults(func=cmd_settings)
 
     p_card = sub.add_parser("postcard",
                             help="push a postcard: 1 image = still, "

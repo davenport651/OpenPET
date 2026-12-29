@@ -320,9 +320,11 @@ inline uint8_t postcardFrameIndex(int slot) {
   return (uint8_t)(g_postcardFirst + slot);
 }
 
-inline bool writePostcardFrame(int slot, const uint8_t* data) {
-  if (!g_active || slot < 0 || slot >= g_postcardCount) return false;
-  uint32_t off = g_offsets[g_postcardFirst + slot];
+// Erase+rewrite one frame's 32 KB span at its pack offset,
+// preserving neighbouring bytes in the aligned sectors.
+inline bool writeFrameRaw(uint8_t frameIndex, const uint8_t* data) {
+  if (!g_active || frameIndex >= g_frameCount) return false;
+  uint32_t off = g_offsets[frameIndex];
   // Flash erase needs 4 KB sector alignment, but pack frame offsets
   // inherit the (unaligned) header size - e.g. a 132-byte header puts
   // slots at +132 past a boundary, and a bare erase_range there fails
@@ -348,6 +350,85 @@ inline bool writePostcardFrame(int slot, const uint8_t* data) {
     return false;
   if (tailLen && esp_partition_write(g_part, off + FRAME_BYTES, tail, tailLen) != ESP_OK)
     return false;
+  return true;
+}
+
+inline bool writePostcardFrame(int slot, const uint8_t* data) {
+  if (!g_active || slot < 0 || slot >= g_postcardCount) return false;
+  return writeFrameRaw(g_postcardFirst + slot, data);
+}
+
+// ---- single art-frame update (v3.5.3 mood-frame negotiation) --------
+// Replacing one art frame (mood/dead/working/...) in the active
+// pack: write the frame, then recompute the payload CRC from
+// flash (postcard slots zeroed, as always) and patch the header
+// CRC field, so the pack still validates at next boot. The dead
+// frame is just slot EXTRA_DEAD here - pinned by protocol, not by
+// storage magic. Failure mid-way can leave a CRC-invalid pack;
+// loadFromPartition() then refuses it and built-in faces take
+// over (never faceless) until a whole pack is pushed again.
+inline bool refreshPayloadCrc() {
+  if (!g_active) return false;
+  uint8_t hdr[BASE_HEADER];
+  if (esp_partition_read(g_part, 0, hdr, sizeof(hdr)) != ESP_OK)
+    return false;
+  uint8_t frames;
+  uint16_t hsize;
+  uint32_t total;
+  char name[27];
+  uint8_t pcCount, pcFirst;
+  if (!parseHeader(hdr, frames, hsize, total, name, pcCount, pcFirst))
+    return false;
+  uint32_t slotStart = pcCount ? hsize + (uint32_t)pcFirst * FRAME_BYTES : 0;
+  uint32_t slotEnd = pcCount ? slotStart + (uint32_t)pcCount * FRAME_BYTES : 0;
+  uint32_t crc = 0;
+  uint8_t chunk[4096];
+  uint32_t off = hsize;
+  while (off < total) {
+    size_t n = total - off;
+    if (n > sizeof(chunk)) n = sizeof(chunk);
+    if (esp_partition_read(g_part, off, chunk, n) != ESP_OK) return false;
+    if (pcCount && off + n > slotStart && off < slotEnd) {
+      uint32_t z0 = off < slotStart ? slotStart - off : 0;
+      uint32_t z1 = off + (uint32_t)n > slotEnd ? slotEnd - off : (uint32_t)n;
+      memset(chunk + z0, 0, z1 - z0);
+    }
+    crc = crc32(chunk, n, crc);
+    off += n;
+  }
+  // Patch header bytes 12..15 (CRC) via aligned sector rewrite,
+  // preserving the rest of sector 0 (header + offset table + the
+  // first frame's head).
+  static uint8_t sector[4096];
+  if (esp_partition_read(g_part, 0, sector, sizeof(sector)) != ESP_OK)
+    return false;
+  sector[12] = crc & 0xFF;
+  sector[13] = (crc >> 8) & 0xFF;
+  sector[14] = (crc >> 16) & 0xFF;
+  sector[15] = (crc >> 24) & 0xFF;
+  if (esp_partition_erase_range(g_part, 0, sizeof(sector)) != ESP_OK)
+    return false;
+  return esp_partition_write(g_part, 0, sector, sizeof(sector)) == ESP_OK;
+}
+
+bool g_frameUpdatedEvent = false;
+inline bool takeFrameUpdatedEvent() {
+  bool e = g_frameUpdatedEvent;
+  g_frameUpdatedEvent = false;
+  return e;
+}
+
+// Replace art frame `index` (must be < artFrameCount: postcard
+// slots are not art and are never written through here, so an
+// old pack's slot 15 can never be mistaken for a dead frame).
+inline bool writeArtFrame(uint8_t index, const uint8_t* data,
+                          const char** reasonOut) {
+  if (!g_active) { *reasonOut = "no pack"; return false; }
+  if (index >= artFrameCount()) { *reasonOut = "no such slot"; return false; }
+  if (!writeFrameRaw(index, data)) { *reasonOut = "flash write"; return false; }
+  if (!refreshPayloadCrc()) { *reasonOut = "crc refresh"; return false; }
+  if (!loadFromPartition()) { *reasonOut = "verify after write"; return false; }
+  g_frameUpdatedEvent = true;
   return true;
 }
 
@@ -382,30 +463,107 @@ inline void rxFail(const char* reason) {
   g_magicHeld = 0;
 }
 
-// The staged bytes are complete and CRC-verified: erase + write the
-// partition, then activate from what's actually on the flash.
-inline void rxCommit() {
-  uint32_t total = g_stageTotal;
+// The staged bytes are complete: validate header + payload CRC
+// BEFORE touching flash, then erase + write the partition and
+// activate from what's actually on the flash. Shared by the
+// serial receiver and the PetLink pack push (v3.5.3) - one
+// staging buffer, one commit path, so a truncated/corrupt
+// transfer from either transport leaves the old pack (or
+// built-in faces) completely untouched.
+inline bool commitStaged(const char** reasonOut) {
+  uint8_t frames;
+  uint16_t hsize;
+  uint32_t total;
+  char nm[27];
+  uint8_t pcCount, pcFirst;
+  if (g_staged < g_stageTotal || g_stageTotal == 0) {
+    *reasonOut = "incomplete";
+    return false;
+  }
+  if (!parseHeader(g_stage, frames, hsize, total, nm, pcCount, pcFirst) ||
+      total != g_stageTotal) {
+    *reasonOut = "bad header";
+    return false;
+  }
+  if (payloadCrc(g_stage + hsize, frames, pcFirst, pcCount) !=
+      rd32(g_stage + 12)) {
+    *reasonOut = "bad crc";
+    return false;
+  }
   uint32_t eraseSpan = (total + 0xFFF) & ~0xFFFu;
   if (esp_partition_erase_range(g_part, 0, eraseSpan) != ESP_OK) {
-    rxFail("flash erase");
-    return;
+    *reasonOut = "flash erase";
+    return false;
   }
   if (esp_partition_write(g_part, 0, g_stage, total) != ESP_OK) {
-    rxFail("flash write");
-    return;
+    *reasonOut = "flash write";
+    return false;
   }
   if (!loadFromPartition()) {
-    rxFail("verify after write");
-    return;
+    *reasonOut = "verify after write";
+    return false;
   }
   Serial.printf("PACK OK %s\n", g_name);
   g_installedEvent = true;
+  return true;
+}
+
+inline void rxCommit() {
+  const char* reason = "";
+  if (!commitStaged(&reason)) {
+    rxFail(reason);
+    return;
+  }
   g_rxState = RX_SCAN;
   g_staged = 0;
   g_stageTotal = 0;
   g_magicHeld = 0;
 }
+
+// ---- network staging (v3.5.3 pack push over PetLink) --------------
+// Same PSRAM buffer + commit as serial, fed in chunks by
+// petlink.h. Refused while a serial upload is in flight (one
+// staging buffer, one writer at a time).
+bool g_netStaging = false;
+inline bool netStageBegin(uint32_t total, const char** reasonOut) {
+  if (!g_part) { *reasonOut = "no partition"; return false; }
+  if (receiving() || g_netStaging) { *reasonOut = "busy"; return false; }
+  if (total < BASE_HEADER + FRAME_BYTES || total > g_part->size) {
+    *reasonOut = "bad size";
+    return false;
+  }
+  if (!g_stage) {
+    g_stage = (uint8_t*)ps_malloc(g_part->size);
+    if (!g_stage) g_stage = (uint8_t*)malloc(g_part->size);
+    if (!g_stage) { *reasonOut = "out of memory"; return false; }
+  }
+  g_staged = 0;
+  g_stageTotal = total;
+  g_netStaging = true;
+  g_lastByteAt = millis();
+  return true;
+}
+inline bool netStageAppend(const uint8_t* data, size_t len) {
+  if (!g_netStaging || g_staged + len > g_stageTotal) return false;
+  memcpy(g_stage + g_staged, data, len);
+  g_staged += len;
+  g_lastByteAt = millis();
+  return true;
+}
+inline bool netStageCommit(const char** reasonOut) {
+  if (!g_netStaging) { *reasonOut = "no transfer"; return false; }
+  bool ok = commitStaged(reasonOut);
+  g_netStaging = false;
+  g_staged = 0;
+  g_stageTotal = 0;
+  return ok;
+}
+inline void netStageAbort() {
+  g_netStaging = false;
+  g_staged = 0;
+  g_stageTotal = 0;
+}
+inline bool netStaging() { return g_netStaging; }
 
 inline void rxStageByte(uint8_t b) {
   if (!g_part) { rxFail("no partition"); return; }
@@ -428,24 +586,7 @@ inline void rxStageByte(uint8_t b) {
     Serial.printf("[pack] receiving %u bytes...\n", (unsigned)g_stageTotal);
   }
   if (g_stageTotal == 0 || g_staged < g_stageTotal) return;
-
-  // Complete: validate header + payload CRC before touching flash.
-  uint8_t frames;
-  uint16_t hsize;
-  uint32_t total;
-  char nm[27];
-  uint8_t pcCount, pcFirst;
-  if (!parseHeader(g_stage, frames, hsize, total, nm, pcCount, pcFirst) ||
-      total != g_stageTotal) {
-    rxFail("bad header");
-    return;
-  }
-  if (payloadCrc(g_stage + hsize, frames, pcFirst, pcCount) !=
-      rd32(g_stage + 12)) {
-    rxFail("bad crc");
-    return;
-  }
-  rxCommit();
+  rxCommit();  // validates header + CRC before touching flash
 }
 
 // Feed one raw serial byte. Bytes that are not part of a pack are
@@ -453,6 +594,7 @@ inline void rxStageByte(uint8_t b) {
 // there if the match breaks, so commands see the stream unchanged).
 inline void feedSerial(uint8_t b, CommandByteHandler onCommandByte) {
   static const char MAGIC[4] = {'S', 'R', 'P', 'K'};
+  if (g_netStaging) { onCommandByte(b); return; }  // one writer
   if (g_rxState == RX_STAGE) {
     rxStageByte(b);
     return;

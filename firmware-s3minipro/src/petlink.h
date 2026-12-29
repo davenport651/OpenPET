@@ -113,10 +113,11 @@
 #endif
 
 #include "faces.h"  // Mood enum + MOOD_COUNT
+#include "themepack.h"  // pack/frame staging + hashes (v3.5.3)
 
 namespace PetLink {
 
-constexpr const char* FW_VERSION = "3.5.2";  // dead mood + agent presence + working mood (Dec 29, 2026)
+constexpr const char* FW_VERSION = "3.5.3";  // session bundle: pack push + frame negotiation + settings.set (Dec 29, 2026)
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -162,7 +163,7 @@ typedef Mood (*MoodClearHandler)(const char* id);
 typedef bool (*ImageHandler)(const char* id, int frames,
                              const uint8_t* data, size_t len,
                              unsigned long holdMs, const char* caption,
-                             const char* jingle);
+                             const char* jingle, bool* displayedOut);
 // Authorize primitive (v3.4.24, authorize.h): an approval.request
 // arrived. main.cpp glue verifies the HMAC + preemption policy and
 // raises the prompt; petlink.h only carries the bytes.
@@ -188,6 +189,15 @@ typedef void (*ApprovalTestCancelHandler)(const char* nonce);
 // mood (thinking-face fallback, working pack frame when present);
 // "dead" is NOT in the wire enum and never will be - device-local.
 typedef void (*PresenceHandler)(bool online);
+// Settings.set (v3.5.3): main.cpp glue applies to settings.h
+// (petlink.h must not include it - settings.h includes petlink.h
+// for linkStatus). Fills applied state for the ack.
+typedef bool (*SettingsHandler)(bool hasMute, bool mute,
+                                bool hasBrightness, int brightness,
+                                bool& muteOut, int& brightnessOut);
+// ImageHandler's displayedOut (v3.5.3 postcard ack): shown =
+// filed in agent layer, displayed = actually on screen now (not
+// covered by local mood/menu/gallery/dead face).
 typedef void (*PluginRelayHandler)(const char* pluginId, bool isSet,
                                    const char* dataJson, bool& ok,
                                    char* dataOut, size_t dataCap,
@@ -202,6 +212,7 @@ ApprovalTestHandler g_approvalTestHandler = nullptr;
 ApprovalTestCancelHandler g_approvalTestCancelHandler = nullptr;
 PluginRelayHandler g_pluginRelayHandler = nullptr;
 PresenceHandler g_presenceHandler = nullptr;
+SettingsHandler g_settingsHandler = nullptr;
 // Dead-mood state for the heartbeat, maintained by main.cpp:
 // "alive" | "worried" | "dead" | "unknown" + seconds since the
 // agent was last present (-1 = never/unknown).
@@ -225,6 +236,7 @@ inline void onPluginRelay(PluginRelayHandler fn) {
   g_pluginRelayHandler = fn;
 }
 inline void onPresence(PresenceHandler fn) { g_presenceHandler = fn; }
+inline void onSettings(SettingsHandler fn) { g_settingsHandler = fn; }
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
   g_packName[sizeof(g_packName) - 1] = '\0';
@@ -375,6 +387,8 @@ inline void sendHeartbeat() {
   doc["pack"] = g_packName;
   doc["agent_state"] = g_agentState;      // v3.5.2 dead-mood flag
   doc["agent_absent_s"] = g_agentAbsentS; // seconds, -1 unknown
+  doc["storage"] = "full";  // v3.5.3: full pack / single-frame / none
+  doc["pack_frames"] = ThemePack::active() ? ThemePack::artFrameCount() : 0;
   if (sendJson(doc)) g_lastHeartbeatAt = millis();
 }
 
@@ -389,13 +403,18 @@ inline void sendEvent(const char* event, const char* detail) {
   sendJson(doc);
 }
 
-inline void sendAck(const char* id, Mood applied, uint32_t heldUntil) {
+inline void sendAck(const char* id, Mood applied, uint32_t heldUntil,
+                    bool have = true, bool appliedFlag = true,
+                    const char* reason = nullptr) {
   if (!g_authed) return;
   JsonDocument doc;
   doc["type"] = "mood.ack";
   doc["id"] = id;
   doc["mood"] = moodWireName(applied);
   doc["held_until"] = heldUntil;
+  doc["have"] = have;          // v3.5.3 frame negotiation
+  doc["applied"] = appliedFlag;
+  if (reason) doc["reason"] = reason;
   sendJson(doc);
 }
 
@@ -412,14 +431,109 @@ inline void sendApprovalAnswer(const char* id, const char* verdict,
   sendJson(doc);
 }
 
-inline void sendImageAck(const char* id, bool shown, const char* reason) {
+inline void sendImageAck(const char* id, bool shown, const char* reason,
+                         bool displayed = false) {
   if (!g_authed) return;
   JsonDocument doc;
   doc["type"] = "image.ack";
   doc["id"] = id;
   doc["shown"] = shown;
+  doc["displayed"] = displayed;  // v3.5.3: on screen NOW, not just filed
   if (reason) doc["reason"] = reason;
   sendJson(doc);
+}
+
+// ---- v3.5.3 session-bundle acks -------------------------------------
+// Every transaction the agent waits on ends in one of these (or a
+// relay-synthesized ok:false when offline, or agent-side timeout =
+// known failure). The relay forwards; it never originates these.
+inline void sendPackManifestAck(const char* id, bool ok,
+                                const bool* have, const int* slots,
+                                int count, const char* reason) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "pack.manifest.ack";
+  doc["id"] = id;
+  doc["ok"] = ok;
+  doc["storage"] = "full";
+  doc["pack"] = ThemePack::active() ? ThemePack::name() : "";
+  JsonArray haveArr = doc["have"].to<JsonArray>();
+  JsonArray missing = doc["missing"].to<JsonArray>();
+  for (int i = 0; i < count; i++) {
+    haveArr.add(have[i]);
+    if (!have[i]) missing.add(slots[i]);
+  }
+  if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+inline void sendPackAck(const char* id, bool ok, const char* reason) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "pack.ack";
+  doc["id"] = id;
+  doc["ok"] = ok;
+  doc["committed"] = ok;
+  doc["name"] = ThemePack::active() ? ThemePack::name() : "";
+  doc["frames"] = ThemePack::active() ? ThemePack::artFrameCount() : 0;
+  if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+inline void sendFrameAck(const char* id, bool ok, int slot,
+                         const char* reason) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "frame.ack";
+  doc["id"] = id;
+  doc["ok"] = ok;
+  doc["slot"] = slot;
+  if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+inline void sendSettingsAck(const char* id, bool ok, bool mute,
+                            int brightness, const char* reason) {
+  if (!g_authed) return;
+  JsonDocument doc;
+  doc["type"] = "settings.ack";
+  doc["id"] = id;
+  doc["ok"] = ok;
+  doc["mute"] = mute;
+  doc["brightness"] = brightness;
+  if (reason) doc["reason"] = reason;
+  sendJson(doc);
+}
+
+// SHA-256 first-16-hex of a buffer (postcard hash convention,
+// reused for frame hashes in negotiation).
+inline void sha256Hex16(const uint8_t* data, size_t len, char* out17) {
+  uint8_t digest[32];
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+  psa_crypto_init();
+  size_t digestLen = 0;
+  psa_hash_compute(PSA_ALG_SHA_256, data, len, digest,
+                   sizeof(digest), &digestLen);
+#else
+  mbedtls_sha256(data, len, digest, 0);
+#endif
+  for (int i = 0; i < 8; i++) snprintf(out17 + 2 * i, 3, "%02x", digest[i]);
+  out17[16] = '\0';
+}
+
+// Hash of the pack's art frame `slot`, or false when the slot
+// doesn't exist (no pack / beyond art count - postcard slots are
+// never art, so slot 15 on an old pack is honestly "don't have").
+inline bool packFrameHash(int slot, char* out17) {
+  if (!ThemePack::active() || slot < 0 ||
+      slot >= ThemePack::artFrameCount())
+    return false;
+  static uint8_t* buf = nullptr;
+  if (!buf) {
+    buf = (uint8_t*)ps_malloc(ThemePack::FRAME_BYTES);
+    if (!buf) buf = (uint8_t*)malloc(ThemePack::FRAME_BYTES);
+    if (!buf) return false;
+  }
+  if (!ThemePack::readFrame((uint8_t)slot, (uint16_t*)buf)) return false;
+  sha256Hex16(buf, ThemePack::FRAME_BYTES, out17);
+  return true;
 }
 
 // Plugin namespace reply (v3.5.1): plugin.<id>.reply, the only
@@ -524,6 +638,8 @@ inline void handleImageBegin(JsonDocument& doc) {
   int chunks = doc["chunks"].as<int>();
   unsigned long holdS = doc["hold_s"].as<unsigned long>();
   if (doc["hold_s"].isNull()) holdS = DEFAULT_HOLD_S;
+  if (g_imgActive)  // v3.5.3: old session ends honestly, not silently
+    sendImageAck(g_imgId, false, "superseded");
   imageReset();
   if ((frames != 1 && frames != 2) ||
       bytes != (size_t)frames * IMAGE_FRAME_BYTES || chunks < 1 ||
@@ -616,14 +732,258 @@ inline void handleImageEnd(JsonDocument& doc) {
     return;
   }
   bool shown = false;
+  bool displayed = false;
   if (g_imageHandler) {
     shown = g_imageHandler(idCopy, g_imgFrames, g_imgBuf, g_imgExpected,
-                           g_imgHoldMs, g_imgCaption, g_imgJingle);
+                           g_imgHoldMs, g_imgCaption, g_imgJingle,
+                           &displayed);
   }
-  Serial.printf("[link] image.end id=%s verified, shown=%d\n", idCopy,
-                shown ? 1 : 0);
+  Serial.printf("[link] image.end id=%s verified, shown=%d displayed=%d\n",
+                idCopy, shown ? 1 : 0, displayed ? 1 : 0);
   imageReset();
-  sendImageAck(idCopy, shown, shown ? nullptr : "not shown");
+  sendImageAck(idCopy, shown, shown ? nullptr : "not shown", displayed);
+}
+
+// ---- pack push + frame negotiation receivers (v3.5.3) ---------------
+// Session model (Marcus Dec 29): the agent holds the session and
+// waits for the ack; timeout = known failure. Pack bytes stage in
+// ThemePack's PSRAM buffer and CRC-verify before commit (same
+// path as serial). Single frames verify SHA-256, then replace
+// one art slot + refresh pack CRC. Dead frame (slot 15) is
+// pinned by protocol: manifest always lists it, agent always
+// ensures it, device stores it like any art frame and never
+// evicts it (full-storage device; Lite ports keep it resident).
+const unsigned long PACK_RX_TIMEOUT_MS = 60000UL;
+bool g_packActive = false;
+char g_packId[48] = "";
+size_t g_packExpected = 0;
+size_t g_packReceived = 0;
+int g_packChunks = 0;
+int g_packNextSeq = 0;
+unsigned long g_packLastAt = 0;
+
+inline void packReset() {
+  g_packActive = false;
+  g_packReceived = 0;
+  g_packNextSeq = 0;
+  ThemePack::netStageAbort();
+}
+
+inline void handlePackManifest(JsonDocument& doc) {
+  const char* id = doc["id"];
+  if (!id) id = "";
+  JsonArray frames = doc["frames"].as<JsonArray>();
+  bool have[32] = {false};
+  int slots[32] = {0};
+  int count = 0;
+  for (JsonObject f : frames) {
+    if (count >= 32) break;
+    int slot = f["slot"].as<int>();
+    const char* hash = f["hash"];
+    slots[count] = slot;
+    char mine[17];
+    have[count] = hash && packFrameHash(slot, mine) &&
+                  strncasecmp(hash, mine, 16) == 0;
+    count++;
+  }
+  Serial.printf("[link] pack.manifest id=%s frames=%d missing=%d\n", id,
+                count, [&] { int m = 0; for (int i = 0; i < count; i++) if (!have[i]) m++; return m; }());
+  sendPackManifestAck(id, true, have, slots, count, nullptr);
+}
+
+inline void handlePackBegin(JsonDocument& doc) {
+  const char* id = doc["id"];
+  if (!id) id = "";
+  size_t bytes = doc["bytes"].as<size_t>();
+  int chunks = doc["chunks"].as<int>();
+  if (g_packActive) sendPackAck(g_packId, false, "superseded");
+  packReset();
+  const char* reason = "";
+  if (chunks < 1 || chunks > 512 ||
+      !ThemePack::netStageBegin(bytes, &reason)) {
+    sendPackAck(id, false, reason[0] ? reason : "bad begin");
+    return;
+  }
+  strncpy(g_packId, id, sizeof(g_packId) - 1);
+  g_packId[sizeof(g_packId) - 1] = '\0';
+  g_packExpected = bytes;
+  g_packChunks = chunks;
+  g_packActive = true;
+  g_packLastAt = millis();
+  Serial.printf("[link] pack.begin id=%s bytes=%u chunks=%d\n", id,
+                (unsigned)bytes, chunks);
+}
+
+inline void handlePackChunk(JsonDocument& doc) {
+  if (!g_packActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_packId) != 0) return;
+  int seq = doc["seq"].as<int>();
+  const char* data = doc["data"];
+  static uint8_t chunkBuf[2304];
+  long n = data ? b64DecodeInto(data, chunkBuf, sizeof(chunkBuf), 0) : -1;
+  if (!data || seq != g_packNextSeq || n < 0 ||
+      !ThemePack::netStageAppend(chunkBuf, (size_t)n)) {
+    char idCopy[48];
+    strncpy(idCopy, g_packId, sizeof(idCopy) - 1);
+    idCopy[sizeof(idCopy) - 1] = '\0';
+    packReset();
+    sendPackAck(idCopy, false, "chunk sequence");
+    return;
+  }
+  g_packReceived += (size_t)n;
+  g_packNextSeq++;
+  g_packLastAt = millis();
+}
+
+inline void handlePackEnd(JsonDocument& doc) {
+  if (!g_packActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_packId) != 0) return;
+  char idCopy[48];
+  strncpy(idCopy, g_packId, sizeof(idCopy) - 1);
+  idCopy[sizeof(idCopy) - 1] = '\0';
+  bool complete = g_packReceived == g_packExpected &&
+                  g_packNextSeq == g_packChunks;
+  g_packActive = false;
+  g_packReceived = 0;
+  g_packNextSeq = 0;
+  if (!complete) {
+    ThemePack::netStageAbort();
+    sendPackAck(idCopy, false, "incomplete");
+    return;
+  }
+  const char* reason = "";
+  bool ok = ThemePack::netStageCommit(&reason);
+  if (ok) setPackName(ThemePack::name());
+  Serial.printf("[link] pack.end id=%s committed=%d %s\n", idCopy,
+                ok ? 1 : 0, ok ? ThemePack::name() : reason);
+  sendPackAck(idCopy, ok, ok ? nullptr : reason);
+}
+
+// Single art-frame transfer (frame.begin/chunk/end -> frame.ack).
+bool g_frameActive = false;
+char g_frameId[48] = "";
+int g_frameSlot = -1;
+size_t g_frameReceived = 0;
+int g_frameChunks = 0;
+int g_frameNextSeq = 0;
+unsigned long g_frameLastAt = 0;
+uint8_t* g_frameBuf = nullptr;
+
+inline void frameReset() {
+  g_frameActive = false;
+  g_frameReceived = 0;
+  g_frameNextSeq = 0;
+  if (g_frameBuf) { free(g_frameBuf); g_frameBuf = nullptr; }
+}
+
+inline void handleFrameBegin(JsonDocument& doc) {
+  const char* id = doc["id"];
+  if (!id) id = "";
+  int slot = doc["slot"].as<int>();
+  size_t bytes = doc["bytes"].as<size_t>();
+  int chunks = doc["chunks"].as<int>();
+  if (g_frameActive) sendFrameAck(g_frameId, false, g_frameSlot, "superseded");
+  frameReset();
+  if (bytes != ThemePack::FRAME_BYTES || chunks < 1 || chunks > 16 ||
+      slot < 0 || slot >= 32) {
+    sendFrameAck(id, false, slot, "bad begin");
+    return;
+  }
+  if (!ThemePack::active()) {
+    sendFrameAck(id, false, slot, "no pack");
+    return;
+  }
+  if (slot >= ThemePack::artFrameCount()) {
+    sendFrameAck(id, false, slot, "no such slot");
+    return;
+  }
+  g_frameBuf = (uint8_t*)ps_malloc(bytes);
+  if (!g_frameBuf) g_frameBuf = (uint8_t*)malloc(bytes);
+  if (!g_frameBuf) {
+    sendFrameAck(id, false, slot, "out of memory");
+    return;
+  }
+  strncpy(g_frameId, id, sizeof(g_frameId) - 1);
+  g_frameId[sizeof(g_frameId) - 1] = '\0';
+  g_frameSlot = slot;
+  g_frameChunks = chunks;
+  g_frameActive = true;
+  g_frameLastAt = millis();
+  Serial.printf("[link] frame.begin id=%s slot=%d chunks=%d\n", id, slot,
+                chunks);
+}
+
+inline void handleFrameChunk(JsonDocument& doc) {
+  if (!g_frameActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_frameId) != 0) return;
+  int seq = doc["seq"].as<int>();
+  const char* data = doc["data"];
+  long n = data ? b64DecodeInto(data, g_frameBuf,
+                                ThemePack::FRAME_BYTES, g_frameReceived)
+                : -1;
+  if (!data || seq != g_frameNextSeq || n < 0) {
+    char idCopy[48];
+    strncpy(idCopy, g_frameId, sizeof(idCopy) - 1);
+    idCopy[sizeof(idCopy) - 1] = '\0';
+    int slot = g_frameSlot;
+    frameReset();
+    sendFrameAck(idCopy, false, slot, "chunk sequence");
+    return;
+  }
+  g_frameReceived += (size_t)n;
+  g_frameNextSeq++;
+  g_frameLastAt = millis();
+}
+
+inline void handleFrameEnd(JsonDocument& doc) {
+  if (!g_frameActive) return;
+  const char* id = doc["id"];
+  if (!id || strcmp(id, g_frameId) != 0) return;
+  const char* sha = doc["sha256"];
+  char idCopy[48];
+  strncpy(idCopy, g_frameId, sizeof(idCopy) - 1);
+  idCopy[sizeof(idCopy) - 1] = '\0';
+  int slot = g_frameSlot;
+  if (g_frameReceived != ThemePack::FRAME_BYTES ||
+      g_frameNextSeq != g_frameChunks || !sha) {
+    frameReset();
+    sendFrameAck(idCopy, false, slot, "incomplete");
+    return;
+  }
+  char hex[17];
+  sha256Hex16(g_frameBuf, ThemePack::FRAME_BYTES, hex);
+  if (strncasecmp(sha, hex, 16) != 0) {
+    frameReset();
+    sendFrameAck(idCopy, false, slot, "hash mismatch");
+    return;
+  }
+  const char* reason = "";
+  bool ok = ThemePack::writeArtFrame((uint8_t)slot, g_frameBuf, &reason);
+  Serial.printf("[link] frame.end id=%s slot=%d ok=%d %s\n", idCopy, slot,
+                ok ? 1 : 0, ok ? "" : reason);
+  frameReset();
+  sendFrameAck(idCopy, ok, slot, ok ? nullptr : reason);
+}
+
+inline void handleSettingsSet(JsonDocument& doc) {
+  const char* id = doc["id"];
+  if (!id) id = "";
+  bool hasMute = !doc["mute"].isNull();
+  bool hasBright = !doc["brightness"].isNull();
+  bool mute = doc["mute"].as<bool>();
+  int bright = doc["brightness"].as<int>();
+  bool muteOut = false;
+  int brightOut = 100;
+  bool ok = g_settingsHandler &&
+            g_settingsHandler(hasMute, mute, hasBright, bright,
+                              muteOut, brightOut);
+  Serial.printf("[link] settings.set id=%s ok=%d mute=%d brightness=%d\n",
+                id, ok ? 1 : 0, muteOut ? 1 : 0, brightOut);
+  sendSettingsAck(id, ok, muteOut, brightOut,
+                  ok ? nullptr : "not applied");
 }
 
 inline void sendHello() {
@@ -634,6 +994,7 @@ inline void sendHello() {
   doc["fw"] = FW_VERSION;
   doc["pack"] = g_packName;
   doc["mood"] = moodWireName(currentMood());
+  doc["storage"] = "full";  // v3.5.3 storage class
   sendJson(doc);
   Serial.println("[link] hello sent, waiting for the relay's reply");
 }
@@ -687,6 +1048,29 @@ inline void handleText(uint8_t* payload, size_t length) {
     if (doc["hold_s"].isNull()) holdS = DEFAULT_HOLD_S;
     Serial.printf("[link] mood.set %s hold=%lus id=%s\n", moodStr,
                   holdS, id);
+    // Frame negotiation (v3.5.3): mood.set may carry frame_hash -
+    // the hash of the art the agent expects on her face. If we
+    // don't hold that frame, answer have=false/applied=false and
+    // change NOTHING; the agent streams the frame in the same
+    // session and re-sends. Timeout on the agent side = face
+    // unchanged, failure known. Working negotiates slot 16 when
+    // the pack has it, else the thinking slot it falls back to.
+    const char* frameHash = doc["frame_hash"];
+    if (frameHash && frameHash[0]) {
+      int slot = working && ThemePack::hasWorkingFrame()
+                     ? ThemePack::EXTRA_WORKING
+                     : (int)m;
+      char mine[17];
+      bool have = packFrameHash(slot, mine) &&
+                  strncasecmp(frameHash, mine, 16) == 0;
+      if (!have) {
+        Serial.printf("[link] mood.set %s frame_hash mismatch "
+                      "(slot %d) - have=false, face unchanged\n",
+                      moodStr, slot);
+        sendAck(id, currentMood(), 0, false, false, "frame missing");
+        return;
+      }
+    }
     g_lastPushWorking = working;
     if (g_moodSetHandler) {
       Mood applied = g_moodSetHandler(m, holdS * 1000UL, id);
@@ -798,6 +1182,14 @@ inline void handleText(uint8_t* payload, size_t length) {
   if (strcmp(type, "image.begin") == 0) { handleImageBegin(doc); return; }
   if (strcmp(type, "image.chunk") == 0) { handleImageChunk(doc); return; }
   if (strcmp(type, "image.end") == 0) { handleImageEnd(doc); return; }
+  if (strcmp(type, "pack.manifest") == 0) { handlePackManifest(doc); return; }
+  if (strcmp(type, "pack.begin") == 0) { handlePackBegin(doc); return; }
+  if (strcmp(type, "pack.chunk") == 0) { handlePackChunk(doc); return; }
+  if (strcmp(type, "pack.end") == 0) { handlePackEnd(doc); return; }
+  if (strcmp(type, "frame.begin") == 0) { handleFrameBegin(doc); return; }
+  if (strcmp(type, "frame.chunk") == 0) { handleFrameChunk(doc); return; }
+  if (strcmp(type, "frame.end") == 0) { handleFrameEnd(doc); return; }
+  if (strcmp(type, "settings.set") == 0) { handleSettingsSet(doc); return; }
 
   Serial.printf("[link] ignoring message type '%s'\n", type);
 }
@@ -1208,9 +1600,23 @@ inline void loop() {
     restartLink();
   }
 
+  // Pack/frame transfers whose sender went silent: ack + abandon
+  // (session model - the agent learns it failed, face unchanged).
+  if (g_packActive && now - g_packLastAt > PACK_RX_TIMEOUT_MS) {
+    Serial.println("[link] pack transfer timed out - dropped");
+    sendPackAck(g_packId, false, "timeout");
+    packReset();
+  }
+  if (g_frameActive && now - g_frameLastAt > IMAGE_RX_TIMEOUT_MS) {
+    Serial.println("[link] frame transfer timed out - dropped");
+    sendFrameAck(g_frameId, false, g_frameSlot, "timeout");
+    frameReset();
+  }
+
   // A postcard transfer whose sender went silent is abandoned.
   if (g_imgActive && now - g_imgLastAt > IMAGE_RX_TIMEOUT_MS) {
     Serial.println("[link] image transfer timed out - dropped");
+    sendImageAck(g_imgId, false, "timeout");
     imageReset();
   }
 

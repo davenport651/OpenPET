@@ -156,6 +156,31 @@ inline void toggleMute() {
   Serial.printf("[mute] %s\n", Jingles::muted ? "on" : "off");
 }
 
+// Agent-pushed settings (v3.5.3, Marcus Dec 25: settings.set over
+// PetLink, newest wins, no human/agent locks - "If I can't trust
+// my agent to work with me, I shouldn't share a PET with them").
+// Same state + persistence as the menu rows; brightness snaps to
+// the nearest step at-or-above, like init() does for stored NVS.
+inline void setMuted(bool muted) {
+  Jingles::muted = muted;
+  saveMuted();
+  Serial.printf("[mute] %s (agent)\n", muted ? "on" : "off");
+}
+inline uint8_t brightnessPct() { return g_brightnessPct; }
+inline bool muted() { return Jingles::muted; }
+inline void setBrightnessPct(int pct) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  uint8_t snapped = BRIGHTNESS_STEPS[BRIGHTNESS_STEP_COUNT - 1];
+  for (int i = 0; i < BRIGHTNESS_STEP_COUNT; i++) {
+    if (pct <= BRIGHTNESS_STEPS[i]) { snapped = BRIGHTNESS_STEPS[i]; break; }
+  }
+  g_brightnessPct = snapped;
+  applyBrightness();
+  saveBrightness();
+  Serial.printf("[settings] brightness %u%% (agent)\n", g_brightnessPct);
+}
+
 // ---- pages ------------------------------------------------------------
 // Same dark-panel language as the About page (main.cpp) and the
 // menu list. Menu core repaints the dimmed background before the

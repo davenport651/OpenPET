@@ -662,6 +662,19 @@ Mood petlinkMoodClear(const char* id) {
   return mood;
 }
 
+// Agent-pushed settings (v3.5.3, Marcus Dec 25: newest wins, no
+// locks). Applies through settings.h so persistence + menu state
+// stay one truth; ack reports the applied state.
+bool petlinkSettings(bool hasMute, bool mute, bool hasBrightness,
+                     int brightness, bool& muteOut,
+                     int& brightnessOut) {
+  if (hasMute) Settings::setMuted(mute);
+  if (hasBrightness) Settings::setBrightnessPct(brightness);
+  muteOut = Settings::muted();
+  brightnessOut = Settings::brightnessPct();
+  return hasMute || hasBrightness;
+}
+
 // A verified postcard from the agent (petlink.h did the chunking,
 // byte-count and hash checks): store its frame(s) in the pack's
 // postcard slots and file it in the agent layer, where it displays
@@ -669,7 +682,8 @@ Mood petlinkMoodClear(const char* id) {
 // the local mood lapses - until its hold expires.
 bool petlinkImage(const char* id, int frames, const uint8_t* data,
                   size_t len, unsigned long holdMs, const char* caption,
-                  const char* jingle) {
+                  const char* jingle, bool* displayedOut) {
+  if (displayedOut) *displayedOut = false;
   (void)id;
   (void)len;
   if (ThemePack::receiving()) return false;  // mid pack-upload: not now
@@ -693,6 +707,13 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
   if (!localInForce) {
     moodSticky = true;  // the postcard has its own expiry (see loop)
     drawCurrentFace();
+    // v3.5.3 ack honesty: displayed = on screen now, not merely
+    // filed under a local mood / menu / gallery / dead face.
+    if (displayedOut)
+      *displayedOut = !Menu::isOpen() && !Gallery::active() &&
+                      !Authorize::active() &&
+                      agentVital != VITAL_DEAD &&
+                      agentVital != VITAL_WORRIED;
   }
   Serial.printf("[postcard] %d frame(s) filed in the agent layer, "
                 "hold %lu ms\n", frames, holdMs);
@@ -1309,6 +1330,7 @@ void setup() {
   PetLink::onApprovalTestCancel(serialApprovalTestCancel);
   PetLink::onPluginRelay(pluginRelayHook);  // v3.5.1 namespace
   PetLink::onPresence(petlinkPresence);    // v3.5.2 dead mood
+  PetLink::onSettings(petlinkSettings);    // v3.5.3 settings.set
   Authorize::init(tft, authorizeRestoreHook, authorizeChirpHook,
                   authorizeSecretHook, authorizeAnswerHook);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
@@ -1453,6 +1475,9 @@ void loop() {
   if (ThemePack::takeInstalledEvent()) {
     PetLink::setPackName(ThemePack::name());  // keep hello/heartbeat honest
     drawCurrentFace();  // new pack: show her face
+  }
+  if (ThemePack::takeFrameUpdatedEvent()) {
+    drawCurrentFace();  // v3.5.3: single frame replaced (incl. dead)
   }
 
   // PetLink link state machine (Wi-Fi + relay socket + heartbeats).
