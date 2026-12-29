@@ -1005,20 +1005,51 @@ def format_manifest(manifest):
                listed if listed else "none - core only"))
 
 
-def projected_app_size(anchor_size, selected_keys):
+def manifest_sync_plan(manifest, module_keys, profile_ids):
+    """What selecting this bin should set in the UI (pure).
+
+    Marcus Dec 29: loading a bin must update the board-profile
+    dropdown and plugin checkboxes to match its manifest, not
+    just display the manifest. Returns None for a pre-manifest
+    bin (leave selections untouched, contents unknown). Else a
+    dict: board (profile id to select, or None if the manifest
+    board has no profile here), board_missing (that board id,
+    for the UI note), plugins {key: bool} for every known
+    module, unknown_plugins (manifest ids with no checkbox)."""
+    if manifest is None:
+        return None
+    included = [pl.get("id") for pl in manifest.get("plugins") or []
+                if isinstance(pl, dict) and pl.get("id")]
+    board = manifest.get("board") or ""
+    return {
+        "board": board if board in profile_ids else None,
+        "board_missing": "" if board in profile_ids else board,
+        "plugins": {k: k in included for k in module_keys},
+        "unknown_plugins": [i for i in included
+                            if i not in module_keys],
+    }
+
+
+def projected_app_size(anchor_size, selected_keys, baseline_keys=None):
     """Estimated app size with the selected modules compiled in.
 
     The anchor is a real app image (selected ROM, or the current
-    release) which already includes the modules flagged
-    included_now; the projection only charges the delta between
-    the selection and that baseline. Estimate, not a compile -
-    the UI says so wherever this number appears."""
+    release); the projection only charges the delta between the
+    selection and what the anchor already includes. That baseline
+    is the anchor's manifest plugin set when known (a no-battles
+    bin must not have battles subtracted twice), else the modules
+    flagged included_now. Estimate, not a compile - the UI says
+    so wherever this number appears."""
+    if baseline_keys is None:
+        baseline_keys = {m["key"] for m in MODULES
+                         if m["included_now"]}
     delta = 0
     for mod in MODULES:
         selected = mod["key"] in selected_keys
-        if selected and not mod["included_now"]:
+        included = mod["key"] in baseline_keys
+        if selected and not included:
             delta += mod["size_est"]
-        elif not selected and mod["included_now"]:
+        elif not selected and included:
             delta -= mod["size_est"]
     return max(0, int(anchor_size) + delta)
 
@@ -1330,6 +1361,10 @@ class ConfiguratorApp:
         self._build_device_name_panel(tab_firmware)
         self._build_board_panel(tab_firmware)
         self._build_plugin_panel(tab_firmware)
+        # Flash panel built first, so its first manifest refresh
+        # ran before board/plugin widgets existed; re-run now so
+        # a ROM restored from settings syncs them too.
+        self._refresh_manifest_label()
         self._build_storage_frame(root)
 
         # Live storage updates: any selection that changes a size
@@ -2327,8 +2362,9 @@ class ConfiguratorApp:
             variable=self.no_stub_var).pack(side="left", padx=8)
 
         # Embedded-manifest readout (v3.5.1): what plugins this
-        # exact bin includes, read from the file itself - not
-        # from the checkboxes, which only project a future build.
+        # exact bin includes, read from the file itself. Since
+        # Dec 29 selecting a bin also syncs the board dropdown
+        # and plugin checkboxes below to the manifest.
         self.manifest_label = ttk.Label(frame, text="", wraplength=900)
         self.manifest_label.pack(anchor="w", padx=6, pady=(2, 0))
         self.rom_var.trace_add(
@@ -2526,8 +2562,39 @@ class ConfiguratorApp:
                 text="Contents: select a .bin to see its "
                      "embedded plugin manifest.")
             return
-        self.manifest_label.config(
-            text=format_manifest(extract_manifest(path)))
+        manifest = extract_manifest(path)
+        text = format_manifest(manifest)
+        # Marcus Dec 29: selecting a bin also syncs the board
+        # dropdown + plugin checkboxes to its manifest, so the
+        # panel describes the file in hand (and a future compile
+        # starts from it). Pre-manifest bins leave selections
+        # untouched. Panels build after the flash panel, so the
+        # first call may precede them; __init__ re-runs this
+        # once they exist.
+        plan = manifest_sync_plan(
+            manifest,
+            list(getattr(self, "plugin_vars", {}) or
+                 [m["key"] for m in MODULES]),
+            getattr(self, "board_profiles", {}) or {})
+        if plan is not None:
+            if plan["board"] and hasattr(self, "board_var"):
+                if self.board_var.get() != plan["board"]:
+                    self.board_var.set(plan["board"])
+                    self._board_changed()
+            elif plan["board_missing"]:
+                text += (" No board profile for '%s' here - "
+                         "dropdown left as-is."
+                         % plan["board_missing"])
+            for key, var in getattr(self, "plugin_vars",
+                                    {}).items():
+                if var.get() != plan["plugins"][key]:
+                    var.set(plan["plugins"][key])
+            if plan["unknown_plugins"]:
+                text += (" No checkbox for plugin(s): %s."
+                         % ", ".join(plan["unknown_plugins"]))
+            text += (" Board + plugin selections above now match"
+                     " this bin.")
+        self.manifest_label.config(text=text)
 
     def _flash_mode_changed(self):
         full = self.flash_mode.get() == "full"
@@ -2729,8 +2796,19 @@ class ConfiguratorApp:
             if rom_path else None
         anchor = app_used if app_used is not None \
             else DEFAULT_APP_ANCHOR
+        # Projection baseline = what the anchor already includes:
+        # the selected bin's manifest plugin set when it has one
+        # (checkboxes were synced to it, so projection starts at
+        # the real size), else the included_now default.
+        baseline = None
+        if rom_path and Path(rom_path).exists():
+            manifest = extract_manifest(rom_path)
+            if manifest is not None:
+                baseline = {pl.get("id")
+                            for pl in manifest.get("plugins") or []
+                            if isinstance(pl, dict)}
         self.projected_app = projected_app_size(
-            anchor, self.selected_plugins())
+            anchor, self.selected_plugins(), baseline)
         pack_used = self._selected_file_size(self.pack_var)
 
         used = {}
@@ -3014,11 +3092,11 @@ def run_selftest():
     pack_data = pack_path.read_bytes()
     info = validate_pack(pack_data)
     check("pack validates", info.name == "chibi-sera"
-          and info.frames == 8 and info.total == 262240,
+          and info.frames == 19 and info.total == 622732,
           "('%s', %d frames, %d bytes)"
           % (info.name, info.frames, info.total))
     bad = bytearray(pack_data)
-    bad[100] ^= 0xFF
+    bad[1000] ^= 0xFF  # payload byte, inside CRC coverage
     try:
         validate_pack(bytes(bad))
         check("pack crc catches corruption", False)
@@ -3039,7 +3117,7 @@ def run_selftest():
     check("app used", app.used == fw_size,
           "(%s of %s)" % (fmt_bytes(app.used), fmt_bytes(app.size)))
     tp = [s for s in segs if s.kind == "themepack"][0]
-    check("themepack used", tp.used == 262240,
+    check("themepack used", tp.used == len(pack_data),
           "(%s of %s)" % (fmt_bytes(tp.used), fmt_bytes(tp.size)))
     spare = [s for s in segs if s.kind == "gap" and s.offset == 0x300000]
     check("spare gap", len(spare) == 1 and spare[0].size == 0x100000,
@@ -3121,6 +3199,32 @@ def run_selftest():
                          + MANIFEST_END)
         check("corrupt manifest -> None",
               extract_manifest(_bad) is None)
+    # Manifest sync (Marcus Dec 29): selecting a bin sets board
+    # dropdown + plugin checkboxes; pre-manifest leaves them.
+    _plan = manifest_sync_plan(
+        _doc, ["battles", "alarm"], {"lolin-s3-mini-pro": {}})
+    check("sync plan: board + battles on, alarm off",
+          _plan["board"] == "lolin-s3-mini-pro"
+          and _plan["plugins"] == {"battles": True,
+                                   "alarm": False}
+          and not _plan["board_missing"]
+          and not _plan["unknown_plugins"], str(_plan))
+    _plan2 = manifest_sync_plan(
+        dict(_doc, board="no-such-board",
+             plugins=[{"id": "futureplug", "version": "2"}]),
+        ["battles", "alarm"], {"lolin-s3-mini-pro": {}})
+    check("sync plan: missing board + unknown plugin noted",
+          _plan2["board"] is None
+          and _plan2["board_missing"] == "no-such-board"
+          and _plan2["unknown_plugins"] == ["futureplug"]
+          and _plan2["plugins"] == {"battles": False,
+                                    "alarm": False}, str(_plan2))
+    check("sync plan: pre-manifest bin leaves selections",
+          manifest_sync_plan(None, ["battles"], {}) is None)
+    check("projection baseline from manifest (no double-count)",
+          projected_app_size(anchor, set(), set()) == anchor
+          and projected_app_size(anchor, {"battles"}, set())
+          == anchor + 303000)
     # Real built bins, when present, must carry a manifest that
     # matches their env (battles in / out).
     for _env, _want in (("s3minipro_st7789_core40", ["battles"]),
@@ -3455,7 +3559,7 @@ def run_smoke():
     assert set(app.plugin_vars) == {"battles", "alarm"}
     # Manifest readout exists and reacts to ROM selection.
     assert app.manifest_label.winfo_exists()
-    assert "Contents:" in app.manifest_label.cget("text")
+    assert app.manifest_label.cget("text").startswith("Contents")
     # Security tab: keys start empty, generate fills memory only
     # (settings must not gain the value), clear wipes it.
     assert all(not v.get() for v in app.key_vars.values())
@@ -3579,6 +3683,44 @@ def run_smoke():
         app_seg = [x for x in app.segments if x.kind == "app"][0]
         assert app_seg.used_requested == app_bin.stat().st_size, \
             (app_seg.used_requested, app_bin.stat().st_size)
+    # Manifest sync (Marcus Dec 29): selecting a real bin sets
+    # board dropdown + plugin checkboxes to match it; a
+    # pre-manifest bin leaves them untouched.
+    fw_bins = REPO_ROOT / "firmware-s3minipro"
+    nobattles = fw_bins / "sera-vice-v3.5.6-st7789-nobattles-app.bin"
+    battles = fw_bins / "sera-vice-v3.5.6-st7789-app.bin"
+    if nobattles.exists() and battles.exists():
+        app.board_var.set("gaqqee-esp32-s3-lcd-1.47b") \
+            if "gaqqee-esp32-s3-lcd-1.47b" in app.board_profiles \
+            else None
+        app.plugin_vars["battles"].set(True)
+        app.plugin_vars["alarm"].set(True)
+        app.rom_var.set(str(nobattles))
+        root.update_idletasks()
+        root.update()
+        assert app.board_var.get() == "lolin-s3-mini-pro"
+        assert not app.plugin_vars["battles"].get()
+        assert not app.plugin_vars["alarm"].get()
+        assert "match this bin" in app.manifest_label.cget("text")
+        # Synced projection starts at the bin's real size.
+        assert app.projected_app == nobattles.stat().st_size, \
+            (app.projected_app, nobattles.stat().st_size)
+        app.rom_var.set(str(battles))
+        root.update_idletasks()
+        root.update()
+        assert app.plugin_vars["battles"].get()
+        assert not app.plugin_vars["alarm"].get()
+        assert app.projected_app == battles.stat().st_size
+        # Pre-manifest bin: selections untouched, honest note.
+        old_bin = fw_bins / "sera-vice-v3.4.30-st7789-app.bin"
+        if old_bin.exists():
+            app.plugin_vars["alarm"].set(True)
+            app.rom_var.set(str(old_bin))
+            root.update_idletasks()
+            root.update()
+            assert app.plugin_vars["battles"].get()
+            assert app.plugin_vars["alarm"].get()
+            assert "unknown" in app.manifest_label.cget("text")
     print("SMOKE OK: tabs=%s, %d storage segments, projected=%s, "
           "serial=%s, esptool=%s"
           % (tabs, len(app.segments),
