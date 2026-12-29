@@ -117,5 +117,55 @@ class PluginNamespaceTest(unittest.TestCase):
         self.assertEqual(len(self.agent.sent), 1)
 
 
+
+class PresenceAndDeadMoodTest(unittest.TestCase):
+    """v3.5.2: relay-originated agent.presence + dead not pushable."""
+
+    def setUp(self):
+        self.relay = relay_mod.Relay()
+        self.device = FakeWs()
+        self.agent = FakeWs()
+        self.relay.devices["pet-1"] = self.device
+        self.relay.agents["pet-1"] = self.agent
+
+    def test_notify_presence_online(self):
+        run(self.relay.notify_presence("pet-1"))
+        self.assertEqual(self.device.sent,
+                         [{"type": "agent.presence", "online": True}])
+
+    def test_notify_presence_offline(self):
+        del self.relay.agents["pet-1"]
+        run(self.relay.notify_presence("pet-1"))
+        self.assertEqual(self.device.sent,
+                         [{"type": "agent.presence", "online": False}])
+
+    def test_agent_cannot_forge_presence(self):
+        run(self.relay.on_agent_message(
+            "pet-1", {"type": "agent.presence", "online": True}))
+        self.assertEqual(self.device.sent, [])
+
+    def test_device_cannot_forge_presence(self):
+        run(self.relay.on_device_message(
+            "pet-1", {"type": "agent.presence", "online": False}))
+        self.assertEqual(self.agent.sent, [])
+
+    def test_mood_set_dead_dropped_not_queued(self):
+        run(self.relay.on_agent_message(
+            "pet-1", {"type": "mood.set", "mood": "dead", "id": "x"}))
+        self.assertEqual(self.device.sent, [])
+        del self.relay.devices["pet-1"]
+        run(self.relay.on_agent_message(
+            "pet-1", {"type": "mood.set", "mood": "dead", "id": "y"}))
+        self.assertNotIn("pet-1", self.relay.pending)
+
+    def test_mood_set_unknown_dropped_working_forwarded(self):
+        run(self.relay.on_agent_message(
+            "pet-1", {"type": "mood.set", "mood": "bogus", "id": "x"}))
+        self.assertEqual(self.device.sent, [])
+        msg = {"type": "mood.set", "mood": "working", "id": "w"}
+        run(self.relay.on_agent_message("pet-1", msg))
+        self.assertEqual(self.device.sent, [msg])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,25 @@ AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get",
                    "image.begin", "image.chunk", "image.end",
                    "approval.request"}
 
+# Agent presence (firmware v3.5.2, dead mood): the relay is the only
+# party that KNOWS whether the agent is in the room, so it reports
+# that fact to the device as a relay-ORIGINATED message:
+#   {"type": "agent.presence", "online": true|false}
+# Sent to the device when the agent connects/disconnects, and once
+# to a device right after its hello (current state). It is NOT in
+# either directional allow-list: an agent (or device) sending
+# agent.presence is dropped like any other unlisted type - presence
+# cannot be forged by either peer. The device's dead-mood watchdog
+# consumes it; the relay still decides nothing.
+#
+# mood.set validation (v3.5.2): the mood name must be one of the
+# eight pushable moods. "dead" is deliberately NOT pushable - it is
+# device-local truth (dead-mood-design.md); a mood.set for it (or
+# any unknown name) is dropped here and would be dropped again by
+# the firmware's moodFromWireName.
+PUSHABLE_MOODS = {"content", "happy", "thinking", "excited", "smug",
+                  "worried", "grumpy", "sleepy", "working"}
+
 # Plugin namespace (firmware v3.5.1, Marcus Dec 28, 2026: "We
 # can't have plugins changing the relay"). ONE generic pattern,
 # allow-listed once, forever - a new plugin needs NO relay
@@ -173,6 +192,8 @@ class Relay:
     # -- agent messages ---------------------------------------------
     async def on_agent_message(self, device_id, obj):
         mtype = obj.get("type")
+        if mtype == "mood.set" and obj.get("mood") not in PUSHABLE_MOODS:
+            return  # unknown/dead mood: never forwarded, never queued
         if mtype in ("mood.set", "mood.clear"):
             if self.devices.get(device_id) is not None:
                 await self.forward_to_device(device_id, obj)
@@ -264,6 +285,13 @@ class Relay:
                 })
         # anything else: dropped
 
+    async def notify_presence(self, device_id):
+        """Tell the device whether its agent is currently connected."""
+        await self.forward_to_device(device_id, {
+            "type": "agent.presence",
+            "online": self.agents.get(device_id) is not None,
+        })
+
     async def flush_pending(self, device_id):
         p = self.pending.pop(device_id, None)
         if not p:
@@ -312,10 +340,12 @@ class Relay:
         if role == "device":
             self.devices[device_id] = ws
             peer = f"device:{device_id}"
+            await self.notify_presence(device_id)
             await self.flush_pending(device_id)
         else:
             self.agents[device_id] = ws
             peer = f"agent:{device_id}"
+            await self.notify_presence(device_id)
 
         try:
             async for raw in ws:
@@ -338,6 +368,7 @@ class Relay:
             else:
                 if self.agents.get(device_id) is ws:
                     self.agents.pop(device_id, None)
+                    await self.notify_presence(device_id)
 
 
 async def main():
