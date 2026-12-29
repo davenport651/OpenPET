@@ -177,8 +177,17 @@ def valid_settings(obj):
         return False
     has_mute = "mute" in obj
     has_bright = "brightness" in obj
-    if not (has_mute or has_bright):
+    has_wifi = "wifi_ssid" in obj or "wifi_pass" in obj
+    if not (has_mute or has_bright or has_wifi):
         return False
+    if has_wifi:
+        # Wi-Fi push (v3.5.3): password transits the relay inside
+        # TLS but the relay process sees it in plaintext - it is
+        # forwarded, never stored or logged here. See README.
+        ssid, pw = obj.get("wifi_ssid"), obj.get("wifi_pass")
+        if (not isinstance(ssid, str) or not 1 <= len(ssid) <= 32
+                or not isinstance(pw, str) or len(pw) > 63):
+            return False
     if has_mute and not isinstance(obj["mute"], bool):
         return False
     if has_bright:

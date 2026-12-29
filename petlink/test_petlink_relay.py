@@ -252,6 +252,22 @@ class SessionBundleTest(unittest.TestCase):
         self.device_sends(ack)
         self.assertEqual(self.agent.sent, [ack])
 
+    def test_wifi_settings_forwarded_and_validated(self):
+        msg = {"type": "settings.set", "id": "w1",
+               "wifi_ssid": "NewNet", "wifi_pass": "hunter2-example"}
+        self.agent_sends(msg)
+        self.assertEqual(self.device.sent, [msg])
+        for bad in ({"type": "settings.set", "id": "w",
+                     "wifi_ssid": "NewNet"},          # no pass field
+                    {"type": "settings.set", "id": "w",
+                     "wifi_pass": "x"},               # no ssid
+                    {"type": "settings.set", "id": "w",
+                     "wifi_ssid": "", "wifi_pass": "x"},
+                    {"type": "settings.set", "id": "w",
+                     "wifi_ssid": "x" * 33, "wifi_pass": "x"}):
+            self.agent_sends(bad)
+        self.assertEqual(len(self.device.sent), 1)
+
     def test_offline_session_gets_synthesized_acks_not_queued(self):
         del self.relay.devices["pet-1"]
         cases = [

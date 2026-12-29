@@ -539,8 +539,20 @@ async def cmd_pack(args, key):
 
 
 async def cmd_settings(args, key):
-    if args.mute is None and args.brightness is None:
-        print("settings: pass --mute/--unmute and/or --brightness N")
+    wifi_pass = None
+    if args.wifi_ssid:
+        if args.wifi_pass_file:
+            with open(args.wifi_pass_file, encoding="utf-8") as fh:
+                wifi_pass = fh.read().strip()
+        else:
+            wifi_pass = os.environ.get("PETLINK_WIFI_PASS", "")
+        if wifi_pass is None:
+            wifi_pass = ""
+    if (args.mute is None and args.brightness is None
+            and not args.wifi_ssid):
+        print("settings: pass --mute/--unmute, --brightness N, "
+              "and/or --wifi-ssid SSID (password via "
+              "PETLINK_WIFI_PASS env or --wifi-pass-file, never argv)")
         sys.exit(2)
     ws = await connect(args, key)
     try:
@@ -550,8 +562,13 @@ async def cmd_settings(args, key):
             msg["mute"] = args.mute
         if args.brightness is not None:
             msg["brightness"] = args.brightness
+        if args.wifi_ssid:
+            msg["wifi_ssid"] = args.wifi_ssid
+            msg["wifi_pass"] = wifi_pass
         await ws.send(json.dumps(msg))
-        print(f"-> settings.set {msg}")
+        shown = {k: ("<hidden>" if k == "wifi_pass" else v)
+                 for k, v in msg.items()}
+        print(f"-> settings.set {shown}")
         ack = await wait_for(ws, {"settings.ack"}, msg_id,
                              max(args.wait, 15.0))
         if ack is None:
@@ -562,6 +579,14 @@ async def cmd_settings(args, key):
             sys.exit(5)
         print(f"Applied: mute={ack.get('mute')} "
               f"brightness={ack.get('brightness')}%")
+        if ack.get("wifi") == "pending":
+            print(f"Wi-Fi '{ack.get('wifi_ssid')}' stored and "
+                  "acked before switching; she tries it first "
+                  "and falls back to retained credentials if "
+                  "the join fails. Result lands in heartbeat "
+                  "wifi_push (joined/fallback) after reconnect. "
+                  "NOTE: the password transited the relay in "
+                  "plaintext inside TLS - trusted relay only.")
     finally:
         await ws.close()
 
@@ -721,6 +746,13 @@ def main():
     p_set.add_argument("--unmute", dest="mute", action="store_false")
     p_set.add_argument("--brightness", type=int, default=None,
                        metavar="PCT", help="0-100, snaps to device steps")
+    p_set.add_argument("--wifi-ssid", default=None, metavar="SSID",
+                       help="push new Wi-Fi credentials (acked "
+                            "before switching, old retained as "
+                            "fallback; password via PETLINK_WIFI_PASS "
+                            "env or --wifi-pass-file, never argv)")
+    p_set.add_argument("--wifi-pass-file", default=None,
+                       help="0600 file holding only the Wi-Fi password")
     p_set.set_defaults(func=cmd_settings)
 
     p_card = sub.add_parser("postcard",

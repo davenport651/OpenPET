@@ -195,6 +195,12 @@ typedef void (*PresenceHandler)(bool online);
 typedef bool (*SettingsHandler)(bool hasMute, bool mute,
                                 bool hasBrightness, int brightness,
                                 bool& muteOut, int& brightnessOut);
+// Wi-Fi push state for heartbeat (v3.5.3): SSID last pushed by
+// the agent + outcome once known: "" none, "pending" stored and
+// switching, "joined" up on the new network, "fallback" up on a
+// previous network after the new one failed to join.
+String g_wifiPushSsid;
+const char* g_wifiPushResult = "";
 // ImageHandler's displayedOut (v3.5.3 postcard ack): shown =
 // filed in agent layer, displayed = actually on screen now (not
 // covered by local mood/menu/gallery/dead face).
@@ -389,6 +395,11 @@ inline void sendHeartbeat() {
   doc["agent_absent_s"] = g_agentAbsentS; // seconds, -1 unknown
   doc["storage"] = "full";  // v3.5.3: full pack / single-frame / none
   doc["pack_frames"] = ThemePack::active() ? ThemePack::artFrameCount() : 0;
+  doc["wifi_ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
+  if (g_wifiPushResult[0]) {
+    doc["wifi_push_ssid"] = g_wifiPushSsid;
+    doc["wifi_push"] = g_wifiPushResult;
+  }
   if (sendJson(doc)) g_lastHeartbeatAt = millis();
 }
 
@@ -490,7 +501,8 @@ inline void sendFrameAck(const char* id, bool ok, int slot,
   sendJson(doc);
 }
 inline void sendSettingsAck(const char* id, bool ok, bool mute,
-                            int brightness, const char* reason) {
+                            int brightness, const char* reason,
+                            const char* wifiPendingSsid = nullptr) {
   if (!g_authed) return;
   JsonDocument doc;
   doc["type"] = "settings.ack";
@@ -498,6 +510,12 @@ inline void sendSettingsAck(const char* id, bool ok, bool mute,
   doc["ok"] = ok;
   doc["mute"] = mute;
   doc["brightness"] = brightness;
+  if (wifiPendingSsid) {
+    // Acked BEFORE switching (v3.5.3): stored, switch follows,
+    // result lands in heartbeat wifi_push after reconnect.
+    doc["wifi_ssid"] = wifiPendingSsid;
+    doc["wifi"] = "pending";
+  }
   if (reason) doc["reason"] = reason;
   sendJson(doc);
 }
@@ -968,6 +986,7 @@ inline void handleFrameEnd(JsonDocument& doc) {
   sendFrameAck(idCopy, ok, slot, ok ? nullptr : reason);
 }
 
+bool applyWifiPush(const String& ssid, const String& pass);
 inline void handleSettingsSet(JsonDocument& doc) {
   const char* id = doc["id"];
   if (!id) id = "";
@@ -977,13 +996,30 @@ inline void handleSettingsSet(JsonDocument& doc) {
   int bright = doc["brightness"].as<int>();
   bool muteOut = false;
   int brightOut = 100;
-  bool ok = g_settingsHandler &&
-            g_settingsHandler(hasMute, mute, hasBright, bright,
-                              muteOut, brightOut);
-  Serial.printf("[link] settings.set id=%s ok=%d mute=%d brightness=%d\n",
-                id, ok ? 1 : 0, muteOut ? 1 : 0, brightOut);
+  bool ok = true;
+  if (hasMute || hasBright)
+    ok = g_settingsHandler &&
+         g_settingsHandler(hasMute, mute, hasBright, bright,
+                           muteOut, brightOut);
+  // Wi-Fi credential push (v3.5.3): store pending, ack BEFORE
+  // switching (the ack below leaves on the old network), then
+  // the debounced restart tries the new network first and falls
+  // back to retained credentials if the join fails. The
+  // password is never logged.
+  const char* wifiSsid = doc["wifi_ssid"];
+  const char* wifiPass = doc["wifi_pass"];
+  bool wifiOk = false;
+  if (wifiSsid && wifiPass) {
+    wifiOk = applyWifiPush(String(wifiSsid), String(wifiPass));
+    ok = ok && wifiOk;
+  }
+  Serial.printf("[link] settings.set id=%s ok=%d mute=%d brightness=%d "
+                "wifi=%s\n",
+                id, ok ? 1 : 0, muteOut ? 1 : 0, brightOut,
+                wifiSsid ? wifiSsid : "-");
   sendSettingsAck(id, ok, muteOut, brightOut,
-                  ok ? nullptr : "not applied");
+                  ok ? nullptr : "not applied",
+                  wifiOk ? wifiSsid : nullptr);
 }
 
 inline void sendHello() {
@@ -1361,6 +1397,61 @@ inline void commitNetwork(const String& ssid, const String& pass) {
                 g_cfg.wifiCount);
 }
 
+
+// Agent-pushed Wi-Fi credentials (v3.5.3). Safety shape: the new
+// network is inserted at the FRONT of the saved list (tried
+// first after the debounced restart), every previous network is
+// retained behind it, and the existing state machine already
+// round-robins with a bounded 15 s attempt per network - so a
+// bad push falls back to the old credentials on its own and can
+// never strand the device, as long as the old network still
+// exists. When the list is full, the entry dropped is the last
+// one that is neither the new SSID nor the currently-connected
+// SSID (the fallback that matters most). Password: stored in
+// NVS like serial-provisioned ones, never logged, never echoed.
+// NOTE: it transited the relay in plaintext inside TLS (the
+// relay process sees it) - trusted-relay only; see petlink
+// README. Returns false only for an empty SSID.
+inline bool applyWifiPush(const String& ssid, const String& pass) {
+  if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 63)
+    return false;
+  String currentSsid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
+  // Build the new list: pushed network first, then existing
+  // networks in order (dedup), capped - dropping from the tail
+  // but never the currently-connected fallback.
+  String ssids[MAX_WIFI_NETWORKS];
+  String passes[MAX_WIFI_NETWORKS];
+  int n = 0;
+  ssids[n] = ssid; passes[n] = pass; n++;
+  for (int i = 0; i < g_cfg.wifiCount && n < MAX_WIFI_NETWORKS; i++) {
+    if (g_cfg.ssids[i] == ssid) continue;
+    ssids[n] = g_cfg.ssids[i]; passes[n] = g_cfg.passes[i]; n++;
+  }
+  if (n == MAX_WIFI_NETWORKS && currentSsid.length() &&
+      currentSsid != ssid) {
+    bool kept = false;
+    for (int i = 0; i < n; i++) if (ssids[i] == currentSsid) kept = true;
+    if (!kept) {  // swap tail for the current fallback
+      ssids[n - 1] = currentSsid;
+      for (int i = 0; i < g_cfg.wifiCount; i++)
+        if (g_cfg.ssids[i] == currentSsid) passes[n - 1] = g_cfg.passes[i];
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    g_cfg.ssids[i] = ssids[i];
+    g_cfg.passes[i] = passes[i];
+  }
+  g_cfg.wifiCount = n;
+  saveWifiList();
+  g_wifiPushSsid = ssid;
+  g_wifiPushResult = "pending";
+  Serial.printf("[link] wifi push stored: \"%s\" first of %d saved "
+                "(password not shown); switch after ack\n",
+                ssid.c_str(), n);
+  scheduleRestart();  // ack leaves first; restart ~2.5 s later
+  return true;
+}
+
 // Handle one provisioning line (the text after '>', no terminator).
 // Returns true if the line was a provisioning command at all.
 inline bool handleProvisionLine(const char* line) {
@@ -1639,6 +1730,13 @@ inline void loop() {
   } else if (g_wifiState == WIFI_CONNECTING) {
     if (WiFi.status() == WL_CONNECTED) {
       g_wifiState = WIFI_UP;
+      if (g_wifiPushResult[0] &&
+          strcmp(g_wifiPushResult, "pending") == 0) {
+        g_wifiPushResult = (WiFi.SSID() == g_wifiPushSsid)
+                               ? "joined" : "fallback";
+        Serial.printf("[link] wifi push outcome: %s (on \"%s\")\n",
+                      g_wifiPushResult, WiFi.SSID().c_str());
+      }
       Serial.printf("[link] wifi UP: %s, IP %s, RSSI %ld dBm\n",
                     WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
                     (long)WiFi.RSSI());
