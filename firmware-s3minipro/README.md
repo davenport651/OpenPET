@@ -392,10 +392,8 @@ block at the top of `src/menu.h`, written at Marcus's request
 Compile-verified on both panel envs (`s3minipro_st7789_core40`,
 `s3minipro_gc9a01`); superseded by v3.4.30 the next day, and the
 Settings tree it introduced is what v3.4.30 runs on hardware.
-App-only twin:
-`sera-vice-v3.4.29-st7789-app.bin` (1,594,816 bytes) at 0x10000 —
-prefer that on a provisioned unit; gallery cards, pack, and NVS
-all survive.
+(Binaries for v3.4.29 were retired Dec 29, 2026; recoverable
+from git history.)
 
 ## What's new in v3.4.28 — postcard jingle
 
@@ -410,10 +408,8 @@ toggle governs it like every other jingle, and the RTTTL player
 (`src/jingles.h`) is now hardened for untrusted input: bpm,
 durations and octaves are clamped before any division (b=0 / d=0
 used to be a divide-by-zero), note lengths are bounded, and
-uppercase notes/settings parse. App-only twin:
-`sera-vice-v3.4.28-st7789-app.bin` (1,590,736 bytes) at 0x10000 —
-prefer that on a provisioned unit; gallery cards, pack, and NVS
-all survive.
+uppercase notes/settings parse. (Binaries for v3.4.28 were
+retired Dec 29, 2026; recoverable from git history.)
 
 ## What's new in v3.4.27 — the gallery (and v3.4.26's postcard fix)
 
@@ -440,9 +436,8 @@ OK opens card options (Delete / Back then; Details / Replay
 jingle / Delete / Back / Exit since v3.4.30), Delete confirms YES|NO the
 authorize way (Left = NO/red, Right = YES/green); hold OK ~1 s or
 30 s idle closes. Authorize and battle preempt the viewer.
-App-only twin: `sera-vice-v3.4.27-st7789-app.bin` (1,590,480 bytes)
-at 0x10000 — prefer that on a provisioned unit; gallery cards,
-pack, and NVS all survive.
+(Binaries for v3.4.27 were retired Dec 29, 2026; recoverable
+from git history.)
 
 ## What's new in v3.4.7 — the repeat-battle wedge was our own flag
 
@@ -777,12 +772,12 @@ merged full-flash images go at 0x0 and reset provisioning.
 - `sera-vice-v3.4.30-st7789-app.bin` — **v3.4.30, running**
   (1,596,464 bytes). Full twin:
   `sera-vice-v3.4.30-st7789-dio40-full.bin` (1,662,000 bytes).
-  v3.4.24–v3.4.29 app+full pairs are also in this folder
-  (authorize, local test, postcard fix, gallery, jingle, Settings);
-  v3.4.23–v3.4.23R3 pairs mark the Arduino core 4.0 migration.
-  **v3.4.1–v3.4.22 binaries were removed Dec 17, 2026** (Marcus's
-  cleanup; recoverable from git history) — entries below for those
-  versions describe builds, not files present.
+  **Binaries before v3.4.30 were retired** — v3.4.1–v3.4.22 on
+  Dec 17, 2026 and v3.4.0 plus v3.4.23–v3.4.29 (incl. the
+  v3.4.23R1/R2/R3 Arduino core 4.0 migration builds) on Dec 29,
+  2026, at Marcus's direction; all recoverable from git history.
+  Entries below for those versions describe builds, not files
+  present. (v1–v3.3.1 milestone bins above/below remain.)
 
 - `sera-vice-st7789-dio40-full.bin` — **v1**, the hardware-verified one.
 - `sera-vice-v2-st7789-dio40-full.bin` — **v2** (544,256 bytes; theme
@@ -823,11 +818,10 @@ merged full-flash images go at 0x0 and reset provisioning.
   found) now lands as Grumpy for ~3.5 s before she settles back,
   instead of dropping straight back to rest (Marcus's desk-side
   call). App-only twin: `sera-vice-v3.3.1-st7789-app.bin` at 0x10000.
-- `sera-vice-v3.4.0-st7789-dio40-full.bin` — **v3.4.0** (1,880,768
-  bytes). Built Dec 10, 2026: the menu sub-system — hold OK opens
-  it, battle search is its first entry (see "What's new in v3.4"
-  above). App-only twin: `sera-vice-v3.4.0-st7789-app.bin` at
-  0x10000. Superseded same day by v3.4.1 before flashing.
+- **v3.4.0** (1,880,768 bytes full image; binaries retired
+  Dec 29, 2026). Built Dec 10, 2026: the menu sub-system — hold
+  OK opens it, battle search is its first entry (see "What's new
+  in v3.4" above). Superseded same day by v3.4.1 before flashing.
 - `sera-vice-v3.4.1-st7789-dio40-full.bin` — **v3.4.1** (1,882,512
   bytes). Built Dec 10, 2026: menu plus the two battle fixes
   above (see "What's new in v3.4.1"). App-only twin:
