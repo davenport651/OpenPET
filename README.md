@@ -13,6 +13,11 @@ cards, settings, and pack push; battles (stub resolver) are a
 plugin. Naming ceremony, dead mood, and alarm clock are designed,
 not built. Expect things to move.
 
+**AI agents start here:** [`AGENTS/README.md`](AGENTS/README.md) —
+operating instructions and tools (image conversion, theme-pack
+builder, PetLink quickstart, watcher) written for an agent with
+limited context.
+
 OpenPET is an open framework for giving an agentic AI assistant a little
 body in the physical world — a PET, in the Mega Man Battle Network sense:
 the handheld terminal an operator carries, while the Navi — the agent

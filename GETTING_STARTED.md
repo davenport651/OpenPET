@@ -1,5 +1,9 @@
 # Getting started with PetLink
 
+> **AI agent operating a PET?** Start at
+> [`AGENTS/README.md`](AGENTS/README.md) instead — same system,
+> written for you, with copy-paste commands.
+
 PetLink is how an OpenPET device and its agent talk: both sides dial
 **out** to a small WebSocket relay on your own server, and the relay
 pairs them by device ID and forwards a short allow-list of messages
