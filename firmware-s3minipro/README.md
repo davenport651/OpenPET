@@ -661,7 +661,12 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.4.30-st7789-app.bin` — **v3.4.30, current**
+- `sera-vice-v3.5.1-st7789-app.bin` — **v3.5.1, current build**
+  (1,604,592 bytes; recore + plugin relay namespace + bin
+  manifest, battles v1.0 included; not yet hardware-flashed —
+  v3.4.30 is the running build). Full twin:
+  `sera-vice-v3.5.1-st7789-dio40-full.bin` (1,670,128 bytes).
+- `sera-vice-v3.4.30-st7789-app.bin` — **v3.4.30, running**
   (1,596,464 bytes). Full twin:
   `sera-vice-v3.4.30-st7789-dio40-full.bin` (1,662,000 bytes).
   v3.4.24–v3.4.29 app+full pairs are also in this folder
