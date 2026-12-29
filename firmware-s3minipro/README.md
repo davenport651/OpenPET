@@ -5,7 +5,8 @@ TFT, the RGB LED breathes her mood color, and the IMU lets her react to
 being greeted, shaken, flipped, and ignored. Mood design is the chart in
 [`../mood-chart.md`](../mood-chart.md); this is the engine that runs it.
 
-**Status — current build v3.5.1** (Dec 28, 2026: recore —
+**Status — current build v3.5.2** (Dec 29, 2026: dead mood +
+agent presence + working mood; v3.5.1 Dec 28: recore —
 battles extracted from core into plugin #1 — plus plugin relay
 namespace `plugin.<id>.set/.get` and embedded bin manifest;
 compile-verified with and without the plugin, **not yet
@@ -24,7 +25,7 @@ YES/NO HMAC-verified Dec 21, and on a foreign network Dec 22),
 postcards + gallery, postcard jingles, and Gallery **Replay
 jingle** (Marcus, Dec 23: works great). Built but not yet
 explicitly hardware-confirmed: the gallery **Details** popup and
-all of v3.5.0. Designed, not built: naming ceremony, dead mood,
+all of v3.5.0–v3.5.2. Designed, not built: naming ceremony,
 alarm clock (plugin #2), battle gallery cards, gallery
 stream-back.
 The version-by-version sections below are the historical record;
@@ -654,6 +655,41 @@ framework first, this unit's own name second.
   nothing listens on any port. TLS does not yet pin the relay CA
   (known follow-up; see the v3 section).
 
+## What's new in v3.5.2 — dead mood, presence, working (Dec 29, 2026)
+
+Built at Marcus's direction ("she needs dead mood added and she
+needs a new theme pack that includes the dead mood"), per
+`../dead-mood-design.md`. Compile-verified all envs; **not yet
+hardware-flashed**.
+
+- **Agent presence**: relay sends relay-originated
+  `agent.presence {online}` to the device on agent
+  connect/disconnect and after device hello. Neither peer can
+  forge it (not in either allow-list). **Relay must be
+  redeployed** for this; old relay = presence never known =
+  watchdog never escalates (fail-safe, no false death).
+- **Dead mood watchdog**: agent absent 5 min → worried face,
+  15 min → dead face (pack frame 15; worried fallback when the
+  pack has none), constants `AGENT_WORRIED_AFTER_MS` /
+  `AGENT_DEAD_AFTER_MS` in main.cpp. Escalation only while the
+  relay link is up — no-Wi-Fi/relay-down is the link glyph, not
+  a dead face. Dead outranks moods/postcards/battles; buttons
+  don't revive (dot ack only); menu still opens by deliberate
+  hold. Entry: "bumm bumm" jingle once, mute-aware; LED dim red.
+- **Revival**: agent return after dead → Excited face + chirp
+  for 4 s, then normal layers.
+- **Heartbeat** gains `agent_state` (alive/worried/dead/unknown)
+  + `agent_absent_s`.
+- **Dead is not pushable**: relay drops `mood.set dead` (and any
+  unknown mood) unforwarded/unqueued; firmware wire enum has no
+  dead either. Relay tests cover both.
+- **Working mood**: `mood.set working` accepted; pack frame 16
+  art when present, thinking portrait otherwise.
+- **New theme pack** `chibi-sera-newyear` (19 frames: 8 moods,
+  battle x5, walk x2, dead, working, 2 postcard slots), based
+  on the Dec 27 New Year avatar. Install via configurator
+  theme-pack upload (serial SRPK) as with prior packs.
+
 ## Flashing
 
 **The working images** — for Marcus's ST7789 board. Current build
@@ -661,7 +697,15 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.1-st7789-app.bin` — **v3.5.1, current build**
+- `sera-vice-v3.5.2-st7789-app.bin` — **v3.5.2, current build**
+  (1,606,384 bytes; dead mood + presence + working; not yet
+  hardware-flashed). Full twin:
+  `sera-vice-v3.5.2-st7789-dio40-full.bin` (1,671,920 bytes).
+  No-battles variant: `sera-vice-v3.5.2-st7789-nobattles-app.bin`
+  (1,294,656 bytes) + `-nobattles-dio40-full.bin` (1,360,192).
+  **Needs the v3.5.2 relay** for agent.presence (dead mood);
+  without it she simply never learns presence and never dies.
+- `sera-vice-v3.5.1-st7789-app.bin` — **v3.5.1**
   (1,604,592 bytes; recore + plugin relay namespace + bin
   manifest, battles v1.0 included; not yet hardware-flashed —
   v3.4.30 is the running build). Full twin:

@@ -66,7 +66,10 @@ OpenClaw groups Marcus is in); Sera may share to Moltbook when we get there.
    BLE stack leaves with the plugin). Hardware flash pending.
 5. **Dead mood** — IN (Marcus, 2026-12-10): device-local only, never
    agent-pushable; the only way the PET shows whether the agent side of the
-   link is up or down. (dead-mood-design.md) **NOT BUILT** — design only.
+   link is up or down. (dead-mood-design.md) **BUILT Dec 29, 2026
+   (v3.5.2)**: relay presence events, worried 5 min / dead 15 min,
+   New Year pack carries dead+working frames. Relay redeploy +
+   hardware flash pending.
 6. **Alarm clock** — IN as a plugin (see below). Agent-scheduled wake with
    escalating chirp/tune until button press. (petlink/wake-and-signal-design.md)
    **NOT BUILT** — first new plugin module once the plugin system exists.
@@ -165,7 +168,9 @@ research.
   a laptop, like the Muse graphic. Implementation note: current packs have
   8 fixed mood frames; firmware should accept the `working` wire name with
   thinking-face fallback until pack format gains named assets. Build with
-  dead-mood art in the same pack rebuild.
+  dead-mood art in the same pack rebuild. **DONE Dec 29, 2026
+  (v3.5.2)**: wire name accepted, working frame 16 in New Year
+  pack, thinking fallback otherwise.
 - **Battle timeout events** (2026-12-10): report failed searches over
   PetLink, not just wins, so the relay log shows attempts.
 - **Boot/reboot announcement** (Marcus, 2026-12-10): relay should know when
