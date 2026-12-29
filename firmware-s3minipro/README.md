@@ -666,6 +666,10 @@ merged full-flash images go at 0x0 and reset provisioning.
   manifest, battles v1.0 included; not yet hardware-flashed —
   v3.4.30 is the running build). Full twin:
   `sera-vice-v3.5.1-st7789-dio40-full.bin` (1,670,128 bytes).
+  No-battles variant (core only, manifest `"plugins":[]`):
+  `sera-vice-v3.5.1-st7789-nobattles-app.bin` (1,292,976 bytes)
+  + `sera-vice-v3.5.1-st7789-nobattles-dio40-full.bin`
+  (1,358,512 bytes).
 - `sera-vice-v3.4.30-st7789-app.bin` — **v3.4.30, running**
   (1,596,464 bytes). Full twin:
   `sera-vice-v3.4.30-st7789-dio40-full.bin` (1,662,000 bytes).
