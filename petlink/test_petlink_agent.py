@@ -89,5 +89,42 @@ class ParsePackTest(unittest.TestCase):
         self.assertIn("working", names)
 
 
+class CryptoTest(unittest.TestCase):
+    def test_hkdf_rfc5869_case1(self):
+        okm = agent.hkdf_sha256(
+            bytes.fromhex("0b" * 22),
+            bytes.fromhex("f0f1f2f3f4f5f6f7f8f9"), 42,
+            salt=bytes.fromhex("000102030405060708090a0b0c"))
+        self.assertEqual(
+            okm.hex(),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02"
+            "d56ecc4c5bf34007208d5b887185865")
+
+    def test_chacha20poly1305_rfc8439(self):
+        key = bytes.fromhex(
+            "808182838485868788898a8b8c8d8e8f"
+            "909192939495969798999a9b9c9d9e9f")
+        nonce = bytes.fromhex("070000004041424344454647")
+        aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+        plaintext = (b"Ladies and Gentlemen of the class of '99: "
+                     b"If I could offer you only one tip for the "
+                     b"future, sunscreen would be it.")
+        ct = agent.chacha20poly1305_encrypt(key, nonce, plaintext, aad)
+        # Tag is the last 16 bytes (RFC 8439 A.5).
+        self.assertEqual(ct[-16:].hex(), "1ae10b594f09e26a7e902ecbd0600691")
+        self.assertEqual(len(ct), len(plaintext) + 16)
+
+    def test_encrypt_payload_shape_and_nonce_random(self):
+        a = agent.encrypt_settings_payload(
+            "secret", "pet-1", {"wifi_ssid": "N", "wifi_pass": "p"},
+            1234567890)
+        b = agent.encrypt_settings_payload(
+            "secret", "pet-1", {"wifi_ssid": "N", "wifi_pass": "p"},
+            1234567890)
+        self.assertEqual(a["alg"], "chacha20poly1305")
+        self.assertNotEqual(a["nonce"], b["nonce"])
+        self.assertNotIn("wifi_pass", str(a))
+
+
 if __name__ == "__main__":
     unittest.main()

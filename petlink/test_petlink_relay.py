@@ -252,19 +252,26 @@ class SessionBundleTest(unittest.TestCase):
         self.device_sends(ack)
         self.assertEqual(self.agent.sent, [ack])
 
-    def test_wifi_settings_forwarded_and_validated(self):
+    def test_wifi_settings_encrypted_only(self):
         msg = {"type": "settings.set", "id": "w1",
-               "wifi_ssid": "NewNet", "wifi_pass": "hunter2-example"}
+               "enc": {"v": 1, "alg": "chacha20poly1305",
+                       "ts": 1234567890, "nonce": "AAECAwQFBgcICQoL",
+                       "ct": "Y2lwaGVydGV4dA=="}}
         self.agent_sends(msg)
         self.assertEqual(self.device.sent, [msg])
         for bad in ({"type": "settings.set", "id": "w",
-                     "wifi_ssid": "NewNet"},          # no pass field
+                     "wifi_ssid": "NewNet",
+                     "wifi_pass": "plaintext"},   # never plaintext
                     {"type": "settings.set", "id": "w",
-                     "wifi_pass": "x"},               # no ssid
+                     "enc": {"v": 2, "alg": "chacha20poly1305",
+                             "ts": 1, "nonce": "AA==", "ct": "AA=="}},
                     {"type": "settings.set", "id": "w",
-                     "wifi_ssid": "", "wifi_pass": "x"},
+                     "enc": {"v": 1, "alg": "aes-gcm",
+                             "ts": 1, "nonce": "AA==", "ct": "AA=="}},
                     {"type": "settings.set", "id": "w",
-                     "wifi_ssid": "x" * 33, "wifi_pass": "x"}):
+                     "enc": {"v": 1, "alg": "chacha20poly1305",
+                             "ts": "now", "nonce": "AA==",
+                             "ct": "AA=="}}):
             self.agent_sends(bad)
         self.assertEqual(len(self.device.sent), 1)
 

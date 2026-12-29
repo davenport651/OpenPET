@@ -350,15 +350,123 @@ async def cmd_approve(args, key):
         await ws.close()
 
 
+import base64 as _b64
+import struct as _struct
+
+# ---- settings encryption (v3.5.3, Marcus security design) -------------
+# Wi-Fi credentials are encrypted end-to-end agent->device; the
+# relay forwards ciphertext only (it terminates TLS and would
+# otherwise see the password in plaintext). Key: HKDF-SHA256
+# (salt=zeros, info="openpet-settings-enc-v1") over the approval
+# secret - a DERIVED subkey, never the HMAC signing key raw.
+# Cipher: ChaCha20-Poly1305 (RFC 8439), random 12-byte nonce per
+# message, AAD binds device id + message type + timestamp
+# (device enforces a +-300 s window + nonce single-use).
+# Pure Python: payload is tiny, no crypto dependency needed.
+# Verified against RFC 8439 AEAD + RFC 5869 HKDF test vectors
+# in test_petlink_agent.py. Firmware: PSA AEAD decrypt.
+
+def hkdf_sha256(ikm: bytes, info: bytes, length: int = 32,
+                salt: bytes = bytes(32)) -> bytes:
+    prk = hmac_mod.new(salt, ikm, hashlib.sha256).digest()
+    okm, block, counter = b"", b"", 1
+    while len(okm) < length:
+        block = hmac_mod.new(prk, block + info + bytes([counter]),
+                             hashlib.sha256).digest()
+        okm += block
+        counter += 1
+    return okm[:length]
+
+
+def _rotl32(v, n):
+    return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def _quarter_round(x, a, b, c, d):
+    x[a] = (x[a] + x[b]) & 0xFFFFFFFF
+    x[d] = _rotl32(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 0xFFFFFFFF
+    x[b] = _rotl32(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 0xFFFFFFFF
+    x[d] = _rotl32(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 0xFFFFFFFF
+    x[b] = _rotl32(x[b] ^ x[c], 7)
+
+
+def _chacha20_block(key, counter, nonce):
+    consts = b"expand 32-byte k"
+    state = list(_struct.unpack("<4I", consts)
+                 + _struct.unpack("<8I", key)
+                 + (counter,) + _struct.unpack("<3I", nonce))
+    work = state[:]
+    for _ in range(10):
+        _quarter_round(work, 0, 4, 8, 12)
+        _quarter_round(work, 1, 5, 9, 13)
+        _quarter_round(work, 2, 6, 10, 14)
+        _quarter_round(work, 3, 7, 11, 15)
+        _quarter_round(work, 0, 5, 10, 15)
+        _quarter_round(work, 1, 6, 11, 12)
+        _quarter_round(work, 2, 7, 8, 13)
+        _quarter_round(work, 3, 4, 9, 14)
+    return _struct.pack("<16I", *[((work[i] + state[i]) & 0xFFFFFFFF)
+                                  for i in range(16)])
+
+
+def _chacha20_xor(key, nonce, counter, data):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        keystream = _chacha20_block(key, counter, nonce)
+        counter += 1
+        chunk = data[i:i + 64]
+        out += bytes(a ^ b for a, b in zip(chunk, keystream))
+    return bytes(out)
+
+
+def _poly1305_mac(key32, msg):
+    r = int.from_bytes(key32[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(key32[16:], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(msg), 16):
+        chunk = msg[i:i + 16]
+        n = int.from_bytes(chunk, "little") + (1 << (8 * len(chunk)))
+        acc = ((acc + n) * r) % p
+    return ((acc + s) % (1 << 128)).to_bytes(16, "little")
+
+
+def _pad16(data):
+    return b"" if len(data) % 16 == 0 else bytes(16 - len(data) % 16)
+
+
+def chacha20poly1305_encrypt(key, nonce, plaintext, aad):
+    """RFC 8439 AEAD: returns ciphertext || 16-byte tag."""
+    poly_key = _chacha20_block(key, 0, nonce)[:32]
+    ciphertext = _chacha20_xor(key, nonce, 1, plaintext)
+    mac_data = (aad + _pad16(aad) + ciphertext + _pad16(ciphertext)
+                + _struct.pack("<QQ", len(aad), len(ciphertext)))
+    return ciphertext + _poly1305_mac(poly_key, mac_data)
+
+
+def encrypt_settings_payload(secret: str, device_id: str,
+                             payload: dict, ts: int) -> dict:
+    """Encrypt sensitive settings (Wi-Fi creds) for the device."""
+    key = hkdf_sha256(secret.encode(), b"openpet-settings-enc-v1")
+    nonce = secrets.token_bytes(12)
+    aad = f"{device_id}\nsettings.set\n{ts}".encode()
+    ct = chacha20poly1305_encrypt(
+        key, nonce, json.dumps(payload).encode(), aad)
+    return {"v": 1, "alg": "chacha20poly1305", "ts": ts,
+            "nonce": _b64.b64encode(nonce).decode(),
+            "ct": _b64.b64encode(ct).decode()}
+
+
+
 # ---- session bundle (v3.5.3) ------------------------------------------
 # Marcus Dec 29: "have the agent hold the session to verify the pet
 # gets at least the dead mood and whatever else it needs." Pack
 # push, mood-frame negotiation, postcard ack and settings.set are
 # request/ack transactions: the agent waits, timeout is a known
 # failure (nonzero exit), never a silent maybe. Relay stays dumb.
-import base64 as _b64
-import struct as _struct
-
 FRAME_BYTES = 32768
 # Positional art layout (themepack.h): 8 moods, battle x5, walk x2,
 # dead (15, PINNED - always ensured, never evicted), working (16).
@@ -563,10 +671,16 @@ async def cmd_settings(args, key):
         if args.brightness is not None:
             msg["brightness"] = args.brightness
         if args.wifi_ssid:
-            msg["wifi_ssid"] = args.wifi_ssid
-            msg["wifi_pass"] = wifi_pass
+            # E2E encrypted (v3.5.3): relay forwards ciphertext
+            # only. Requires the approval secret (HKDF subkey).
+            import time as _time
+            secret = load_approval_secret(args)
+            msg["enc"] = encrypt_settings_payload(
+                secret, args.device,
+                {"wifi_ssid": args.wifi_ssid,
+                 "wifi_pass": wifi_pass}, int(_time.time()))
         await ws.send(json.dumps(msg))
-        shown = {k: ("<hidden>" if k == "wifi_pass" else v)
+        shown = {k: ("<ciphertext>" if k == "enc" else v)
                  for k, v in msg.items()}
         print(f"-> settings.set {shown}")
         ack = await wait_for(ws, {"settings.ack"}, msg_id,
@@ -585,8 +699,8 @@ async def cmd_settings(args, key):
                   "and falls back to retained credentials if "
                   "the join fails. Result lands in heartbeat "
                   "wifi_push (joined/fallback) after reconnect. "
-                  "NOTE: the password transited the relay in "
-                  "plaintext inside TLS - trusted relay only.")
+                  "Password was E2E-encrypted; relay saw "
+                  "ciphertext only.")
     finally:
         await ws.close()
 
@@ -753,6 +867,9 @@ def main():
                             "env or --wifi-pass-file, never argv)")
     p_set.add_argument("--wifi-pass-file", default=None,
                        help="0600 file holding only the Wi-Fi password")
+    p_set.add_argument("--secret-file", default=None,
+                       help="approval secret file (0600); required "
+                            "for --wifi-ssid encryption")
     p_set.set_defaults(func=cmd_settings)
 
     p_card = sub.add_parser("postcard",

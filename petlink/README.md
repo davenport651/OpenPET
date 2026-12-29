@@ -159,12 +159,17 @@ forwards; it stores no frames and decides nothing.
   no locks. Wi-Fi: stored, acked BEFORE switching, new network
   tried first, previous credentials retained as fallback
   (bounded attempts, round-robin); heartbeat reports
-  `wifi_push` joined/fallback + `wifi_ssid`. **The Wi-Fi
-  password transits this relay in plaintext inside TLS - the
-  relay process sees it.** It is forwarded only, never stored
-  or logged by the relay, and never logged by firmware/agent.
-  Trusted-relay only; encrypting it (e.g. approval-secret-derived
-  key) is a filed future hardening, not in v3.5.3. Agent:
+  `wifi_push` joined/fallback + `wifi_ssid`. **Wi-Fi
+  credentials are E2E-encrypted agent->device** (Marcus security
+  design Dec 29): the relay terminates TLS and would see
+  plaintext, so the agent sends `enc {v,alg,ts,nonce,ct}` -
+  ChaCha20-Poly1305 under an HKDF-SHA256 subkey derived from
+  the approval secret (info="openpet-settings-enc-v1", never
+  the signing key raw), random nonce, AAD binds device id +
+  "settings.set" + timestamp; device enforces a +-300 s window
+  and nonce single-use. Relay forwards ciphertext only and
+  rejects plaintext `wifi_ssid`/`wifi_pass` fields. Password
+  never logged by relay, firmware, or agent. Agent:
   `settings --unmute --brightness 100` /
   `settings --wifi-ssid SSID` (password via `PETLINK_WIFI_PASS`
   env or `--wifi-pass-file`, never argv).

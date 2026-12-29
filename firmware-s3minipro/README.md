@@ -728,8 +728,9 @@ nothing). Compile-verified all envs; not yet hardware-flashed.
   retained as fallback (bounded 15 s attempts, round-robin -
   a bad push cannot strand her while the old network exists);
   outcome in heartbeat `wifi_push` (joined/fallback). Password
-  never logged; it transits the relay in plaintext inside TLS
-  (relay process sees it) - trusted relay only.
+  never logged and E2E-encrypted agent->device (HKDF subkey
+  from the approval secret + ChaCha20-Poly1305, AAD-bound,
+  replay window) - the relay forwards ciphertext only.
 
 ## Flashing
 

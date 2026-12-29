@@ -986,6 +986,114 @@ inline void handleFrameEnd(JsonDocument& doc) {
   sendFrameAck(idCopy, ok, slot, ok ? nullptr : reason);
 }
 
+
+// ---- settings encryption (v3.5.3, Marcus security design) ----------
+// Wi-Fi credentials arrive E2E-encrypted agent->device; the relay
+// forwards ciphertext only. Key = HKDF-SHA256(salt=zeros,
+// info="openpet-settings-enc-v1") over the approval secret - a
+// derived subkey, never the HMAC signing key raw. Cipher
+// ChaCha20-Poly1305 via PSA, random nonce, AAD binds device id +
+// "settings.set" + timestamp; +-300 s window + nonce single-use
+// (RAM) for replay protection.
+inline bool hmacSha256Bin(const uint8_t* key, size_t keyLen,
+                          const uint8_t* msg, size_t msgLen,
+                          uint8_t out[32]) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+  psa_crypto_init();
+  psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attrs, PSA_KEY_TYPE_HMAC);
+  psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attrs, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  mbedtls_svc_key_id_t keyId = 0;
+  if (psa_import_key(&attrs, key, keyLen, &keyId) != PSA_SUCCESS)
+    return false;
+  size_t macLen = 0;
+  psa_status_t st = psa_mac_compute(
+      keyId, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, msgLen, out, 32,
+      &macLen);
+  psa_destroy_key(keyId);
+  return st == PSA_SUCCESS && macLen == 32;
+#else
+  const mbedtls_md_info_t* md =
+      mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  return md && mbedtls_md_hmac(md, key, keyLen, msg, msgLen, out) == 0;
+#endif
+}
+
+inline bool hkdfSettingsKey(uint8_t keyOut[32]) {
+  if (!g_cfg.approvalSecret.length()) return false;
+  uint8_t salt[32] = {0};
+  uint8_t prk[32];
+  if (!hmacSha256Bin(salt, 32,
+                     (const uint8_t*)g_cfg.approvalSecret.c_str(),
+                     g_cfg.approvalSecret.length(), prk))
+    return false;
+  static const char INFO[] = "openpet-settings-enc-v1";
+  uint8_t buf[sizeof(INFO) - 1 + 1];
+  memcpy(buf, INFO, sizeof(INFO) - 1);
+  buf[sizeof(INFO) - 1] = 1;
+  // Expand block 1 (no previous block): HMAC(prk, info || 0x01).
+  return hmacSha256Bin(prk, 32, buf, sizeof(buf), keyOut);
+}
+
+inline bool decryptSettingsEnc(JsonDocument& doc, String& ssidOut,
+                               String& passOut) {
+  JsonVariant enc = doc["enc"];
+  if (enc.isNull()) return false;
+  long ts = enc["ts"] | 0L;
+  uint32_t now = epochNow();
+  if (now && labs((long)now - ts) > 300) return false;  // replay window
+  const char* nonceB64 = enc["nonce"];
+  const char* ctB64 = enc["ct"];
+  if (!nonceB64 || !ctB64) return false;
+  uint8_t nonce[12];
+  if (b64DecodeInto(nonceB64, nonce, sizeof(nonce), 0) != 12)
+    return false;
+  static uint8_t lastNonce[12];
+  static bool lastNonceValid = false;
+  if (lastNonceValid && memcmp(lastNonce, nonce, 12) == 0)
+    return false;  // nonce single-use
+  uint8_t ct[512];
+  long ctDecoded = b64DecodeInto(ctB64, ct, sizeof(ct), 0);
+  if (ctDecoded < 17) return false;
+  size_t ctLen = (size_t)ctDecoded;
+  uint8_t key[32];
+  if (!hkdfSettingsKey(key)) return false;
+  if (psa_crypto_init() != PSA_SUCCESS) return false;
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_CHACHA20);
+  psa_set_key_bits(&attr, 256);
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attr, PSA_ALG_CHACHA20_POLY1305);
+  mbedtls_svc_key_id_t keyId = 0;
+  if (psa_import_key(&attr, key, 32, &keyId) != PSA_SUCCESS)
+    return false;
+  char aad[96];
+  snprintf(aad, sizeof(aad), "%s\nsettings.set\n%ld",
+           g_cfg.deviceId.c_str(), ts);
+  uint8_t plain[512];
+  size_t plainLen = 0;
+  psa_status_t st = psa_aead_decrypt(
+      keyId, PSA_ALG_CHACHA20_POLY1305, nonce, 12,
+      (const uint8_t*)aad, strlen(aad), ct, ctLen, plain,
+      sizeof(plain) - 1, &plainLen);
+  psa_destroy_key(keyId);
+  if (st != PSA_SUCCESS) return false;
+  memcpy(lastNonce, nonce, 12);
+  lastNonceValid = true;
+  plain[plainLen] = 0;
+  JsonDocument inner;
+  if (deserializeJson(inner, (const char*)plain) !=
+      DeserializationError::Ok)
+    return false;
+  const char* ssid = inner["wifi_ssid"];
+  const char* pass = inner["wifi_pass"];
+  if (!ssid || !pass) return false;
+  ssidOut = ssid;
+  passOut = pass;
+  return true;
+}
+
 bool applyWifiPush(const String& ssid, const String& pass);
 inline void handleSettingsSet(JsonDocument& doc) {
   const char* id = doc["id"];
@@ -1006,11 +1114,20 @@ inline void handleSettingsSet(JsonDocument& doc) {
   // the debounced restart tries the new network first and falls
   // back to retained credentials if the join fails. The
   // password is never logged.
-  const char* wifiSsid = doc["wifi_ssid"];
-  const char* wifiPass = doc["wifi_pass"];
+  // Credentials only ever arrive inside the E2E-encrypted enc
+  // payload; plaintext wifi_* fields are ignored (relay rejects
+  // them too).
+  String wifiSsidStr, wifiPassStr;
+  bool hasEnc = !doc["enc"].isNull();
   bool wifiOk = false;
-  if (wifiSsid && wifiPass) {
-    wifiOk = applyWifiPush(String(wifiSsid), String(wifiPass));
+  const char* wifiSsid = nullptr;
+  if (hasEnc) {
+    if (decryptSettingsEnc(doc, wifiSsidStr, wifiPassStr)) {
+      wifiOk = applyWifiPush(wifiSsidStr, wifiPassStr);
+      if (wifiOk) wifiSsid = wifiSsidStr.c_str();
+    } else {
+      Serial.println("[link] settings enc decrypt failed");
+    }
     ok = ok && wifiOk;
   }
   Serial.printf("[link] settings.set id=%s ok=%d mute=%d brightness=%d "
@@ -1018,7 +1135,9 @@ inline void handleSettingsSet(JsonDocument& doc) {
                 id, ok ? 1 : 0, muteOut ? 1 : 0, brightOut,
                 wifiSsid ? wifiSsid : "-");
   sendSettingsAck(id, ok, muteOut, brightOut,
-                  ok ? nullptr : "not applied",
+                  ok ? nullptr
+                     : (hasEnc && !wifiOk ? "decrypt failed"
+                                          : "not applied"),
                   wifiOk ? wifiSsid : nullptr);
 }
 

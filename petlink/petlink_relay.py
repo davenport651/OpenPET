@@ -177,16 +177,25 @@ def valid_settings(obj):
         return False
     has_mute = "mute" in obj
     has_bright = "brightness" in obj
-    has_wifi = "wifi_ssid" in obj or "wifi_pass" in obj
-    if not (has_mute or has_bright or has_wifi):
+    has_enc = "enc" in obj
+    if "wifi_ssid" in obj or "wifi_pass" in obj:
+        return False  # plaintext credentials never transit (v3.5.3)
+    if not (has_mute or has_bright or has_enc):
         return False
-    if has_wifi:
-        # Wi-Fi push (v3.5.3): password transits the relay inside
-        # TLS but the relay process sees it in plaintext - it is
-        # forwarded, never stored or logged here. See README.
-        ssid, pw = obj.get("wifi_ssid"), obj.get("wifi_pass")
-        if (not isinstance(ssid, str) or not 1 <= len(ssid) <= 32
-                or not isinstance(pw, str) or len(pw) > 63):
+    if has_enc:
+        # E2E-encrypted sensitive payload (Wi-Fi creds): relay
+        # forwards ciphertext only. HKDF subkey from the approval
+        # secret, ChaCha20-Poly1305, AAD binds device/type/ts.
+        enc = obj["enc"]
+        if not isinstance(enc, dict):
+            return False
+        if (enc.get("v") != 1
+                or enc.get("alg") != "chacha20poly1305"
+                or not isinstance(enc.get("ts"), int)
+                or not isinstance(enc.get("nonce"), str)
+                or len(enc["nonce"]) > 32
+                or not isinstance(enc.get("ct"), str)
+                or not 1 <= len(enc["ct"]) <= 1024):
             return False
     if has_mute and not isinstance(obj["mute"], bool):
         return False
