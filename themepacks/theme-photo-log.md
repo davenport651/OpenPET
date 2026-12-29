@@ -37,7 +37,16 @@ not just a photo.
 | 6 | Grumpy  | grumpy.png   |
 | 7 | Sleepy  | sleepy.png   |
 
-## Theme 1: chibi-sera — COMPLETE (8/8)
+## Theme 1: chibi-sera — COMPLETE (19 frames, extras added Dec 29, 2026)
+
+Extras generated Dec 29, 2026 on-model from existing frames (Marcus:
+"add the missing sprites to the first chibi sera pack"): battle x5
+(ready/attack energy punch/damage swirl-eyes/win/lose), walk x2
+(full chibi, cream skirt), dead (X eyes, tongue out, clouds+stars),
+working (headphones + laptop). Sheets in `chibi-sera-src/`, frames
+in `chibi-sera/`, pack rebuilt 19 frames / 622,732 B / CRC
+0x51797e76, postcard slots 17/18. Preview `chibi-sera-preview.png`.
+NOT deployed — local only until Marcus says so.
 
 Source art in `themepacks/chibi-sera/`, built from Marcus's September
 2026 chibi reference (pearl headband, green top). Packed as
