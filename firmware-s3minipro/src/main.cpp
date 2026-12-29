@@ -204,6 +204,26 @@ const unsigned long POSTCARD_FLIP_MS = 600;
 
 // Button feedback dot (v3.3): which bottom spot is lit, and until
 // when. -1 = no dot. The face redraw when it expires wipes it.
+// Dead mood watchdog (v3.5.2, dead-mood-design.md): device-local
+// truth, never agent-pushable. Relay presence events say whether
+// the agent is in the room; absence escalates worried -> dead.
+// Timings are build-pass constants, minutes not seconds: VM
+// replacements and relay restarts must not kill her nightly.
+// Escalation only runs while the relay link is up - no Wi-Fi /
+// relay down is the link glyph's story, NOT a dead face (the
+// agent may be fine; conflating them cries wolf every reboot).
+const unsigned long AGENT_WORRIED_AFTER_MS = 5UL * 60UL * 1000UL;
+const unsigned long AGENT_DEAD_AFTER_MS = 15UL * 60UL * 1000UL;
+const unsigned long REVIVAL_MS = 4000UL;
+enum AgentVital : uint8_t { VITAL_UNKNOWN, VITAL_ALIVE, VITAL_WORRIED,
+                            VITAL_DEAD, VITAL_REVIVING };
+AgentVital agentVital = VITAL_UNKNOWN;
+bool agentPresent = false;
+bool presenceKnown = false;
+unsigned long agentAbsentSince = 0;  // millis, valid when absent
+unsigned long revivalUntil = 0;
+bool agentWorking = false;  // agent layer holds a "working" push
+
 int dotPos = -1;
 unsigned long dotUntil = 0;
 
@@ -314,6 +334,30 @@ void drawCurrentFace(bool blink = false) {
   if (Authorize::active()) return;  // approval prompt owns the screen
   if (Gallery::active()) return;  // gallery viewer owns the screen
   if (Menu::isOpen()) return;  // menu owns the screen (menu.h)
+  // Dead mood outranks pushed moods, postcards, battles, local
+  // reactions - it is a vital sign, not a mood. Pack without a
+  // dead frame falls back to worried, never a wrong-slot face.
+  if (agentVital == VITAL_DEAD) {
+    bool drew = ThemePack::hasDeadFrame() &&
+                ThemePack::drawExtraFrame(tft, ThemePack::EXTRA_DEAD);
+    if (!drew && ThemePack::active())
+      drew = ThemePack::drawFrame(tft, (uint8_t)MOOD_WORRIED);
+    if (!drew) drawFace(tft, MOOD_WORRIED, false, animTick);
+    drawLinkIcon(); drawPluginIcon(); drawButtonDot();
+    return;
+  }
+  if (agentVital == VITAL_REVIVING) {
+    if (!ThemePack::drawFrame(tft, (uint8_t)MOOD_EXCITED))
+      drawFace(tft, MOOD_EXCITED, false, animTick);
+    drawLinkIcon(); drawPluginIcon(); drawButtonDot();
+    return;
+  }
+  if (agentVital == VITAL_WORRIED) {
+    if (!ThemePack::drawFrame(tft, (uint8_t)MOOD_WORRIED))
+      drawFace(tft, MOOD_WORRIED, blink, animTick);
+    drawLinkIcon(); drawPluginIcon(); drawButtonDot();
+    return;
+  }
   if (Plugins::displayActive()) return;  // battle draws its own frames
   if (ThemePack::active() && walking && ThemePack::hasWalkFrames()) {
     uint8_t idx = stepPhase ? ThemePack::EXTRA_WALK_1 : ThemePack::EXTRA_WALK_0;
@@ -333,6 +377,14 @@ void drawCurrentFace(bool blink = false) {
   }
   if (ThemePack::active()) {
     if (blink) return;  // portraits are finished pictures; they don't blink
+    // Working push: working art when the pack has it, else the
+    // thinking portrait (mood already holds MOOD_THINKING).
+    if (agentWorking && !localInForce && agentKind == AGENT_MOOD &&
+        ThemePack::hasWorkingFrame() &&
+        ThemePack::drawExtraFrame(tft, ThemePack::EXTRA_WORKING)) {
+      drawLinkIcon(); drawPluginIcon(); drawButtonDot();
+      return;
+    }
     if (ThemePack::drawFrame(tft, (uint8_t)mood)) {
       drawLinkIcon(); drawPluginIcon(); drawButtonDot();
       return;
@@ -528,9 +580,75 @@ Mood restMood() {
 // ---------------------------------------------------------------------
 Mood petlinkCurrentMood() { return mood; }
 
+// Presence events from the relay (v3.5.2). Online after dead =
+// revival gasp; offline starts the absence clock (escalation in
+// pollAgentVital, loop()). Presence is relay-originated only.
+void petlinkPresence(bool online) {
+  presenceKnown = true;
+  if (online) {
+    bool wasDead = (agentVital == VITAL_DEAD);
+    agentPresent = true;
+    agentAbsentSince = 0;
+    if (wasDead) {
+      agentVital = VITAL_REVIVING;
+      revivalUntil = millis() + REVIVAL_MS;
+      playJingle(Jingles::REVIVE);  // mute-aware
+      Serial.println("[vital] agent returned - REVIVING");
+    } else {
+      agentVital = VITAL_ALIVE;
+      Serial.println("[vital] agent present");
+    }
+    drawCurrentFace();
+  } else {
+    if (agentPresent || agentVital == VITAL_UNKNOWN)
+      agentAbsentSince = millis();
+    agentPresent = false;
+    if (agentVital != VITAL_DEAD) agentVital = VITAL_ALIVE;  // grace
+    Serial.println("[vital] agent absent - grace clock running");
+  }
+}
+
+// Watchdog escalation, called every loop(). Only escalates while
+// the relay link is authenticated: if Wi-Fi/relay drops, the
+// absence clock pauses in effect (state holds, no new death) and
+// the link glyph tells that story instead.
+void pollAgentVital() {
+  unsigned long now = millis();
+  if (agentVital == VITAL_REVIVING && now >= revivalUntil) {
+    agentVital = VITAL_ALIVE;
+    drawCurrentFace();
+  }
+  // Heartbeat fields (petlink.h): state + seconds absent.
+  PetLink::g_agentState =
+      agentVital == VITAL_DEAD ? "dead" :
+      agentVital == VITAL_WORRIED ? "worried" :
+      presenceKnown ? "alive" : "unknown";
+  PetLink::g_agentAbsentS =
+      (presenceKnown && !agentPresent && agentAbsentSince)
+          ? (long)((now - agentAbsentSince) / 1000UL) : -1;
+  if (agentPresent || !presenceKnown) return;
+  if (PetLink::linkStatus() != PetLink::LINK_ONLINE) return;
+  unsigned long absent = now - agentAbsentSince;
+  if (agentVital != VITAL_DEAD && absent >= AGENT_DEAD_AFTER_MS) {
+    agentVital = VITAL_DEAD;
+    if (Menu::isOpen()) Menu::preempt();
+    Gallery::preempt();
+    playJingle(Jingles::DEAD);  // "bumm bumm", once, mute-aware
+    Serial.printf("[vital] agent absent %lus - DEAD\n", absent / 1000UL);
+    drawCurrentFace();
+  } else if (agentVital == VITAL_ALIVE &&
+             absent >= AGENT_WORRIED_AFTER_MS) {
+    agentVital = VITAL_WORRIED;
+    Serial.printf("[vital] agent absent %lus - worried\n", absent / 1000UL);
+    drawCurrentFace();
+  }
+}
+
 Mood petlinkMoodSet(Mood m, unsigned long holdMs, const char* id) {
   (void)id;
+  agentWorking = PetLink::g_lastPushWorking;
   enterMood(m, holdMs, SRC_AGENT);
+  if (agentWorking && !localInForce) drawCurrentFace();
   return mood;
 }
 
@@ -538,6 +656,7 @@ Mood petlinkMoodClear(const char* id) {
   (void)id;
   agentActive = false;
   agentKind = AGENT_MOOD;
+  agentWorking = false;
   postcardActive = false;
   if (!localInForce) showMood(restMood(), true, 0);
   return mood;
@@ -563,6 +682,7 @@ bool petlinkImage(const char* id, int frames, const uint8_t* data,
       !ThemePack::writePostcardFrame(1, data + ThemePack::FRAME_BYTES))
     return false;
   agentKind = AGENT_POSTCARD;
+  agentWorking = false;
   postcardActive = true;
   postcardFrames = frames;
   postcardPhase = 0;
@@ -1037,6 +1157,11 @@ void pollImu() {
 //  RGB LED - per-mood color with breathing / pulse envelopes
 // ---------------------------------------------------------------------
 void updateLed() {
+  if (agentVital == VITAL_DEAD) {  // dim red, barely breathing
+    float env = 0.25f + 0.25f * (0.5f - 0.5f * cosf(6.2832f * (millis() % 6000) / 6000));
+    neopixelWrite(RGB_LED_PIN, (uint8_t)(120 * LED_BRIGHTNESS * env), 0, 0);
+    return;
+  }
   const LedSpec& s = LED_FOR[mood];
   float env = 1.0f;
   if (s.mode == 1) {  // breathing
@@ -1183,6 +1308,7 @@ void setup() {
   PetLink::onApprovalTest(serialApprovalTest);
   PetLink::onApprovalTestCancel(serialApprovalTestCancel);
   PetLink::onPluginRelay(pluginRelayHook);  // v3.5.1 namespace
+  PetLink::onPresence(petlinkPresence);    // v3.5.2 dead mood
   Authorize::init(tft, authorizeRestoreHook, authorizeChirpHook,
                   authorizeSecretHook, authorizeAnswerHook);
   PetLink::setPackName(ThemePack::active() ? ThemePack::name() : "");
@@ -1333,6 +1459,7 @@ void loop() {
   // Incoming mood.set / mood.clear land in the petlink* handlers
   // above via callbacks fired from inside the WebSocket loop.
   PetLink::loop();
+  pollAgentVital();  // dead-mood watchdog escalation
 
   // Link icon: repaint just the badge when the link state changes
   // (face draws repaint it too - see drawCurrentFace).
@@ -1399,6 +1526,7 @@ void loop() {
   long idleMs = (long)(millis() - lastMotionAt);
   if (idleMs < 0) idleMs = 0;
   if (mood != MOOD_SLEEPY && !agentActive &&
+      agentVital != VITAL_DEAD && agentVital != VITAL_WORRIED &&
       !(localInForce && !moodSticky) &&
       !Plugins::busy() && !Menu::isOpen() &&
       !Gallery::active() && !Authorize::active() &&

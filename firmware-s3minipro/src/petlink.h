@@ -116,7 +116,7 @@
 
 namespace PetLink {
 
-constexpr const char* FW_VERSION = "3.5.1";  // plugin relay namespace + bin manifest (Dec 28, 2026)
+constexpr const char* FW_VERSION = "3.5.2";  // dead mood + agent presence + working mood (Dec 29, 2026)
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
@@ -181,6 +181,13 @@ typedef void (*ApprovalTestCancelHandler)(const char* nonce);
 // dataJson (JSON object string, <=511 chars) + ok, or error.
 // petlink.h deliberately does not include plugin_api.h - the
 // seam is plain buffers, like every other callback here.
+// Agent presence (v3.5.2, dead mood): relay-originated
+// agent.presence {online} - the relay reports who is in the
+// room; neither peer can forge it (not in either allow-list).
+// main.cpp's watchdog consumes it. "working" is a pushable wire
+// mood (thinking-face fallback, working pack frame when present);
+// "dead" is NOT in the wire enum and never will be - device-local.
+typedef void (*PresenceHandler)(bool online);
 typedef void (*PluginRelayHandler)(const char* pluginId, bool isSet,
                                    const char* dataJson, bool& ok,
                                    char* dataOut, size_t dataCap,
@@ -194,6 +201,13 @@ ApprovalHandler g_approvalHandler = nullptr;
 ApprovalTestHandler g_approvalTestHandler = nullptr;
 ApprovalTestCancelHandler g_approvalTestCancelHandler = nullptr;
 PluginRelayHandler g_pluginRelayHandler = nullptr;
+PresenceHandler g_presenceHandler = nullptr;
+// Dead-mood state for the heartbeat, maintained by main.cpp:
+// "alive" | "worried" | "dead" | "unknown" + seconds since the
+// agent was last present (-1 = never/unknown).
+const char* g_agentState = "unknown";
+bool g_lastPushWorking = false;  // set before mood-set callback
+long g_agentAbsentS = -1;
 char g_packName[27] = "";
 
 inline void setMoodProvider(MoodProvider fn) { g_moodProvider = fn; }
@@ -210,6 +224,7 @@ inline void onApprovalTestCancel(ApprovalTestCancelHandler fn) {
 inline void onPluginRelay(PluginRelayHandler fn) {
   g_pluginRelayHandler = fn;
 }
+inline void onPresence(PresenceHandler fn) { g_presenceHandler = fn; }
 inline void setPackName(const char* name) {
   strncpy(g_packName, name ? name : "", sizeof(g_packName) - 1);
   g_packName[sizeof(g_packName) - 1] = '\0';
@@ -358,6 +373,8 @@ inline void sendHeartbeat() {
   doc["mood"] = moodWireName(currentMood());
   doc["fw"] = FW_VERSION;
   doc["pack"] = g_packName;
+  doc["agent_state"] = g_agentState;      // v3.5.2 dead-mood flag
+  doc["agent_absent_s"] = g_agentAbsentS; // seconds, -1 unknown
   if (sendJson(doc)) g_lastHeartbeatAt = millis();
 }
 
@@ -647,10 +664,19 @@ inline void handleText(uint8_t* payload, size_t length) {
 
   if (!g_authed) return;  // nothing else counts before the hello reply
 
+  if (strcmp(type, "agent.presence") == 0) {
+    bool online = doc["online"].as<bool>();
+    Serial.printf("[link] agent presence: %s\n", online ? "online" : "offline");
+    if (g_presenceHandler) g_presenceHandler(online);
+    return;
+  }
+
   if (strcmp(type, "mood.set") == 0) {
     Mood m;
     const char* moodStr = doc["mood"];
-    if (!moodFromWireName(moodStr, m)) {
+    bool working = moodStr && strcasecmp(moodStr, "working") == 0;
+    if (working) m = MOOD_THINKING;  // fallback face; main swaps art
+    if (!working && !moodFromWireName(moodStr, m)) {
       Serial.printf("[link] mood.set with unknown mood '%s' - dropped\n",
                     moodStr ? moodStr : "(null)");
       return;
@@ -661,6 +687,7 @@ inline void handleText(uint8_t* payload, size_t length) {
     if (doc["hold_s"].isNull()) holdS = DEFAULT_HOLD_S;
     Serial.printf("[link] mood.set %s hold=%lus id=%s\n", moodStr,
                   holdS, id);
+    g_lastPushWorking = working;
     if (g_moodSetHandler) {
       Mood applied = g_moodSetHandler(m, holdS * 1000UL, id);
       // held_until is a server-epoch second; 0 = held (sticky).

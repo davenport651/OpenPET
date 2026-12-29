@@ -28,6 +28,11 @@ static const char SMUG[]         = "Smug:d=8,o=5,b=140:g,e,a,g,e";
 static const char ALERT[]        = "Alert:d=8,o=5,b=120:e,p,e";
 static const char DISAPPOINTED[] = "Disappointed:d=4,o=4,b=90:a#,a,g#,2g";
 static const char LULLABY[]      = "Lullaby:d=4,o=5,b=80:e,d,2c";
+// Dead mood entry (Marcus Dec 12): two long low descending tones,
+// "bumm bumm", played once on entering dead. Revival chirp: quick
+// rising gasp. Both honor Mute via playJingle like every jingle.
+static const char DEAD[]         = "Dead:d=2,o=3,b=60:g,2e";
+static const char REVIVE[]       = "Revive:d=16,o=5,b=180:c,e,g,4c6";
 }  // namespace Jingles
 
 #ifdef BUZZER_PIN

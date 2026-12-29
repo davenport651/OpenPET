@@ -46,10 +46,15 @@
 //                  (Content, Happy, Thinking, Excited, Smug,
 //                  Worried, Grumpy, Sleepy - see faces.h).
 //
-//  Standard extras layout (v3.3), frames after the 8 moods:
+//  Standard extras layout (v3.3, extended v3.5.2), frames after
+//  the 8 moods:
 //    8 battle_ready, 9 battle_attack, 10 battle_damage,
 //    11 battle_win, 12 battle_lose, 13 walk_1, 14 walk_2,
-//    then the postcard slots (indices from header bytes 48/49).
+//    15 dead, 16 working, then the postcard slots (indices from
+//    header bytes 48/49). Dead/working presence is positional:
+//    a pack has them iff its NON-postcard frame count reaches
+//    past them (older packs end extras at walk_2, so their frame
+//    15 is a postcard slot, never mistaken for dead).
 //
 //  POSTCARD SLOTS (v3.3): the last frames of a pack may be reserved
 //  writable slots the agent pushes one-off pictures into over
@@ -107,6 +112,8 @@ const uint8_t EXTRA_BATTLE_WIN = 11;
 const uint8_t EXTRA_BATTLE_LOSE = 12;
 const uint8_t EXTRA_WALK_0 = 13;
 const uint8_t EXTRA_WALK_1 = 14;
+const uint8_t EXTRA_DEAD = 15;     // v3.5.2 dead mood (device-local)
+const uint8_t EXTRA_WORKING = 16;  // v3.5.2 working mood art
 
 // ---- CRC32 (zlib semantics; chainable: pass the previous return) ---
 inline uint32_t crc32(const uint8_t* data, size_t len, uint32_t crc = 0) {
@@ -293,6 +300,15 @@ inline uint8_t frameCount() { return g_frameCount; }
 // for the walk cycle / battle sprites (frames are positional).
 inline bool hasWalkFrames() { return g_active && g_frameCount > EXTRA_WALK_1; }
 inline bool hasBattleFrames() { return g_active && g_frameCount > EXTRA_BATTLE_LOSE; }
+
+// Non-postcard frame count: where the pack's own art ends.
+inline uint8_t artFrameCount() {
+  return g_postcardCount ? g_postcardFirst : g_frameCount;
+}
+inline bool hasDeadFrame() { return g_active && artFrameCount() > EXTRA_DEAD; }
+inline bool hasWorkingFrame() {
+  return g_active && artFrameCount() > EXTRA_WORKING;
+}
 
 // ---- postcard slots ---------------------------------------------------
 // Reserved writable frames at the end of the pack. A pushed postcard
