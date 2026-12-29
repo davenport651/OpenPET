@@ -216,7 +216,10 @@ inline bool loadFromPartition() {
   uint32_t slotStart = pcCount ? hsize + (uint32_t)pcFirst * FRAME_BYTES : 0;
   uint32_t slotEnd = pcCount ? slotStart + (uint32_t)pcCount * FRAME_BYTES : 0;
   uint32_t crc = 0;
-  uint8_t chunk[4096];
+  // Static, NOT stack: v3.5.3 pack-push crash (Dec 29) - this 4 KB
+  // buffer on loopTask's 8 KB stack, under the WebSockets callback
+  // chain, tripped the stack canary during verify-after-write.
+  static uint8_t chunk[4096];
   uint32_t off = hsize;
   while (off < total) {
     size_t n = total - off;
@@ -382,7 +385,10 @@ inline bool refreshPayloadCrc() {
   uint32_t slotStart = pcCount ? hsize + (uint32_t)pcFirst * FRAME_BYTES : 0;
   uint32_t slotEnd = pcCount ? slotStart + (uint32_t)pcCount * FRAME_BYTES : 0;
   uint32_t crc = 0;
-  uint8_t chunk[4096];
+  // Static, NOT stack: v3.5.3 pack-push crash (Dec 29) - this 4 KB
+  // buffer on loopTask's 8 KB stack, under the WebSockets callback
+  // chain, tripped the stack canary during verify-after-write.
+  static uint8_t chunk[4096];
   uint32_t off = hsize;
   while (off < total) {
     size_t n = total - off;

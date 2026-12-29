@@ -136,6 +136,10 @@
 // =====================================================================
 
 #include <Arduino.h>
+// 16 KB loop stack (default 8 KB): the WebSockets callback chain
+// plus pack commit/verify overflowed 8 KB in v3.5.3 (Dec 29 crash).
+// Buffers moved static too; this is belt-and-suspenders.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #include <Wire.h>
 #include <TFT_eSPI.h>
 #include <FastIMU.h>

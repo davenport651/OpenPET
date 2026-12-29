@@ -117,7 +117,7 @@
 
 namespace PetLink {
 
-constexpr const char* FW_VERSION = "3.5.3";  // session bundle: pack push + frame negotiation + settings.set (Dec 29, 2026)
+constexpr const char* FW_VERSION = "3.5.4";  // pack-push stack-canary fix: static CRC buffers + 16K loop stack (Dec 29, 2026)
 const int MAX_WIFI_NETWORKS = 4;
 const char* const PREF_NAMESPACE = "petlink";
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;

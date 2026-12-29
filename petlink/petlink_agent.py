@@ -639,6 +639,36 @@ async def cmd_pack(args, key):
                           "falling back to whole pack push")
                     ok = await push_whole_pack(ws, pack, args.wait)
                     break
+        if not ok:
+            # Commit can succeed while the ack dies (v3.5.3 crash
+            # during verify-after-write, Dec 29): re-ask by manifest
+            # on a fresh session before declaring failure. Missing
+            # empty + same pack name = it landed.
+            print("No ack - re-checking by manifest on a fresh "
+                  "session (commit may have landed)...")
+            try:
+                ws2 = await connect(args, key)
+                try:
+                    mid = str(uuid.uuid4())
+                    await ws2.send(json.dumps({
+                        "type": "pack.manifest", "id": mid,
+                        "name": pack["name"],
+                        "frames": [{"slot": f["slot"],
+                                    "name": f["name"],
+                                    "hash": f["hash"]}
+                                   for f in pack["frames"]]}))
+                    ack2 = await wait_for(
+                        ws2, {"pack.manifest.ack"}, mid, 30.0)
+                finally:
+                    await ws2.close()
+                if (ack2 and ack2.get("ok")
+                        and not ack2.get("missing")
+                        and ack2.get("pack") == pack["name"]):
+                    print("Pack verified on PET (ack was lost, "
+                          "commit landed).")
+                    return
+            except Exception as exc:  # noqa: BLE001
+                print(f"re-check failed: {exc}")
         print("Pack verified on PET." if ok else
               "Pack push FAILED - old pack/faces untouched.")
         sys.exit(0 if ok else 5)

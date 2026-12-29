@@ -739,8 +739,17 @@ first; the rest is the milestone/rollback shelf. App-only images go
 at **0x10000** (preserve NVS/pack/gallery — the normal update);
 merged full-flash images go at 0x0 and reset provisioning.
 
-- `sera-vice-v3.5.3-st7789-app.bin` — **v3.5.3, current build**
-  (1,615,520 bytes; session bundle; not yet hardware-flashed).
+- `sera-vice-v3.5.4-st7789-app.bin` — **v3.5.4, current build**
+  (1,617,184 bytes; pack-push stack-canary fix: static CRC
+  buffers + 16 KB loop stack. v3.5.3 crashed on hardware during
+  pack commit verify-after-write, Dec 29 — pack had landed, ack
+  was lost). Full twin: `sera-vice-v3.5.4-st7789-dio40-full.bin`
+  (1,682,720 bytes). No-battles variant:
+  `sera-vice-v3.5.4-st7789-nobattles-app.bin` (1,305,616 bytes)
+  + `-nobattles-dio40-full.bin` (1,371,152).
+- `sera-vice-v3.5.3-st7789-app.bin` — **v3.5.3**
+  (1,617,440 bytes; session bundle; hardware-flashed Dec 29,
+  pack-push crash above).
   Full twin: `sera-vice-v3.5.3-st7789-dio40-full.bin`
   (1,681,056 bytes). No-battles variant:
   `sera-vice-v3.5.3-st7789-nobattles-app.bin` (1,303,952 bytes)
