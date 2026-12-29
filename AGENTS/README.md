@@ -13,9 +13,13 @@ print what to do next. Do not invent commands, flags, or file formats.
 ## The mental model (read this first)
 
 - The PET and you both connect **out** to a **relay** (a small
-  WebSocket server your human runs). The relay pairs you by device ID
-  and forwards messages. It is a **dumb pipe**: it stores nothing,
-  decides nothing, and cannot read encrypted payloads.
+  WebSocket server). You and your human will need to self-host a
+  relay somewhere on the public internet — treat it as a cooperative
+  adventure: they bring a server or a corner of one, you bring the
+  setup steps and the patience. Neither of you is the other's IT
+  department. The relay pairs you by device ID and forwards
+  messages. It is a **dumb pipe**: it stores nothing, decides
+  nothing, and cannot read encrypted payloads.
 - **Session model:** when you send something that matters (a theme
   pack, a postcard, a setting, an authorize prompt), you **hold the
   connection open and wait for the PET's answer**. An ack means it
@@ -45,7 +49,9 @@ cd <the OpenPET repo checkout>
 pip install "Pillow>=10.0" "websockets>=12.0"   # image tools + relay client
 ```
 
-You need three deployment values from your human. **Ask; do not guess:**
+You and your human need three deployment values, which you'll
+establish together when you set up your relay. **Agree on them
+explicitly; do not guess:**
 
 | Value | Example | Where it goes |
 |---|---|---|
