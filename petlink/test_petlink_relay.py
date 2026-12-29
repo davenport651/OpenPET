@@ -167,5 +167,127 @@ class PresenceAndDeadMoodTest(unittest.TestCase):
         self.assertEqual(self.device.sent, [msg])
 
 
+class SessionBundleTest(unittest.TestCase):
+    """v3.5.3: pack push, frame negotiation, settings.set."""
+
+    def setUp(self):
+        self.relay = relay_mod.Relay()
+        self.device = FakeWs()
+        self.agent = FakeWs()
+        self.relay.devices["pet-1"] = self.device
+        self.relay.agents["pet-1"] = self.agent
+
+    def agent_sends(self, obj):
+        run(self.relay.on_agent_message("pet-1", obj))
+
+    def device_sends(self, obj):
+        run(self.relay.on_device_message("pet-1", obj))
+
+    def test_manifest_forwarded_and_ack_returned(self):
+        msg = {"type": "pack.manifest", "id": "m1", "name": "newyear",
+               "frames": [{"slot": 0, "name": "content",
+                           "hash": "0123456789abcdef"},
+                          {"slot": 15, "name": "dead",
+                           "hash": "fedcba9876543210"}]}
+        self.agent_sends(msg)
+        self.assertEqual(self.device.sent, [msg])
+        ack = {"type": "pack.manifest.ack", "id": "m1", "ok": True,
+               "storage": "full", "have": [True, False],
+               "missing": [15], "pack": "chibi-sera"}
+        self.device_sends(ack)
+        self.assertEqual(self.agent.sent, [ack])
+
+    def test_malformed_manifest_dropped(self):
+        for bad in (
+                {"type": "pack.manifest", "id": "m", "name": "x",
+                 "frames": []},
+                {"type": "pack.manifest", "id": "m", "name": "x",
+                 "frames": [{"slot": 99, "name": "dead",
+                             "hash": "0123456789abcdef"}]},
+                {"type": "pack.manifest", "id": "m", "name": "x",
+                 "frames": [{"slot": 15, "name": "dead",
+                             "hash": "short"}]},
+                {"type": "pack.manifest", "name": "x",
+                 "frames": [{"slot": 0, "name": "content",
+                             "hash": "0123456789abcdef"}]}):
+            self.agent_sends(bad)
+        self.assertEqual(self.device.sent, [])
+
+    def test_pack_and_frame_transfer_bounds(self):
+        self.agent_sends({"type": "pack.begin", "id": "p",
+                          "name": "newyear", "bytes": 622732,
+                          "chunks": 271})
+        self.agent_sends({"type": "frame.begin", "id": "f", "slot": 15,
+                          "name": "dead", "bytes": 32768, "chunks": 15})
+        self.assertEqual(len(self.device.sent), 2)
+        for bad in (
+                {"type": "pack.begin", "id": "p", "bytes": 2000000,
+                 "chunks": 900},
+                {"type": "pack.begin", "id": "p", "bytes": 100,
+                 "chunks": 9999},
+                {"type": "frame.begin", "id": "f", "slot": 15,
+                 "bytes": 1234, "chunks": 1},
+                {"type": "frame.begin", "id": "f", "slot": True,
+                 "bytes": 32768, "chunks": 15},
+                {"type": "pack.chunk", "id": "p", "seq": 0,
+                 "data": "x" * 3073}):
+            self.agent_sends(bad)
+        self.assertEqual(len(self.device.sent), 2)
+
+    def test_settings_forwarded_and_validated(self):
+        msg = {"type": "settings.set", "id": "s1", "mute": False,
+               "brightness": 100}
+        self.agent_sends(msg)
+        self.assertEqual(self.device.sent, [msg])
+        for bad in ({"type": "settings.set", "id": "s"},
+                    {"type": "settings.set", "id": "s", "mute": "yes"},
+                    {"type": "settings.set", "id": "s",
+                     "brightness": 101},
+                    {"type": "settings.set", "id": "s",
+                     "brightness": True}):
+            self.agent_sends(bad)
+        self.assertEqual(len(self.device.sent), 1)
+        ack = {"type": "settings.ack", "id": "s1", "ok": True,
+               "mute": False, "brightness": 100}
+        self.device_sends(ack)
+        self.assertEqual(self.agent.sent, [ack])
+
+    def test_offline_session_gets_synthesized_acks_not_queued(self):
+        del self.relay.devices["pet-1"]
+        cases = [
+            ({"type": "pack.manifest", "id": "m", "name": "x",
+              "frames": [{"slot": 0, "name": "content",
+                          "hash": "0123456789abcdef"}]},
+             "pack.manifest.ack"),
+            ({"type": "pack.begin", "id": "p", "bytes": 1000,
+              "chunks": 1}, "pack.ack"),
+            ({"type": "frame.begin", "id": "f", "slot": 15,
+              "bytes": 32768, "chunks": 15}, "frame.ack"),
+            ({"type": "settings.set", "id": "s", "mute": True},
+             "settings.ack"),
+        ]
+        for msg, ack_type in cases:
+            self.agent.sent.clear()
+            self.agent_sends(msg)
+            self.assertEqual(self.agent.sent[0]["type"], ack_type)
+            self.assertFalse(self.agent.sent[0]["ok"])
+            self.assertEqual(self.agent.sent[0]["reason"],
+                             "device offline")
+        self.assertEqual(self.relay.pending, {})
+
+    def test_negotiating_mood_set_never_queued_offline(self):
+        del self.relay.devices["pet-1"]
+        self.agent_sends({"type": "mood.set", "id": "n1",
+                          "mood": "smug", "frame_hash": "abc123"})
+        self.assertEqual(self.relay.pending, {})
+        self.assertEqual(self.agent.sent[0]["type"], "mood.ack")
+        self.assertFalse(self.agent.sent[0]["have"])
+        self.assertFalse(self.agent.sent[0]["applied"])
+        # Plain mood.set still queues (old behavior preserved).
+        self.agent_sends({"type": "mood.set", "id": "n2",
+                          "mood": "smug"})
+        self.assertIn("pet-1", self.relay.pending)
+
+
 if __name__ == "__main__":
     unittest.main()

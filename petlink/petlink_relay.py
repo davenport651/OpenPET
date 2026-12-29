@@ -37,10 +37,17 @@ MAX_MSG_BYTES = 4096
 
 # Directional allow-lists. "hello" is handled during the handshake.
 DEVICE_TO_AGENT = {"heartbeat", "event", "mood.ack", "image.ack",
-                   "approval.answer"}
+                   "approval.answer",
+                   # v3.5.3 session-model acks (below)
+                   "pack.manifest.ack", "pack.ack", "frame.ack",
+                   "settings.ack"}
 AGENT_TO_DEVICE = {"mood.set", "mood.clear", "status.get",
                    "image.begin", "image.chunk", "image.end",
-                   "approval.request"}
+                   "approval.request",
+                   # v3.5.3: pack push + frame negotiation + settings
+                   "pack.manifest", "pack.begin", "pack.chunk",
+                   "pack.end", "frame.begin", "frame.chunk",
+                   "frame.end", "settings.set"}
 
 # Agent presence (firmware v3.5.2, dead mood): the relay is the only
 # party that KNOWS whether the agent is in the room, so it reports
@@ -106,6 +113,79 @@ def valid_plugin_payload(obj):
 IMAGE_FRAME_BYTES = 32768
 IMAGE_MAX_CHUNKS = 64
 IMAGE_MAX_CHUNK_CHARS = 3072
+
+# Session bundle (v3.5.3, Marcus Dec 29: "have the agent hold the
+# session to verify the pet gets at least the dead mood and
+# whatever else it needs"). Pack push, mood-frame negotiation,
+# postcard ack and settings.set are all request/ack transactions
+# the agent waits on, like authorize - timeout is a known failure,
+# never a silent maybe. Everything here is LIVE-ONLY (never the
+# pending slot) and the relay stays a dumb pipe: it bounds shapes
+# and forwards; it stores no frames, caches nothing, decides
+# nothing. Offline gets a synthesized ok:false ack so the agent's
+# session ends honestly instead of hanging.
+#   pack.manifest {id, name, frames:[{slot, name, hash}]}
+#     -> pack.manifest.ack {id, ok, storage, have:[bool],
+#                           missing:[slot], pack}
+#   pack.begin {id, name, bytes, chunks} / pack.chunk / pack.end
+#     -> pack.ack {id, ok, committed, reason?, name, frames}
+#   frame.begin {id, slot, name, bytes, chunks} / frame.chunk /
+#   frame.end -> frame.ack {id, ok, slot, reason?}
+#   settings.set {id, mute?, brightness?}
+#     -> settings.ack {id, ok, mute, brightness, reason?}
+#   mood.set may carry frame_hash: a negotiation session - the
+#   device answers mood.ack {have, applied}; have=false means the
+#   face did NOT change and the agent streams the frame in the
+#   same session, then re-sends mood.set. A frame_hash mood.set
+#   is never queued offline (the agent must be there to answer
+#   "don't have it").
+PACK_MAX_BYTES = 1048576        # themepack partition size (1 MB)
+PACK_MAX_CHUNKS = 512           # 2304 raw B/chunk -> 456 for 1 MB
+FRAME_MAX_CHUNKS = 16           # 32768 B frame -> 15 chunks
+MANIFEST_MAX_FRAMES = 32
+
+
+def _valid_id(obj):
+    req_id = obj.get("id")
+    return isinstance(req_id, str) and 1 <= len(req_id) <= 64
+
+
+def valid_manifest(obj):
+    if not _valid_id(obj):
+        return False
+    name = obj.get("name")
+    if not isinstance(name, str) or len(name) > 26:
+        return False
+    frames = obj.get("frames")
+    if not isinstance(frames, list) or not 1 <= len(frames) <= MANIFEST_MAX_FRAMES:
+        return False
+    for f in frames:
+        if not isinstance(f, dict):
+            return False
+        slot, fname, fhash = f.get("slot"), f.get("name"), f.get("hash")
+        if (not isinstance(slot, int) or isinstance(slot, bool)
+                or not 0 <= slot < MANIFEST_MAX_FRAMES
+                or not isinstance(fname, str) or len(fname) > 24
+                or not isinstance(fhash, str)
+                or not 8 <= len(fhash) <= 64):
+            return False
+    return True
+
+
+def valid_settings(obj):
+    if not _valid_id(obj):
+        return False
+    has_mute = "mute" in obj
+    has_bright = "brightness" in obj
+    if not (has_mute or has_bright):
+        return False
+    if has_mute and not isinstance(obj["mute"], bool):
+        return False
+    if has_bright:
+        b = obj["brightness"]
+        if not isinstance(b, int) or isinstance(b, bool) or not 0 <= b <= 100:
+            return False
+    return True
 
 
 def sha256(value: str) -> str:
@@ -181,7 +261,8 @@ class Relay:
             self.heartbeats[device_id] = {"ts": now_ts(), "msg": obj}
             await self.forward_to_agent(device_id, obj)
         elif mtype in ("event", "mood.ack", "image.ack",
-                       "approval.answer"):
+                       "approval.answer", "pack.manifest.ack",
+                       "pack.ack", "frame.ack", "settings.ack"):
             await self.forward_to_agent(device_id, obj)
         elif (isinstance(mtype, str) and PLUGIN_REPLY_RE.match(mtype)
               and valid_plugin_payload(obj)
@@ -197,6 +278,14 @@ class Relay:
         if mtype in ("mood.set", "mood.clear"):
             if self.devices.get(device_id) is not None:
                 await self.forward_to_device(device_id, obj)
+            elif mtype == "mood.set" and obj.get("frame_hash"):
+                # Negotiation session (v3.5.3): never queued - the
+                # agent must be present to answer "don't have it".
+                await self.send(self.agents[device_id], {
+                    "type": "mood.ack", "id": obj.get("id"),
+                    "mood": obj.get("mood"), "have": False,
+                    "applied": False, "reason": "device offline",
+                })
             else:
                 # newest command only, dropped after TTL
                 self.pending[device_id] = {
@@ -266,6 +355,51 @@ class Relay:
                     "verdict": "offline",
                     "mac": "",
                 })
+        elif mtype in ("pack.manifest", "pack.begin", "pack.chunk",
+                       "pack.end", "frame.begin", "frame.chunk",
+                       "frame.end", "settings.set"):
+            # Session bundle (v3.5.3): live-only, bounded shapes,
+            # offline -> synthesized ok:false ack (relay decides
+            # nothing; it only reports the device isn't there).
+            ack_type = {"pack.manifest": "pack.manifest.ack",
+                        "pack.begin": "pack.ack",
+                        "frame.begin": "frame.ack",
+                        "settings.set": "settings.ack"}.get(mtype)
+            if mtype == "pack.manifest" and not valid_manifest(obj):
+                return
+            if mtype == "settings.set" and not valid_settings(obj):
+                return
+            if mtype == "pack.begin":
+                nbytes, chunks = obj.get("bytes"), obj.get("chunks")
+                if (not _valid_id(obj)
+                        or not isinstance(nbytes, int)
+                        or not 1 <= nbytes <= PACK_MAX_BYTES
+                        or not isinstance(chunks, int)
+                        or not 1 <= chunks <= PACK_MAX_CHUNKS):
+                    return
+            if mtype == "frame.begin":
+                slot = obj.get("slot")
+                if (not _valid_id(obj)
+                        or not isinstance(slot, int)
+                        or isinstance(slot, bool)
+                        or not 0 <= slot < MANIFEST_MAX_FRAMES
+                        or obj.get("bytes") != IMAGE_FRAME_BYTES
+                        or not isinstance(obj.get("chunks"), int)
+                        or not 1 <= obj["chunks"] <= FRAME_MAX_CHUNKS):
+                    return
+            if mtype in ("pack.chunk", "frame.chunk"):
+                data = obj.get("data")
+                if (not isinstance(data, str)
+                        or len(data) > IMAGE_MAX_CHUNK_CHARS):
+                    return
+            if self.devices.get(device_id) is not None:
+                await self.forward_to_device(device_id, obj)
+            elif ack_type is not None:
+                await self.send(self.agents[device_id], {
+                    "type": ack_type, "id": obj.get("id"),
+                    "ok": False, "reason": "device offline",
+                })
+            # chunks/end for an offline device: dropped
         elif plugin_request(mtype) is not None:
             # Plugin namespace: live-only, like approval.request.
             # A set/get must never ride the pending slot and land
